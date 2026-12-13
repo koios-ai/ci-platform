@@ -1141,6 +1141,38 @@ def _provider_document(provider: str = "coderabbit") -> dict[str, Any]:
     }
 
 
+@pytest.mark.parametrize("provider", ["coderabbit", "codex"])
+@pytest.mark.parametrize(
+    ("field", "replacement"),
+    [
+        ("schema_version", True),
+        ("repository_id", 123.0),
+        ("pull_request_number", 42.0),
+        ("delivery_app_id", None),
+        ("review_id", True),
+        ("delivery_comment_id", True),
+        ("native_check_id", None),
+        ("unresolved_threads", False),
+    ],
+)
+def test_ai_publisher_rejects_non_integer_identity_fields(provider: str, field: str, replacement: object) -> None:
+    module = load_module("publish-ai-context/publish_ai_context.py", "ai_publisher_integer_identity")
+    evidence = _provider_document(provider)
+    target = evidence if field in evidence else evidence["provider_evidence"]
+    target[field] = float(target[field]) if replacement is None else replacement
+    with pytest.raises(ValueError):
+        module.validate_provider_evidence(
+            evidence,
+            provider=provider,
+            repository="koios-ai/example",
+            repository_id=123,
+            pull_request_number=42,
+            head_sha=SHA,
+            base_sha=BASE_SHA,
+            evaluator_result="success",
+        )
+
+
 def test_ai_publisher_requires_exact_consumer_evidence_and_runtime_tuple(
     tmp_path: Path,
 ) -> None:

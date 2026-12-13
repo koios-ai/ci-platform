@@ -1101,6 +1101,39 @@ def test_coderabbit_native_check_fails_closed_on_non_success_or_malformed_eviden
     assert expected in blocker_codes(result)
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("completed_at", None),
+        ("completed_at", ""),
+        ("completed_at", "2026-07-27T09:59:59Z"),
+        ("started_at", None),
+        ("started_at", "unparseable"),
+        ("started_at", "2026-07-27T10:00:00"),
+    ],
+)
+def test_completed_review_check_needs_a_valid_time_interval(tmp_path: Path, field: str, value: str | None) -> None:
+    module = load_module("koios_ci_check_interval")
+    snapshot = provider_snapshot()
+    snapshot["checks"][0][field] = value
+    api = FakeAPI(snapshot=snapshot)
+    result = make_finalizer(module, tmp_path, api).finalize(REPOSITORY, 42)
+    assert not result["complete"] and not api.live_labels
+    assert "provider-evidence-malformed" in blocker_codes(result)
+
+
+@pytest.mark.parametrize(("collection", "provider"), [("issue_comments", "coderabbit"), ("review_comments", "codex")])
+def test_review_delivery_requires_integral_app_identity(tmp_path: Path, collection: str, provider: str) -> None:
+    module = load_module("koios_ci_delivery_identity")
+    snapshot = provider_snapshot()
+    app = snapshot[collection][0]["performed_via_github_app"]
+    app["id"] = float(app["id"])
+    api = FakeAPI(snapshot=snapshot)
+    result = make_finalizer(module, tmp_path, api).finalize(REPOSITORY, 42)
+    assert not result["complete"] and not api.live_labels
+    assert f"{provider}-evidence-invalid" in blocker_codes(result)
+
+
 def test_historical_provider_quota_message_does_not_poison_current_head_pass(
     tmp_path: Path,
 ) -> None:

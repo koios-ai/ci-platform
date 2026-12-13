@@ -2984,6 +2984,20 @@ def _latest_provider_item(
     return max(ordered, key=lambda candidate: (candidate[0], candidate[1]))[2], False
 
 
+def _check_interval_valid(check: dict[str, Any]) -> bool:
+    started = _parse_provider_timestamp(check.get("started_at"))
+    if started is None:
+        return False
+    if check.get("status") == "completed":
+        completed = _parse_provider_timestamp(check.get("completed_at"))
+        return completed is not None and completed >= started
+    return (
+        check.get("status") in ("queued", "pending", "waiting", "requested", "in_progress")
+        and check.get("completed_at") is None
+        and check.get("conclusion") is None
+    )
+
+
 def _owned_provider_check(check: dict[str, Any], provider: ProviderIdentity, head_sha: str) -> bool:
     app = check.get("app")
     return (
@@ -3227,6 +3241,11 @@ def _evaluate_provider_snapshot(
         # and delivery exist. Retain all same-name rows for the final verdict.
         if latest_review is None or latest_delivery is None:
             provider_checks = [item for item in provider_checks if _owned_provider_check(item, provider, head_sha)]
+        # A completion without its own valid timestamp cannot be ordered
+        # using its start time. Reject ambiguous history before selecting a row.
+        if any(not _check_interval_valid(item) for item in provider_checks):
+            blockers.append(("provider-evidence-malformed", f"{provider.name} check interval is invalid"))
+            continue
         check_rows = [
             {
                 **item,
@@ -3334,7 +3353,8 @@ def _evaluate_provider_snapshot(
         )
         delivery_valid = (
             isinstance(app, dict)
-            and app.get("id") == provider.app_id
+            and type(app.get("id")) is int
+            and app["id"] == provider.app_id
             and app.get("slug") == provider.app_slug
             and isinstance(delivery_body, str)
             and len(delivery_body) <= MAX_EXTERNAL_STRING_CHARS

@@ -107,7 +107,8 @@ def validate_provider_evidence(
     }
     _exact_keys(evidence, common, "provider evidence")
     if (
-        evidence.get("schema_version") != 1
+        any(type(evidence.get(key)) is not int for key in ("schema_version", "repository_id", "pull_request_number"))
+        or evidence.get("schema_version") != 1
         or evidence.get("provider") != provider
         or evidence.get("repository") != repository
         or evidence.get("repository_id") != repository_id
@@ -163,26 +164,26 @@ def validate_provider_evidence(
         }
         _exact_keys(details, expected_keys, f"{provider} details")
         for key, expected in expected_identity.items():
-            if details.get(key) != expected:
+            if type(details.get(key)) is not type(expected) or details.get(key) != expected:
                 raise ValueError(f"{provider} identity is invalid: {key}")
         if (
-            not isinstance(details.get("review_id"), int)
+            type(details.get("review_id")) is not int
             or details["review_id"] < 1
+            or type(details.get("native_check_id")) is not int
             or details.get("review_commit_id") != head_sha
             or details.get("review_state") not in {"APPROVED", "COMMENTED"}
-            or not isinstance(details.get("delivery_comment_id"), int)
+            or type(details.get("delivery_comment_id")) is not int
             or details["delivery_comment_id"] < 1
             or details.get("hosted_canary_verified") is not True
             or not DIGEST.fullmatch(str(details.get("review_body_sha256", "")))
             or not DIGEST.fullmatch(str(details.get("delivery_body_sha256", "")))
+            or type(details.get("unresolved_threads")) is not int
             or details.get("unresolved_threads") != 0
             or details.get("failure_markers") != []
         ):
             raise ValueError(f"{provider} current-head review evidence is invalid")
         if provider == "coderabbit" and (
-            not isinstance(details.get("native_check_id"), int)
-            or details["native_check_id"] < 1
-            or details.get("native_check_conclusion") != "success"
+            details["native_check_id"] < 1 or details.get("native_check_conclusion") != "success"
         ):
             raise ValueError("CodeRabbit native check evidence is invalid")
         if provider == "codex" and (
@@ -207,6 +208,7 @@ def validate_provider_evidence(
             or details.get("codex_current_head") is not True
             or not DIGEST.fullmatch(str(details.get("coderabbit_evidence_digest", "")))
             or not DIGEST.fullmatch(str(details.get("codex_evidence_digest", "")))
+            or type(details.get("unresolved_threads")) is not int
             or details.get("unresolved_threads") != 0
             or details.get("failure_markers") != []
         ):
