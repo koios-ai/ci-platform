@@ -550,7 +550,10 @@ create:
 }
 ```
 
-at `.github/ci-platform.lock.json`. Do not substitute a branch or tag.
+at `.github/ci-platform.lock.json`. Both PR validation and the protected-branch
+preview require a UTF-8 JSON object of at most 4,096 bytes with exactly two
+unique keys, integer `contract_version` equal to 1 and a full lowercase
+commit `sha` string. Do not substitute a branch or tag.
 
 Every consumer also carries
 `.github/ci-platform-test-policy.json`, validated against the closed

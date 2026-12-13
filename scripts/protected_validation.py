@@ -9,6 +9,7 @@ import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 
+LOCK_LIMIT = 4096
 PROFILES = ("baseline", "python", "critical-ml", "node", "powershell")
 SOURCE = "koios-ai/ci-platform"
 SCHEDULE = "37 3 * * 1"
@@ -60,6 +61,24 @@ def _unique_lock(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return data
 
 
+def parse_platform_lock(raw: bytes) -> str:
+    """Use one unambiguous platform revision format for PR and protected validation."""
+    if len(raw) > LOCK_LIMIT:
+        raise ValueError("ci-platform lock is too large")
+    lock = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_lock)
+    if (
+        not isinstance(lock, dict)
+        or set(lock) != {"sha", "contract_version"}
+        or type(lock["contract_version"]) is not int
+        or lock["contract_version"] != 1
+        or not isinstance(lock["sha"], str)
+        or not re.fullmatch("[a-f0-9]{40}", lock["sha"])
+        or lock["sha"] == "0" * 40
+    ):
+        raise ValueError("ci-platform lock must specify version 1 and a full revision")
+    return str(lock["sha"])
+
+
 def bind(env: Mapping[str, str], platform: Path, target: Path) -> str:
     repository = env["GITHUB_REPOSITORY"]
     head = _sha(env["GITHUB_SHA"])
@@ -100,10 +119,8 @@ def bind(env: Mapping[str, str], platform: Path, target: Path) -> str:
     _checkout(target, head)
     if _tracked_blob(target, head, CALLER, len(expected)) != expected:
         raise ValueError("caller does not match the pinned protected validation template")
-    lock = json.loads(
-        _tracked_blob(target, head, ".github/ci-platform.lock.json", 4096), object_pairs_hook=_unique_lock
-    )
-    if lock != {"sha": pin, "contract_version": 1} or type(lock["contract_version"]) is not int:
+    raw = _tracked_blob(target, head, ".github/ci-platform.lock.json", LOCK_LIMIT)
+    if parse_platform_lock(raw) != pin:
         raise ValueError("platform lock and caller must agree")
     if _git(target, "rev-parse", f"{base}^{{commit}}").strip() != base.encode():
         raise ValueError("base must be a commit")

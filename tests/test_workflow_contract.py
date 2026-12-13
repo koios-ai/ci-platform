@@ -1153,6 +1153,52 @@ def _run_required_validator(
         return subprocess.CompletedProcess(command, 0, "", "")
 
 
+@pytest.mark.parametrize(
+    ("case", "valid"),
+    [
+        ("exact", True),
+        ("limit", True),
+        ("oversize", False),
+        ("duplicate", False),
+        ("boolean", False),
+        ("float", False),
+        ("extra", False),
+        ("wrong-revision", False),
+        ("other-version", False),
+    ],
+)
+def test_required_validator_platform_lock(case: str, valid: bool) -> None:
+    pin = _platform_head_sha()
+    exact = json.dumps({"sha": pin, "contract_version": 1})
+    raw = {
+        "exact": exact,
+        "limit": exact.ljust(4096),
+        "oversize": exact.ljust(4097),
+        "duplicate": '{"sha":"other",' + exact[1:],
+        "boolean": exact.replace(": 1}", ": true}"),
+        "float": exact.replace(": 1}", ": 1.0}"),
+        "extra": '{"extra":0,' + exact[1:],
+        "wrong-revision": exact.replace(pin, "0" * 40),
+        "other-version": exact.replace(": 1}", ": 2}"),
+    }[case]
+    result = _run_required_validator(
+        """
+on: pull_request
+permissions: {contents: read}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps: [{run: echo ok}]
+""",
+        {".github/ci-platform.lock.json": raw},
+    )
+    if valid:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode != 0
+        assert "lock" in result.stderr
+
+
 def test_required_workflow_identity_rejects_non_main_platform_source() -> None:
     result = _run_required_validator(
         """
