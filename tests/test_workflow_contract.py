@@ -427,10 +427,14 @@ def test_platform_installs_a_trusted_lifecycle_invalidator_canary() -> None:
     checkout, action = iter_steps(job)
     assert checkout["uses"] == "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
     assert checkout["with"] == {
-        "ref": "${{ github.event.pull_request.base.sha }}",
+        "ref": "${{ github.workflow_sha }}",
         "persist-credentials": False,
         "sparse-checkout": ".github/actions/invalidate-final-labels",
     }
+    # A closed PR can carry an older base into a reopen event.
+    assert checkout["id"] == "source"
+    assert action["with"]["trusted_source_sha"] == "${{ steps.source.outputs.commit }}"
+    assert "github.event.pull_request.base.sha" not in json.dumps(job)
     assert action["uses"] == "./.github/actions/invalidate-final-labels"
     assert action["with"]["event_head_sha"] == "${{ github.event.pull_request.head.sha }}"
     assert action["with"]["lifecycle_event"] == "${{ github.event.action }}"
@@ -740,7 +744,7 @@ def test_pr_head_execution_is_read_only_secret_free_and_without_oidc() -> None:
         permissions = effective_permissions(workflow, job)
         if (workflow_name, job_id) == ("invalidate-final-labels.yml", "invalidate-final-labels"):
             assert checkout_steps[0]["with"] == {
-                "ref": "${{ github.event.pull_request.base.sha }}",
+                "ref": "${{ github.workflow_sha }}",
                 "persist-credentials": False,
                 "sparse-checkout": ".github/actions/invalidate-final-labels",
             }
