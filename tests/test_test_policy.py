@@ -592,7 +592,13 @@ def test_critical_policy_executes_with_plugin_autoload_disabled_without_checkout
     critical_tests = {category: [f"tests/test_{category}.py"] for category in sorted(runner.CRITICAL_CATEGORIES)}
     for category, paths in critical_tests.items():
         (tmp_path / paths[0]).write_text(
-            f"from src import VALUE\n\ndef test_{category}():\n    assert VALUE == 1\n",
+            (
+                "import pytest\nfrom src import VALUE\n\n"
+                '@pytest.mark.parametrize("value", ["é", "plain"])\n'
+                "def test_schema(value):\n    assert VALUE == 1 and value\n"
+                if category == "schema"
+                else f"from src import VALUE\n\ndef test_{category}():\n    assert VALUE == 1\n"
+            ),
             encoding="utf-8",
         )
     policy = {
@@ -632,7 +638,7 @@ def test_critical_policy_executes_with_plugin_autoload_disabled_without_checkout
     )
 
     assert summary["status"] == "passed"
-    assert summary["test_counts"]["tests"] == 5
+    assert summary["test_counts"]["tests"] == 6
     verifier = load_module(ROOT / "scripts" / "verify_runtime_evidence.py", "fresh_critical_verifier")
     evidence = tmp_path / "evidence"
     for filename in ("coverage.xml", "coverage.json"):

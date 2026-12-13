@@ -104,8 +104,11 @@ def _critical_collection(
     for line in lines:
         if "::" not in line:
             continue
-        nodeid = line.strip().replace("\\", "/")
-        relative = nodeid.split("::", 1)[0]
+        # Only the path uses OS separators. Escapes in pytest parameter IDs
+        # are part of the JUnit identity and must survive collection unchanged.
+        path, identity = line.strip().split("::", 1)
+        relative = path.replace("\\", "/")
+        nodeid = f"{relative}::{identity}"
         if relative not in selected:
             raise ValueError(f"critical pytest collected an undeclared path: {relative}")
         nodeids.append(nodeid)
