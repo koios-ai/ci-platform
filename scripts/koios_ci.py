@@ -69,6 +69,7 @@ TOP_LEVEL_STATE_FIELDS = {
 PROVIDER_FAILURE_MARKERS = (
     "rate limit",
     "rate-limit",
+    "review limit reached",
     "usage limit",
     "quota",
     "out of credits",
@@ -412,7 +413,7 @@ class GitHubRestAPI:
             items = _require_dict(payload).get(key) if key else payload
             if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
                 raise GitHubAPIError("GitHub API pagination payload was malformed")
-            if key == "workflow_runs":
+            if key in {"workflow_runs", "check_runs"}:
                 count = payload.get("total_count")
                 if (
                     type(count) is not int
@@ -420,12 +421,12 @@ class GitHubRestAPI:
                     or (expected_count is not None and count != expected_count)
                     or len(items) != min(100, count - len(rows))
                 ):
-                    raise GitHubAPIError("workflow run page is incomplete or inconsistent")
+                    raise GitHubAPIError(f"{key} page is incomplete or inconsistent")
                 expected_count = count
                 for item in items:
                     run_id = item.get("id")
                     if type(run_id) is not int or run_id <= 0 or run_id in seen_runs:
-                        raise GitHubAPIError("workflow run page contains invalid or repeated IDs")
+                        raise GitHubAPIError(f"{key} page contains invalid or repeated IDs")
                     seen_runs.add(run_id)
             rows.extend(items)
             if len(rows) == expected_count:
@@ -2983,6 +2984,22 @@ def _latest_provider_item(
     return max(ordered, key=lambda candidate: (candidate[0], candidate[1]))[2], False
 
 
+def _provider_failure(provider: ProviderIdentity, evidence: list[str]) -> tuple[str, str] | None:
+    text = " ".join(evidence).lower()
+    marker = next((item for item in PROVIDER_FAILURE_MARKERS if item in text), None)
+    if marker is None:
+        return None
+    if "rate" in marker or marker == "review limit reached":
+        code = "provider-rate-limit"
+    elif any(value in marker for value in ("quota", "credit", "usage")):
+        code = "provider-quota-exhausted"
+    elif marker == "review skipped":
+        code = f"{provider.name}-evidence-invalid"
+    else:
+        code = "provider-outage"
+    return code, f"{provider.name} reported {marker!r}"
+
+
 def _evaluate_provider_snapshot(
     snapshot: dict[str, Any],
     head_sha: str,
@@ -3075,7 +3092,11 @@ def _evaluate_provider_snapshot(
             False,
         )
     threads = threads_connection["nodes"]
-    provider_logins = {provider.login for provider in providers}
+    # GraphQL Bot.login can omit the REST suffix. Accept both forms only
+    # when blocking unresolved threads, never as positive review evidence.
+    provider_logins = {
+        login.casefold() for provider in providers for login in (provider.login, provider.login.removesuffix("[bot]"))
+    }
     for thread in threads:
         if (
             not isinstance(thread, dict)
@@ -3152,7 +3173,9 @@ def _evaluate_provider_snapshot(
                 ],
                 False,
             )
-        if thread["isResolved"] is False and any(node["author"]["login"] in provider_logins for node in nodes):
+        if thread["isResolved"] is False and any(
+            node["author"]["login"].casefold() in provider_logins for node in nodes
+        ):
             return (
                 statuses,
                 [
@@ -3206,20 +3229,6 @@ def _evaluate_provider_snapshot(
                 )
             )
             continue
-        if (
-            latest_review is None
-            or latest_delivery is None
-            or (provider.check_name is not None and latest_check is None)
-        ):
-            statuses[provider.name] = "pending"
-            blockers.append(
-                (
-                    f"{provider.name}-evidence-pending",
-                    f"{provider.name} exact-head native review, App delivery, or required check is absent",
-                )
-            )
-            pending = True
-            continue
         if latest_check is not None:
             native_output = latest_check.get("output")
             if (
@@ -3238,6 +3247,40 @@ def _evaluate_provider_snapshot(
                     )
                 )
                 continue
+            check_app = latest_check.get("app")
+            if (
+                latest_check.get("head_sha") != head_sha
+                or not isinstance(check_app, dict)
+                or type(check_app.get("id")) is not int
+                or check_app["id"] != provider.app_id
+                or check_app.get("slug") != provider.app_slug
+            ):
+                blockers.append((f"{provider.name}-evidence-invalid", f"{provider.name} check identity is invalid"))
+                continue
+            check_text = [native_output[field] or "" for field in ("title", "summary", "text")]
+            failure = _provider_failure(provider, check_text)
+            if failure:
+                blockers.append(failure)
+                continue
+            if latest_check.get("status") == "completed" and latest_check.get("conclusion") != "success":
+                blockers.append(
+                    (f"{provider.name}-evidence-invalid", f"{provider.name} check completed without success")
+                )
+                continue
+        if (
+            latest_review is None
+            or latest_delivery is None
+            or (provider.check_name is not None and latest_check is None)
+        ):
+            statuses[provider.name] = "pending"
+            blockers.append(
+                (
+                    f"{provider.name}-evidence-pending",
+                    f"{provider.name} exact-head native review, App delivery, or required check is absent",
+                )
+            )
+            pending = True
+            continue
         review_body = latest_review.get("body")
         delivery_body = latest_delivery.get("body")
         if (
@@ -3254,26 +3297,9 @@ def _evaluate_provider_snapshot(
                 )
             )
             continue
-        evidence_text: list[str] = [review_body, delivery_body]
-        if latest_check is not None:
-            output = latest_check.get("output")
-            if isinstance(output, dict):
-                evidence_text.extend(str(output.get(field, "")) for field in ("title", "summary", "text"))
-        current_bodies = " ".join(evidence_text).lower()
-        marker = next(
-            (item for item in PROVIDER_FAILURE_MARKERS if item in current_bodies),
-            None,
-        )
-        if marker:
-            code = (
-                "provider-rate-limit"
-                if "rate" in marker
-                else "provider-quota-exhausted"
-                if any(value in marker for value in ("quota", "credit", "usage"))
-                else "provider-outage"
-            )
-            blockers.append((code, f"{provider.name} reported {marker!r}"))
-            statuses[provider.name] = "blocked"
+        failure = _provider_failure(provider, [review_body, delivery_body])
+        if failure:
+            blockers.append(failure)
             continue
         app = latest_delivery.get("performed_via_github_app")
         review_time = _parse_provider_timestamp(latest_review.get("submitted_at"))
@@ -3302,18 +3328,11 @@ def _evaluate_provider_snapshot(
             and delivery_time is not None
             and delivery_time >= review_time
         )
-        check_valid = True
-        if provider.check_name is not None:
-            check_app = latest_check.get("app") if latest_check is not None else None
-            check_valid = (
-                latest_check is not None
-                and latest_check.get("head_sha") == head_sha
-                and latest_check.get("status") == "completed"
-                and latest_check.get("conclusion") == "success"
-                and isinstance(check_app, dict)
-                and check_app.get("id") == provider.app_id
-                and check_app.get("slug") == provider.app_slug
-            )
+        check_valid = provider.check_name is None or (
+            latest_check is not None
+            and latest_check.get("status") == "completed"
+            and latest_check.get("conclusion") == "success"
+        )
         if not review_valid or not delivery_valid or not check_valid:
             statuses[provider.name] = "blocked"
             blockers.append(
@@ -3327,7 +3346,8 @@ def _evaluate_provider_snapshot(
             )
             continue
         statuses[provider.name] = "passed"
-    return statuses, blockers, pending
+    # A missing second provider must never turn a hard failure into more polling.
+    return statuses, blockers, pending and "blocked" not in statuses.values()
 
 
 def _set_blockers(
