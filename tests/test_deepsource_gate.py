@@ -211,6 +211,37 @@ def test_unexpected_ai_review_is_drift_even_with_passing_analysis(state: str, as
     assert "unexpected DeepSource AI Review" in result.details
 
 
+@pytest.mark.parametrize("as_check", [False, True])
+def test_review_drift_binds_observation_and_identifies_untrusted_sources(as_check: bool) -> None:
+    module = load_publisher("publisher_deepsource_drift_identity")
+    policy = module.parse_deepsource_policy(CONFIG, CONFIG_BLOB_SHA)
+
+    def evaluate(identifier: int, trusted: bool = True, outcome: str = "success") -> Any:
+        statuses, checks = passing_statuses(), [analysis_check()]
+        if as_check:
+            row = {**analysis_check(identifier, conclusion=outcome), "name": "DeepSource: AI Review"}
+            if not trusted:
+                row["app"] = {"id": 15368, "slug": "github-actions"}
+            checks.append(row)
+        else:
+            row = status("DeepSource: AI Review", outcome, identifier)
+            if not trusted:
+                row["creator"] = {**BOT, "id": 123}
+            statuses.append(row)
+        return module.evaluate_deepsource_signals(policy, statuses, checks, repository=REPOSITORY, head_sha=HEAD_SHA)
+
+    initial = evaluate(500)
+    assert initial.state == "failed"
+    assert initial.evidence_digest == evaluate(500).evidence_digest
+    assert initial.evidence_digest != evaluate(501).evidence_digest
+    assert initial.evidence_digest != evaluate(500, outcome="failure").evidence_digest
+    untrusted = evaluate(500, trusted=False)
+    assert untrusted.state == "failed"
+    assert "untrusted AI Review evidence" in untrusted.details
+    assert "unexpected DeepSource AI Review" not in untrusted.details
+    assert untrusted.evidence_digest != initial.evidence_digest
+
+
 @pytest.mark.parametrize("context", ["deepsource: ai review", "DeepSource:  AI Review ", "DeepSource:AI Review"])
 def test_ai_status_cannot_be_ignored_by_formatting(context: str) -> None:
     module = load_publisher("publisher_deepsource_drift_format")

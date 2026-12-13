@@ -246,6 +246,28 @@ def _is_deepsource_ai_review(value: Any) -> bool:
     return provider.strip().casefold() == "deepsource" and " ".join(name.casefold().split()) == "ai review"
 
 
+def _trusted_status(item: Mapping[str, Any], repository: str) -> bool:
+    creator = item.get("creator")
+    target_url = item.get("target_url")
+    return (
+        isinstance(creator, Mapping)
+        and type(creator.get("id")) is int
+        and all(creator.get(key) == value for key, value in DEEPSOURCE_STATUS_CREATOR.items())
+        and isinstance(target_url, str)
+        and _valid_deepsource_target(repository, target_url)
+    )
+
+
+def _trusted_review_check(item: Mapping[str, Any], head_sha: str) -> bool:
+    app = item.get("app")
+    return (
+        isinstance(app, Mapping)
+        and type(app.get("id")) is int
+        and all(app.get(key) == value for key, value in DEEPSOURCE_CHECK_APP.items())
+        and item.get("head_sha") == head_sha
+    )
+
+
 def _is_ignored_deepsource_status(
     policy: DeepSourcePolicy,
     context: str,
@@ -291,10 +313,28 @@ def evaluate_deepsource_signals(
 
     # Disabled review is a policy invariant, independent of provider outcome.
     # Inspect the full history before selecting or ignoring any rows.
-    if any(_is_deepsource_ai_review(item.get("context")) for item in statuses) or any(
-        _is_deepsource_ai_review(item.get("name")) for item in check_runs
-    ):
-        return _deepsource_evaluation("failed", policy=policy, details=("unexpected DeepSource AI Review",))
+    review_statuses = [item for item in statuses if _is_deepsource_ai_review(item.get("context"))]
+    review_checks = [item for item in check_runs if _is_deepsource_ai_review(item.get("name"))]
+    if review_statuses or review_checks:
+        if any(type(row.get("id")) is not int or row["id"] < 1 for row in (*review_statuses, *review_checks)):
+            return _deepsource_evaluation("failed", policy=policy, details=("malformed AI Review identity",))
+        # An ambiguous identity cannot substantiate provider activity or grant a pass.
+        reasons = set()
+        for row in review_statuses:
+            reasons.add(
+                "unexpected DeepSource AI Review"
+                if _trusted_status(row, repository)
+                else "untrusted AI Review evidence"
+            )
+        for row in review_checks:
+            reasons.add(
+                "unexpected DeepSource AI Review"
+                if _trusted_review_check(row, head_sha)
+                else "untrusted AI Review evidence"
+            )
+        return _deepsource_evaluation(
+            "failed", policy=policy, statuses=review_statuses, checks=review_checks, details=sorted(reasons)
+        )
 
     seen_status_ids: set[int] = set()
     newest: dict[str, Mapping[str, Any]] = {}
@@ -335,15 +375,7 @@ def evaluate_deepsource_signals(
         state = str(item.get("state") or "").lower()
         if _is_ignored_deepsource_status(policy, context):
             continue
-        creator = item.get("creator")
-        target_url = item.get("target_url")
-        if (
-            not isinstance(creator, Mapping)
-            or type(creator.get("id")) is not int
-            or any(creator.get(key) != value for key, value in DEEPSOURCE_STATUS_CREATOR.items())
-            or not isinstance(target_url, str)
-            or not _valid_deepsource_target(repository, target_url)
-        ):
+        if not _trusted_status(item, repository):
             identity_failures.append(f"{context}: untrusted provider identity")
             continue
         if state not in {"error", "failure", "pending", "success"}:
