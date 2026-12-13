@@ -136,13 +136,25 @@ audit, type, and test work is staged into constrained OCI containers:
 - PowerShell remains blocked before any PSGallery access until the Pester 5.7.1
   artifact is digest-bound.
 
-These target-runtime results are diagnostic, not admission authority. Candidate
-code can still forge the scratch evidence it owns, and the bind-mounted output
-directory has no pre-execution storage quota. Every generated workflow
-therefore contains an unconditional fail-closed supervisor-canary stop.
-Release requires a trusted target supervisor that observes execution itself,
-reconstructs authoritative evidence, and uses bounded tmpfs plus controlled
-extraction.
+These target-runtime results remain diagnostic. For Python, critical-ML and
+npm, the Linux runner needs non-interactive sudo for two temporary tmpfs
+mounts in a private host-generated directory. Dependency installation gets
+2 GiB and 131,072 inodes. Runtime output gets 128 MiB and 4,096 inodes with
+execution disabled. Both require nodev and nosuid. The supervisor checks
+the actual mount types, flags, byte limits and inode limits before running
+containers. A missing limit or mount failure stops the job.
+
+After a successful exit, the host copies only the expected regular files
+into a new directory outside the mounts. The existing 10,000,000-byte file
+and 25,000,000-byte bundle limits still apply. Verification and promotion
+follow successful unmounts. On a Docker client timeout the supervisor uses
+only the container ID recorded outside the mounts for cleanup. Timeout
+always fails the job.
+
+Candidate code can still forge internally consistent output. Every generated
+workflow retains its unconditional supervisor-canary stop. Release requires
+independent observation of test completion, fresh reconstruction and hosted
+proof of mount enforcement, cleanup and bounded extraction.
 
 Security always includes the platform-owned `secret_scan.py` floor. Its
 tool/canonical-config digest and positive/negative canaries are contract-bound, it reads
@@ -679,10 +691,9 @@ On Linux, run the same hermetic test harness with
   cannot invalidate older successful manual contexts when a newer same-SHA
   attempt dies before any job starts. Label deletion also cannot erase old
   same-SHA required checks after close-to-reopen or draft-to-ready transitions.
-- Isolated target containers still own their scratch evidence and can forge
-  expected files or exhaust the bind-mounted output filesystem. A trusted,
-  bounded target supervisor and fresh reconstruction are required before any
-  runtime result can become admission authority.
+- Isolated target containers still own their scratch evidence. Prove storage
+  enforcement and cleanup on a hosted runner and independently observe test
+  completion before relying on any runtime result for admission.
 - The fast affected-test lane is also blocked until a protected supervisor
   proves the selected tests, and strict mypy needs a hosted adoption ratchet
   for existing consumers.

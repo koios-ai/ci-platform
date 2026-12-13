@@ -14,8 +14,11 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
+import tempfile
 import urllib.parse
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from types import ModuleType
 from typing import Any
 
@@ -178,6 +181,94 @@ def container_command(
     return command
 
 
+# Only bind child directories from verified, job-local filesystems into
+# writable container paths. The artifact budget is smaller than the scratch
+# budget because pytest and coverage also create temporary files.
+OUTPUT_LIMIT = (128 * 1024**2, 4096)
+DEPENDENCY_LIMIT = (2 * 1024**3, 131072)
+
+
+def _check_quota(path: pathlib.Path, *, limit: tuple[int, int], noexec: bool) -> None:
+    result = subprocess.run(
+        ["/usr/bin/findmnt", "--noheadings", "--raw", "--output", "FSTYPE,VFS-OPTIONS", "--mountpoint", str(path)],
+        check=True,
+        capture_output=True,
+        timeout=15,
+        text=True,
+    )
+    fields = result.stdout.split()
+    required = {"rw", "nodev", "nosuid"}
+    if noexec:
+        required.add("noexec")
+    if len(fields) != 2 or fields[0] != "tmpfs" or not required.issubset(fields[1].split(",")):
+        raise ValueError("runtime scratch mount is not a restricted tmpfs")
+    if not hasattr(os, "statvfs"):
+        raise ValueError("runtime scratch volume metadata unavailable")
+    fs = os.statvfs(path)
+    if not (0 < fs.f_blocks * fs.f_frsize <= limit[0] and 0 < fs.f_files <= limit[1]):
+        raise ValueError("runtime scratch quotas are outside the allowed range")
+
+
+@contextmanager
+def _scratch_mount(path: pathlib.Path, *, limit: tuple[int, int], noexec: bool) -> Iterator[None]:
+    if not hasattr(os, "getuid"):
+        raise ValueError("runtime mounts require a Linux runner")
+    path.mkdir(mode=0o700)
+    options = f"size={limit[0]},nr_inodes={limit[1]},uid={os.getuid()},mode=700,nodev,nosuid"
+    if noexec:
+        options += ",noexec"
+    subprocess.run(
+        ["/usr/bin/sudo", "-n", "--", "/usr/bin/mount", "-t", "tmpfs", "-o", options, "tmpfs", str(path)],
+        check=True,
+        timeout=20,
+    )
+    try:
+        _check_quota(path, limit=limit, noexec=noexec)
+        yield
+    finally:
+        subprocess.run(["/usr/bin/sudo", "-n", "--", "/usr/bin/umount", "--", str(path)], check=True, timeout=20)
+
+
+@contextmanager
+def _bounded_workspace(profile: str) -> Iterator[pathlib.Path]:
+    if sys.platform != "linux" or profile not in {"node", "python", "critical-ml"}:
+        raise ValueError("bounded runtime storage requires a Linux runner and a supported profile")
+    # Use a private, host-generated path. Never interpolate a checkout or
+    # caller-provided artifact path into a privileged mount command.
+    workspace = pathlib.Path(tempfile.mkdtemp(prefix="platform-runtime-", dir="/tmp"))
+    dependency = workspace / ("node-build" if profile == "node" else "target-site")
+    output = workspace / "runtime-output"
+    try:
+        with (
+            _scratch_mount(dependency, limit=DEPENDENCY_LIMIT, noexec=False),
+            _scratch_mount(output, limit=OUTPUT_LIMIT, noexec=True),
+        ):
+            yield workspace
+    finally:
+        # Never traverse or recursively delete an unconfirmed mount.
+        for path in (output, dependency, workspace):
+            if path.exists() and not path.is_mount():
+                path.rmdir()
+
+
+def _extract_payload(source: pathlib.Path, destination: pathlib.Path, files: set[str], verifier: ModuleType) -> None:
+    """Copy only bounded data into an unmounted directory after the last container exits."""
+    verifier.validate_bundle(source, files)
+    if (source / "runtime-attestation.json").exists():
+        raise ValueError("runtime scratch cannot supply an attestation")
+    destination.mkdir(mode=0o700)
+    total = 0
+    for name in sorted(files):
+        with (source / name).open("rb") as stream:
+            data = stream.read(verifier.MAX_FILE_BYTES + 1)
+        total += len(data)
+        if len(data) > verifier.MAX_FILE_BYTES or total > verifier.MAX_BUNDLE_BYTES:
+            raise ValueError("runtime extraction exceeded the evidence limit")
+        with (destination / name).open("xb") as output:
+            output.write(data)
+    verifier.validate_bundle(destination, files)
+
+
 def _prepare_writable(path: pathlib.Path) -> pathlib.Path:
     path.mkdir(parents=True, exist_ok=True)
     if any(path.iterdir()):
@@ -249,6 +340,7 @@ def _stage_python_manifests(target: pathlib.Path, destination: pathlib.Path) -> 
 
 def python_runtime_plan(
     *,
+    storage: pathlib.Path,
     target: pathlib.Path,
     platform: pathlib.Path,
     evidence: pathlib.Path,
@@ -259,8 +351,8 @@ def python_runtime_plan(
 ) -> list[list[str]]:
     if profile not in {"python", "critical-ml"} or not FULL_SHA.fullmatch(base_sha) or not FULL_SHA.fullmatch(head_sha):
         raise ValueError("Python runtime plan inputs are invalid")
-    target_site = _prepare_writable(evidence.parent / "target-site")
-    runtime_output = _prepare_writable(evidence.parent / "runtime-output")
+    target_site = _prepare_writable(storage / "target-site" / "data")
+    runtime_output = _prepare_writable(storage / "runtime-output" / "data")
     manifests = _stage_python_manifests(target, evidence.parent / "python-manifests")
     try:
         protected_metadata = protected_base_manifest.lstat()
@@ -888,6 +980,7 @@ def _npm_manager_verification() -> list[str]:
 
 def node_runtime_plan(
     *,
+    storage: pathlib.Path,
     target: pathlib.Path,
     platform: pathlib.Path,
     evidence: pathlib.Path,
@@ -899,9 +992,9 @@ def node_runtime_plan(
     if manager in {"pnpm", "yarn"}:
         raise ValueError(f"{manager} runtime is blocked until its Corepack artifact is digest-bound")
     _validate_node_lock(target, lock)
-    build_root = evidence.parent / "node-build"
+    build_root = storage / "node-build" / "data"
     _materialize_node_build(target, build_root, lock)
-    runtime_output = _prepare_writable(evidence.parent / "runtime-output")
+    runtime_output = _prepare_writable(storage / "runtime-output" / "data")
     policy_root = evidence.parent / "protected-policy"
     _prepare_writable(policy_root)
     policy_path = policy_root / "node-policy.json"
@@ -1003,6 +1096,31 @@ def _run(
     )
 
 
+def _run_plan(plan: Sequence[Sequence[str]], storage: pathlib.Path) -> None:
+    for index, command in enumerate(plan):
+        if list(command[:2]) == ["docker", "build"]:
+            _run(command)
+            continue
+        if list(command[:3]) != ["docker", "run", "--rm"]:
+            raise ValueError("unexpected runtime plan step")
+        # This path is in the host-only parent, outside both writable mounts.
+        cidfile = storage / f"step-{index}.cid"
+        try:
+            _run([*command[:3], "--cidfile", str(cidfile), *command[3:]])
+        except subprocess.TimeoutExpired:
+            # Killing the client does not guarantee that the daemon stopped
+            # its container. Never guess its ID or stop unrelated containers.
+            if not cidfile.is_file():
+                raise ValueError("runtime timeout without a confirmed container ID") from None
+            container_id = cidfile.read_text(encoding="ascii").strip()
+            if not re.fullmatch(r"[a-f0-9]{64}", container_id):
+                raise ValueError("runtime timeout with an invalid container ID") from None
+            _run(["docker", "container", "rm", "--force", container_id], timeout=30)
+            raise
+        finally:
+            cidfile.unlink(missing_ok=True)
+
+
 def _image_digest(image: str) -> str:
     if "@sha256:" in image:
         return image.split("@", 1)[1]
@@ -1089,18 +1207,20 @@ def execute(
             evidence.parent / "protected-python-base",
             base_sha,
         )
-        plan = python_runtime_plan(
-            target=target,
-            platform=platform,
-            evidence=evidence,
-            protected_base_manifest=protected_base_manifest,
-            profile=profile,
-            base_sha=base_sha,
-            head_sha=head_sha,
-        )
-        for command in plan:
-            _run(command)
-        scratch = evidence.parent / "runtime-output"
+        scratch = evidence.parent / "extracted-runtime"
+        with _bounded_workspace(profile) as storage:
+            plan = python_runtime_plan(
+                storage=storage,
+                target=target,
+                platform=platform,
+                evidence=evidence,
+                protected_base_manifest=protected_base_manifest,
+                profile=profile,
+                base_sha=base_sha,
+                head_sha=head_sha,
+            )
+            _run_plan(plan, storage)
+            _extract_payload(storage / "runtime-output" / "data", scratch, verifier.python_payload(profile), verifier)
         policy_digest = verifier.verify_python_evidence(scratch, root=target, profile=profile, base_sha=base_sha)
         _promote(
             scratch=scratch,
@@ -1115,15 +1235,17 @@ def execute(
             policy_digest=policy_digest,
         )
     elif profile == "node":
-        plan, policy = node_runtime_plan(
-            target=target,
-            platform=platform,
-            evidence=evidence,
-            base_sha=base_sha,
-        )
-        for command in plan:
-            _run(command)
-        scratch = evidence.parent / "runtime-output"
+        scratch = evidence.parent / "extracted-runtime"
+        with _bounded_workspace(profile) as storage:
+            plan, policy = node_runtime_plan(
+                storage=storage,
+                target=target,
+                platform=platform,
+                evidence=evidence,
+                base_sha=base_sha,
+            )
+            _run_plan(plan, storage)
+            _extract_payload(storage / "runtime-output" / "data", scratch, verifier.NODE_EVIDENCE_FILES, verifier)
         verifier.verify_node_evidence(scratch, policy)
         _promote(
             scratch=scratch,
