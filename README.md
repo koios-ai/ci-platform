@@ -427,9 +427,14 @@ same-SHA lifecycle reuse still requires external enforcement.
 
 The REST adapter now enumerates every matching workflow run ID and every
 attempt, including zero-job `startup_failure` rows, and rechecks the complete
-inventory before and after label writes. Any newer failed, cancelled, queued,
-or incomplete attempt blocks the selected success. This remains a hard
-no-cutover blocker until hosted API fixtures prove the inventory is complete.
+inventory before and after label writes. Page counts must agree, attempts
+must be contiguous, and the selected success must agree with the run detail.
+Retries can retain the original dispatch creation time. Every other matching
+dispatch must have finished strictly before the selected dispatch began.
+Overlaps and timestamp ties require a fresh dispatch after outstanding work
+finishes. A newer attempt of the selected run blocks even if it created no
+jobs. This remains a hard no-cutover blocker until hosted API fixtures prove
+the inventory is complete.
 
 The new `final-subject-v1.yml` calls the reusable final workflow by immutable
 platform SHA for all five supported profiles and then terminates. The narrowly
