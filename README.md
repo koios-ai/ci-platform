@@ -261,8 +261,11 @@ one successful gate cannot mint the other context.
 `Security / required` also folds in native DeepSource evidence when the exact
 protected-base commit contains `.deepsource.toml`. The immutable platform
 publisher polls commit statuses and check runs for the exact PR head, pins the
-native DeepSource App/status identities, requires every configured Python
-dependency context and the unique newest App-owned `DeepSource analysis` check,
+native DeepSource App/status identities, and requires a distinct status for
+each enabled analyzer (Python, Docker, Secrets or Test coverage) and each
+configured Python dependency file. Unknown enabled analyzers, duplicate
+names, ambiguous dependency basenames and empty active policies fail closed.
+The publisher also requires the unique newest App-owned `DeepSource analysis` check
 and includes a digest of that evidence in the published check. Missing,
 pending, duplicated, malformed, failed, timed-out, or unavailable analysis
 evidence fails closed. Separate Python and Docker commit statuses do not

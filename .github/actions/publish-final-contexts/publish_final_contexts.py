@@ -28,6 +28,12 @@ DEFAULT_BRANCH = "main"
 GITHUB_ACTIONS_APP = {"id": 15368, "slug": "github-actions"}
 DEEPSOURCE_CHECK_APP = {"id": 16372, "slug": "deepsource-io"}
 DEEPSOURCE_ANALYSIS_CHECK = "DeepSource analysis"
+DEEPSOURCE_ANALYZERS = {
+    "python": "DeepSource: Python",
+    "docker": "DeepSource: Docker",
+    "secrets": "DeepSource: Secrets",
+    "test-coverage": "DeepSource: Test coverage",
+}
 DEEPSOURCE_STATUS_CREATOR = {
     "id": 42547082,
     "login": "deepsource-io[bot]",
@@ -58,6 +64,7 @@ class DeepSourcePolicy:
     """Trusted base-branch policy derived from the checked-in vendor config."""
 
     __slots__ = (
+        "analyzer_contexts",
         "config_blob_sha",
         "dependency_contexts",
         "test_coverage_enabled",
@@ -67,11 +74,12 @@ class DeepSourcePolicy:
         self,
         *,
         config_blob_sha: str,
-        test_coverage_enabled: bool,
+        analyzer_contexts: frozenset[str],
         dependency_contexts: frozenset[str],
     ) -> None:
         self.config_blob_sha = config_blob_sha
-        self.test_coverage_enabled = test_coverage_enabled
+        self.analyzer_contexts = analyzer_contexts
+        self.test_coverage_enabled = DEEPSOURCE_ANALYZERS["test-coverage"] in analyzer_contexts
         self.dependency_contexts = dependency_contexts
 
 
@@ -133,7 +141,9 @@ def parse_deepsource_policy(raw: bytes, config_blob_sha: str) -> DeepSourcePolic
     if not isinstance(analyzers, list) or not analyzers:
         raise ValueError("DeepSource config has no analyzers")
 
-    test_coverage_enabled = False
+    names: set[str] = set()
+    required: set[str] = set()
+    reserved = {value.casefold() for value in (*DEEPSOURCE_ANALYZERS.values(), "DeepSource: AI Review")}
     dependencies: set[str] = set()
     for index, analyzer in enumerate(analyzers):
         if not isinstance(analyzer, Mapping):
@@ -142,10 +152,14 @@ def parse_deepsource_policy(raw: bytes, config_blob_sha: str) -> DeepSourcePolic
         enabled = analyzer.get("enabled", True)
         if not isinstance(name, str) or not name or not isinstance(enabled, bool):
             raise ValueError(f"DeepSource analyzer {index} has an invalid name or enabled flag")
+        if name in names:
+            raise ValueError(f"DeepSource analyzer {index} is duplicated")
+        names.add(name)
         if not enabled:
             continue
-        if name == "test-coverage":
-            test_coverage_enabled = True
+        if name not in DEEPSOURCE_ANALYZERS:
+            raise ValueError(f"DeepSource analyzer {index} has no trusted status mapping")
+        required.add(DEEPSOURCE_ANALYZERS[name])
         if name != "python":
             continue
         meta = analyzer.get("meta", {})
@@ -160,10 +174,16 @@ def parse_deepsource_policy(raw: bytes, config_blob_sha: str) -> DeepSourcePolic
             path = pathlib.PurePosixPath(value)
             if path.is_absolute() or ".." in path.parts or path.name in {"", ".", ".."}:
                 raise ValueError("DeepSource dependency path escapes the repository")
-            dependencies.add(f"DeepSource: {path.name}")
+            context = f"DeepSource: {path.name}"
+            if context.casefold() in reserved or _is_deepsource_ai_review(context):
+                raise ValueError("DeepSource dependency context is ambiguous")
+            reserved.add(context.casefold())
+            dependencies.add(context)
+    if not required:
+        raise ValueError("DeepSource config has no enabled analyzers")
     return DeepSourcePolicy(
         config_blob_sha=config_blob_sha,
-        test_coverage_enabled=test_coverage_enabled,
+        analyzer_contexts=frozenset(required),
         dependency_contexts=frozenset(dependencies),
     )
 
@@ -191,6 +211,7 @@ def _deepsource_evaluation(
         "state": state,
         "config_blob_sha": policy.config_blob_sha if policy else "not-configured",
         "test_coverage_enabled": policy.test_coverage_enabled if policy else False,
+        "analyzer_contexts": sorted(policy.analyzer_contexts) if policy else [],
         "dependency_contexts": sorted(policy.dependency_contexts) if policy else [],
         "statuses": [
             {
@@ -307,7 +328,7 @@ def evaluate_deepsource_signals(
     repository: str,
     head_sha: str,
 ) -> DeepSourceEvaluation:
-    """Require newest exact-provider statuses and configured dependency contexts."""
+    """Require newest provider results for every enabled analyzer and dependency."""
     if not FULL_SHA.fullmatch(head_sha):
         raise ValueError("DeepSource target head SHA is malformed")
 
@@ -390,8 +411,8 @@ def evaluate_deepsource_signals(
             details=identity_failures,
         )
 
-    selected_by_context = {str(item.get("context")): item for item in selected}
-    missing_dependencies = sorted(policy.dependency_contexts - set(selected_by_context))
+    observed = {str(item.get("context")) for item in selected}
+    missing_contexts = sorted((policy.analyzer_contexts | policy.dependency_contexts) - observed)
 
     analysis_checks: list[Mapping[str, Any]] = []
     check_failures: list[str] = []
@@ -454,10 +475,10 @@ def evaluate_deepsource_signals(
             checks=selected_checks,
             details=(*status_failures, *check_failures),
         )
-    if not selected or missing_dependencies or status_pending or check_pending:
+    if not selected or missing_contexts or status_pending or check_pending:
         details = [
             *(["no non-ignored native DeepSource status"] if not selected else []),
-            *[f"missing {context}" for context in missing_dependencies],
+            *[f"missing {context}" for context in missing_contexts],
             *[f"pending {context}" for context in status_pending],
             *[f"pending check {name}" for name in check_pending],
         ]
