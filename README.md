@@ -366,7 +366,10 @@ diagnostic until the trusted supervisor and bounded-output blockers are closed.
 
 The active npm runtime admits only the supported package-lock v3 subset: every
 non-root package must use an official registry tarball and one canonical
-SHA-512 SRI, and unknown/source-bearing lock fields fail closed. pnpm and Yarn
+SHA-512 SRI, and unknown/source-bearing lock fields fail closed. The supported
+metadata subset includes a single glibc or musl selector and up to eight
+HTTPS funding strings or descriptors with a URL and optional type. The
+runtime never fetches funding links and keeps npm funding disabled. pnpm and Yarn
 locks receive bounded structural YAML screening but cannot run until their
 manager artifacts are digest-bound. Python Bandit receives the immutable
 `contract/bandit-v1.ini` through `--ini`, preventing a candidate `.bandit`
