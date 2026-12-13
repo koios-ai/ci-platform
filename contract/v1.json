@@ -418,7 +418,8 @@
   "x-platform-toolchain-integrity": {
     "control_plane_python": "3.12.13",
     "requirements_file": "requirements-dev.txt",
-    "requirements_state": "exact-versions-without-hashes",
+    "requirements_state": "linux-wheel-lock-hosted-unverified",
+    "linux_lockfile": "requirements-dev-linux.lock",
     "immutable_supply_chain_proven": false,
     "required_resolution": [
       "hash-locked-requirements-with-require-hashes",
