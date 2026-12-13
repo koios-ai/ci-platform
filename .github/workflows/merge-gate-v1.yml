@@ -270,6 +270,11 @@ jobs:
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: "3.12.13"
+      - name: Install pinned runtime supervisor dependencies
+        shell: bash
+        run: |
+          python -I -m pip --isolated install --disable-pip-version-check --only-binary=:all: --require-hashes --force-reinstall --requirement platform/requirements-dev-linux.lock
+          python -I -m pip check
       - name: Run target only inside constrained digest-pinned containers
         shell: bash
         env:
@@ -338,7 +343,7 @@ jobs:
           PLATFORM_SHA: ${{ job.workflow_sha }}
           WORKFLOW_ATTEMPT: ${{ github.run_attempt }}
         run: >-
-          python -I platform/scripts/verify_runtime_evidence.py
+          python -I -B platform/scripts/verify_runtime_evidence.py
           --root target --evidence-dir runtime-evidence
           --profile "$CI_PROFILE" --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA"
           --platform-sha "$PLATFORM_SHA" --workflow-attempt "$WORKFLOW_ATTEMPT"

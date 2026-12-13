@@ -1,7 +1,7 @@
 **
 !docker/
 !docker/ci-python-runtime.Dockerfile
-!requirements-dev.txt
+!requirements-dev-linux.lock
 !contract/
 !contract/coverage-v1.ini
 !contract/mypy-v1.ini

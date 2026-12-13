@@ -5,11 +5,12 @@ ENV PATH="/opt/ci-platform-venv/bin:${PATH}" \
     PIP_NO_CACHE_DIR=1 \
     PYTHONDONTWRITEBYTECODE=1
 
-COPY requirements-dev.txt /tmp/ci-platform-requirements-dev.txt
+COPY requirements-dev-linux.lock /tmp/ci-platform-requirements.lock
 RUN python -m venv /opt/ci-platform-venv \
-    && /opt/ci-platform-venv/bin/python -m pip install --requirement /tmp/ci-platform-requirements-dev.txt \
+    && /opt/ci-platform-venv/bin/python -I -m pip --isolated install --disable-pip-version-check \
+        --only-binary=:all: --require-hashes --force-reinstall --requirement /tmp/ci-platform-requirements.lock \
     && /opt/ci-platform-venv/bin/python -m pip check \
-    && rm /tmp/ci-platform-requirements-dev.txt
+    && rm /tmp/ci-platform-requirements.lock
 
 COPY contract/coverage-v1.ini contract/mypy-v1.ini contract/pytest-v1.ini /opt/ci-platform/contract/
 COPY scripts/run_module_isolated.py scripts/run_platform_script.py scripts/run_pytest_isolated.py scripts/run_test_policy.py scripts/test_policy.py /opt/ci-platform/scripts/

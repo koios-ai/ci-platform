@@ -126,6 +126,8 @@ def container_command(
         "docker",
         "run",
         "--rm",
+        "--log-driver",
+        "none",
         "--read-only",
         "--user",
         "65532:65532",
@@ -985,12 +987,18 @@ def _docker_environment() -> dict[str, str]:
 def _run(
     command: Sequence[str], *, timeout: int = 3600, capture_output: bool = False
 ) -> subprocess.CompletedProcess[str]:
+    # Only the trusted image inspection needs a result. Target output never
+    # reaches workflow command processing or a daemon log on the runner.
+    if capture_output and list(command[:3]) != ["docker", "image", "inspect"]:
+        raise ValueError("only image inspection may return Docker output")
     return subprocess.run(
         list(command),
         check=True,
         timeout=timeout,
         text=True,
-        capture_output=capture_output,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE if capture_output else subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
         env=_docker_environment(),
     )
 
@@ -1093,19 +1101,18 @@ def execute(
         for command in plan:
             _run(command)
         scratch = evidence.parent / "runtime-output"
-        verifier.verify_python_evidence(scratch, profile=profile, base_sha=base_sha)
-        summary = json.loads((scratch / "test-policy-summary.json").read_text(encoding="utf-8"))
+        policy_digest = verifier.verify_python_evidence(scratch, root=target, profile=profile, base_sha=base_sha)
         _promote(
             scratch=scratch,
             evidence=evidence,
-            payload_files=verifier.PYTHON_EVIDENCE_FILES,
+            payload_files=verifier.python_payload(profile),
             profile=profile,
             base_sha=base_sha,
             head_sha=head_sha,
             platform_sha=platform_sha,
             workflow_attempt=workflow_attempt,
             image_digest=_image_digest(PYTHON_RUNTIME_IMAGE),
-            policy_digest=summary["policy_digest"],
+            policy_digest=policy_digest,
         )
     elif profile == "node":
         plan, policy = node_runtime_plan(

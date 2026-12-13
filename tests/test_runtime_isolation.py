@@ -46,6 +46,7 @@ def test_runtime_container_plan_has_closed_security_boundary(tmp_path: Path) -> 
     nul = "\0"
     assert command[:3] == ["docker", "run", "--rm"]
     for required in (
+        "--log-driver\0none",
         "--read-only",
         f"--user{nul}65532:65532",
         "--cap-drop\0ALL",
@@ -515,7 +516,7 @@ def test_docker_context_is_an_exact_runtime_input_allowlist() -> None:
     allowed = {
         "!docker/",
         "!docker/ci-python-runtime.Dockerfile",
-        "!requirements-dev.txt",
+        "!requirements-dev-linux.lock",
         "!contract/",
         "!contract/coverage-v1.ini",
         "!contract/mypy-v1.ini",
@@ -531,6 +532,11 @@ def test_docker_context_is_an_exact_runtime_input_allowlist() -> None:
     assert all(not item.startswith("!.") for item in allowed)
 
     dockerfile = (ROOT / "docker" / "ci-python-runtime.Dockerfile").read_text(encoding="utf-8")
+    assert "COPY requirements-dev-linux.lock /tmp/ci-platform-requirements.lock" in dockerfile
+    assert (
+        "--only-binary=:all: --require-hashes --force-reinstall --requirement /tmp/ci-platform-requirements.lock"
+        in dockerfile
+    )
     assert "COPY contract /" not in dockerfile
     assert "COPY scripts /" not in dockerfile
     for relative in ("coverage-v1.ini", "mypy-v1.ini", "pytest-v1.ini"):
@@ -557,7 +563,7 @@ def test_fresh_verifier_rejects_zero_skipped_or_unallowlisted_python_evidence(tm
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="zero"):
-        module.verify_python_evidence(evidence, profile="python", base_sha="a" * 40)
+        module.verify_python_evidence(evidence, root=tmp_path, profile="python", base_sha="a" * 40)
 
     (evidence / "unexpected.txt").write_text("surplus\n", encoding="utf-8")
     with pytest.raises(ValueError, match="allowlist"):
@@ -683,3 +689,56 @@ def test_runtime_attestation_binds_payload_and_all_execution_provenance(tmp_path
     (evidence / "proof.txt").write_text("mutated\n", encoding="utf-8")
     with pytest.raises(ValueError, match="digest"):
         module.verify_attestation(evidence, {"proof.txt"}, **context)
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        "",
+        '<testcase classname="a" name="test_one"><failure/></testcase>',
+        '<testcase classname="a" name="test_one"><skipped/></testcase>',
+        '<testcase classname="a" name="test_one"/><testcase classname="a" name="test_two"/>',
+    ],
+)
+def test_verifier_recounts_junit_outcomes(tmp_path: Path, record: str) -> None:
+    verifier = load_module(VERIFY, "case_checks")
+    report = tmp_path / "junit.xml"
+    report.write_text(
+        f'<testsuite tests="1" failures="0" errors="0" skipped="0">{record}</testsuite>', encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="JUnit"):
+        verifier._junit_results(report)
+
+
+def test_verifier_checks_checkout_revision_and_clean_tree(tmp_path: Path) -> None:
+    verifier = load_module(VERIFY, "platform_checkout")
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "script.py").write_text("pass", encoding="utf-8")
+    subprocess.run(["git", "add", "script.py"], cwd=tmp_path, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.invalid", "commit", "-m", "base"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+    )
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_path, text=True).strip()
+    verifier.verify_platform_checkout(tmp_path, sha)
+    with pytest.raises(ValueError, match="platform checkout"):
+        verifier.verify_platform_checkout(tmp_path, "1" * 40)
+    (tmp_path / "script.py").write_text("changed", encoding="utf-8")
+    with pytest.raises(ValueError, match="platform checkout"):
+        verifier.verify_platform_checkout(tmp_path, sha)
+
+
+def test_runtime_logs_are_not_forwarded(monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = load_module(RUNTIME, "runtime_streams")
+
+    def record(command: list[str], **kwargs: Any) -> None:
+        assert command == ["docker", "run"]
+        assert kwargs["stdout"] == kwargs["stderr"] == kwargs["stdin"] == subprocess.DEVNULL
+        assert kwargs["check"] is True
+
+    monkeypatch.setattr(subprocess, "run", record)
+    runtime._run(["docker", "run"])
+    with pytest.raises(ValueError, match="image inspection"):
+        runtime._run(["docker", "run"], capture_output=True)

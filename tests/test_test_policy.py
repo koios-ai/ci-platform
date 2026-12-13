@@ -521,6 +521,63 @@ def test_xdist_is_optional_and_never_force_registered(monkeypatch: pytest.Monkey
     assert ["-n", "auto"] not in [hermetic_command[index : index + 2] for index in range(len(hermetic_command))]
 
 
+def _exercise_fresh_verifier(workspace: Path, base_sha: str, digest: str) -> None:
+    """Run from a separate workspace just like the artifact download job."""
+    workspace.mkdir()
+    platform = workspace / "platform"
+    scripts = platform / "scripts"
+    scripts.mkdir(parents=True)
+    for name in ("evaluate_coverage.py", "test_policy.py", "verify_runtime_evidence.py"):
+        (scripts / name).write_bytes((ROOT / "scripts" / name).read_bytes())
+    subprocess.run(["git", "init"], cwd=platform, check=True, capture_output=True)
+    subprocess.run(["git", "add", "scripts"], cwd=platform, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.invalid", "commit", "-m", "platform"],
+        cwd=platform,
+        check=True,
+        capture_output=True,
+    )
+    platform_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=platform, text=True).strip()
+    runtime = load_module(ROOT / "scripts" / "run_isolated_runtime.py", "runtime_promotion")
+    verifier = load_module(ROOT / "scripts" / "verify_runtime_evidence.py", "bundle_verifier")
+    runtime._promote(
+        scratch=workspace.parent / "evidence",
+        evidence=workspace / "runtime-evidence",
+        payload_files=verifier.CRITICAL_EVIDENCE_FILES,
+        profile="critical-ml",
+        base_sha=base_sha,
+        head_sha=base_sha,
+        platform_sha=platform_sha,
+        workflow_attempt=1,
+        image_digest="sha256:" + "a" * 64,
+        policy_digest=digest,
+    )
+    command = [
+        sys.executable,
+        "-I",
+        "-B",
+        "platform/scripts/verify_runtime_evidence.py",
+        "--root",
+        "..",
+        "--evidence-dir",
+        "runtime-evidence",
+        "--profile",
+        "critical-ml",
+        "--base-sha",
+        base_sha,
+        "--head-sha",
+        base_sha,
+        "--platform-sha",
+        platform_sha,
+        "--workflow-attempt",
+        "1",
+        "--coverage-output",
+        "coverage-summary.json",
+    ]
+    subprocess.run(command, cwd=workspace, check=True, timeout=30)
+    assert json.loads((workspace / "coverage-summary.json").read_bytes())["status"] == "passed"
+
+
 def test_critical_policy_executes_with_plugin_autoload_disabled_without_checkout_cache(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -535,7 +592,13 @@ def test_critical_policy_executes_with_plugin_autoload_disabled_without_checkout
     critical_tests = {category: [f"tests/test_{category}.py"] for category in sorted(runner.CRITICAL_CATEGORIES)}
     for category, paths in critical_tests.items():
         (tmp_path / paths[0]).write_text(
-            f"from src import VALUE\n\ndef test_{category}():\n    assert VALUE == 1\n",
+            (
+                "import pytest\nfrom src import VALUE\n\n"
+                '@pytest.mark.parametrize("value", ["é", "plain"])\n'
+                "def test_schema(value):\n    assert VALUE == 1 and value\n"
+                if category == "schema"
+                else f"from src import VALUE\n\ndef test_{category}():\n    assert VALUE == 1\n"
+            ),
             encoding="utf-8",
         )
     policy = {
@@ -575,7 +638,38 @@ def test_critical_policy_executes_with_plugin_autoload_disabled_without_checkout
     )
 
     assert summary["status"] == "passed"
-    assert summary["test_counts"]["tests"] == 5
+    assert summary["test_counts"]["tests"] == 6
+    verifier = load_module(ROOT / "scripts" / "verify_runtime_evidence.py", "fresh_critical_verifier")
+    evidence = tmp_path / "evidence"
+    for filename in ("coverage.xml", "coverage.json"):
+        (tmp_path / filename).replace(evidence / filename)
+
+    def verify() -> str:
+        return verifier.verify_python_evidence(evidence, root=tmp_path, profile="critical-ml", base_sha=base_sha)
+
+    assert verify() == policy_module.canonical_policy_digest(policy_module.validate_test_policy(policy))
+    _exercise_fresh_verifier(tmp_path / "workspace", base_sha, summary["policy_digest"])
+    summary_path = evidence / "test-policy-summary.json"
+    original = summary_path.read_bytes()
+    for mutation in ({"policy_digest": "0" * 64}, {"test_roots": ["tests/other"]}, {"marker_exclusions": ["slow"]}):
+        summary_path.write_text(json.dumps({**json.loads(original), **mutation}), encoding="utf-8")
+        with pytest.raises(ValueError, match="not bound"):
+            verify()
+    summary_path.write_bytes(original)
+
+    critical_path = evidence / "critical-safety-summary.json"
+    critical = json.loads(critical_path.read_bytes())
+    critical_path.write_text(json.dumps({**critical, "categories": {}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="protected policy"):
+        verify()
+    junit = evidence / "critical-junit.xml"
+    changed = junit.read_bytes().replace(b'name="test_model"', b'name="test_other"')
+    assert changed != junit.read_bytes()
+    junit.write_bytes(changed)
+    critical["junit_digest"] = hashlib.sha256(changed).hexdigest()
+    critical_path.write_text(json.dumps(critical), encoding="utf-8")
+    with pytest.raises(ValueError, match="execution records disagree"):
+        verify()
     assert not (tmp_path / ".pytest_cache").exists()
     assert not policy_module.pytest_basetemp_path(tmp_path / "evidence" / "pytest-junit.xml", "full").exists()
     assert not policy_module.pytest_basetemp_path(

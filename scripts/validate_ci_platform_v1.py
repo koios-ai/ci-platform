@@ -1009,13 +1009,14 @@ def validate_workflow(root: Path) -> None:
             step.get("with", {}).get("python-version") != "3.12.13" for step in setup_python_steps
         ):
             raise ValueError("merge gate control-plane Python patch version is not immutable")
-        for lane in ("fast-deterministic", "deterministic", "security", "coverage"):
+        for lane in ("fast-deterministic", "deterministic", "security", "runtime-evidence", "coverage"):
             installs = [step for step in jobs[lane]["steps"] if str(step.get("name", "")).startswith("Install pinned ")]
             expected = LOCKED_INSTALL + "platform/" + LINUX_LOCK + "\npython -I -m pip check"
             if len(installs) != 1 or installs[0] != {
                 "name": {
                     "fast-deterministic": "Install pinned platform-only fast tools",
                     "coverage": "Install pinned verifier-only dependencies",
+                    "runtime-evidence": "Install pinned runtime supervisor dependencies",
                 }.get(lane, "Install pinned platform runner dependencies"),
                 "shell": "bash",
                 "run": expected + "\n",
@@ -1129,7 +1130,7 @@ def validate_workflow(root: Path) -> None:
             "run_isolated_runtime.py" not in runtime_raw
             or "upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a" not in runtime_raw
             or "/var/run/docker.sock" in runtime_raw
-            or "verify_runtime_evidence.py" not in coverage_raw
+            or "python -I -B platform/scripts/verify_runtime_evidence.py" not in coverage_raw
             or "download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c" not in coverage_raw
             or "pending unforgeable target-supervisor hosted canary" not in coverage_raw
         ):
