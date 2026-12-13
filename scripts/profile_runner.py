@@ -447,6 +447,12 @@ def execute(
     runner: Runner | None = None,
 ) -> None:
     """Execute one closed profile lane after validating its prerequisites."""
+    # The runner starts in the workspace but tools execute from the target.
+    # Anchor every caller path before changing the subprocess working directory.
+    root = root.absolute()
+    platform_root = platform_root.absolute() if platform_root is not None else None
+    evidence_dir = evidence_dir.absolute() if evidence_dir is not None else None
+    target_site = target_site.absolute() if target_site is not None else None
     _reject_nonregular_tracked_entries(root)
     if profile == "baseline" and lane == "deterministic":
         if lane != "deterministic":

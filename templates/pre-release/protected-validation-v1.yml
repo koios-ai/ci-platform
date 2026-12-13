@@ -1,0 +1,273 @@
+name: Protected validation preview / __CI_PLATFORM_PROFILE__
+
+# Diagnostic preview only. Not an installable controller or required check.
+'on':
+  push:
+    branches: [main]
+  schedule:
+    - cron: '37 3 * * 1'
+
+permissions: {}
+concurrency:
+  group: protected-${{ github.repository_id }}-${{ github.event_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+  cancel-in-progress: false
+
+jobs:
+  bind:
+    name: Verify protected event and pinned caller
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      base_sha: ${{ steps.event.outputs.base_sha }}
+    steps:
+      - name: Check out immutable platform source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: koios-ai/ci-platform
+          ref: '__CI_PLATFORM_FULL_SHA__'
+          path: platform
+          persist-credentials: false
+      - name: Check out exact untrusted target
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          path: target
+          persist-credentials: false
+      - name: Set up pinned Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.12.13"
+      - name: Bind exact protected revision
+        id: event
+        shell: bash
+        env:
+          CI_PROFILE: __CI_PLATFORM_PROFILE__
+          PLATFORM_SHA: '__CI_PLATFORM_FULL_SHA__'
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          EVENT_REPOSITORY: ${{ github.event.repository.full_name }}
+          EVENT_REPOSITORY_ID: ${{ github.event.repository.id }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.event.after }}
+          PUSH_REF: ${{ github.event.ref }}
+          CREATED: ${{ toJSON(github.event.created) }}
+          DELETED: ${{ toJSON(github.event.deleted) }}
+          FORCED: ${{ toJSON(github.event.forced) }}
+          CRON: ${{ github.event.schedule }}
+        run: python -I -B platform/scripts/protected_validation.py
+
+  deterministic:
+    name: Protected deterministic
+    needs: bind
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Check out immutable platform source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: koios-ai/ci-platform
+          ref: '__CI_PLATFORM_FULL_SHA__'
+          path: platform
+          persist-credentials: false
+      - name: Check out exact untrusted target
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          path: target
+          persist-credentials: false
+      - name: Set up pinned Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.12.13"
+      - name: Install pinned platform runner dependencies
+        shell: bash
+        run: |
+          python -I -m pip --isolated install --disable-pip-version-check --only-binary=:all: --require-hashes --force-reinstall --requirement platform/requirements-dev-linux.lock
+          python -I -m pip check
+      - name: Execute platform profile
+        shell: bash
+        env:
+          BASE_SHA: ${{ needs.bind.outputs.base_sha }}
+        run: >-
+          python -I -B platform/scripts/profile_runner.py --execute
+          --profile __CI_PLATFORM_PROFILE__ --lane deterministic
+          --root target --platform-root platform
+          --base-sha "$BASE_SHA" --head-sha "$GITHUB_SHA"
+
+  security:
+    name: Protected security
+    needs: bind
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Check out immutable platform source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: koios-ai/ci-platform
+          ref: '__CI_PLATFORM_FULL_SHA__'
+          path: platform
+          persist-credentials: false
+      - name: Check out exact untrusted target
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          path: target
+          persist-credentials: false
+      - name: Set up pinned Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.12.13"
+      - name: Install pinned platform runner dependencies
+        shell: bash
+        run: |
+          python -I -m pip --isolated install --disable-pip-version-check --only-binary=:all: --require-hashes --force-reinstall --requirement platform/requirements-dev-linux.lock
+          python -I -m pip check
+      - name: Execute platform profile
+        shell: bash
+        env:
+          BASE_SHA: ${{ needs.bind.outputs.base_sha }}
+        run: >-
+          python -I -B platform/scripts/profile_runner.py --execute
+          --profile __CI_PLATFORM_PROFILE__ --lane security
+          --root target --platform-root platform
+          --base-sha "$BASE_SHA" --head-sha "$GITHUB_SHA"
+
+  runtime:
+    name: Protected runtime
+    needs: [bind, deterministic, security]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Check out immutable platform source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: koios-ai/ci-platform
+          ref: '__CI_PLATFORM_FULL_SHA__'
+          path: platform
+          persist-credentials: false
+      - name: Check out exact untrusted target
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          path: target
+          persist-credentials: false
+      - name: Set up pinned Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.12.13"
+      - name: Install pinned platform runner dependencies
+        shell: bash
+        run: |
+          python -I -m pip --isolated install --disable-pip-version-check --only-binary=:all: --require-hashes --force-reinstall --requirement platform/requirements-dev-linux.lock
+          python -I -m pip check
+      - name: Run target only inside constrained digest-pinned containers
+        shell: bash
+        env:
+          CI_PROFILE: __CI_PLATFORM_PROFILE__
+          BASE_SHA: ${{ needs.bind.outputs.base_sha }}
+          HEAD_SHA: ${{ github.sha }}
+          PLATFORM_SHA: '__CI_PLATFORM_FULL_SHA__'
+          WORKFLOW_ATTEMPT: ${{ github.run_attempt }}
+        run: >-
+          python -I -B platform/scripts/run_isolated_runtime.py
+          --target target --platform platform
+          --evidence-dir "$RUNNER_TEMP/ci-platform-runtime-evidence"
+          --profile "$CI_PROFILE" --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA"
+          --platform-sha "$PLATFORM_SHA" --workflow-attempt "$WORKFLOW_ATTEMPT"
+      - name: Upload same-attempt bounded runtime evidence
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: protected-runtime-${{ github.run_id }}-${{ github.run_attempt }}-__CI_PLATFORM_PROFILE__
+          path: ${{ runner.temp }}/ci-platform-runtime-evidence
+          if-no-files-found: error
+          retention-days: 1
+
+  verify:
+    name: Protected verify
+    needs: [bind, runtime]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out immutable platform source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: koios-ai/ci-platform
+          ref: '__CI_PLATFORM_FULL_SHA__'
+          path: platform
+          persist-credentials: false
+      - name: Check out exact untrusted target
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          path: target
+          persist-credentials: false
+      - name: Download only this workflow attempt runtime artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: protected-runtime-${{ github.run_id }}-${{ github.run_attempt }}-__CI_PLATFORM_PROFILE__
+          path: runtime-evidence
+      - name: Set up pinned Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.12.13"
+      - name: Install pinned platform runner dependencies
+        shell: bash
+        run: |
+          python -I -m pip --isolated install --disable-pip-version-check --only-binary=:all: --require-hashes --force-reinstall --requirement platform/requirements-dev-linux.lock
+          python -I -m pip check
+      - name: Verify bounded provenance and coverage in a fresh job
+        shell: bash
+        env:
+          CI_PROFILE: __CI_PLATFORM_PROFILE__
+          BASE_SHA: ${{ needs.bind.outputs.base_sha }}
+          HEAD_SHA: ${{ github.sha }}
+          PLATFORM_SHA: '__CI_PLATFORM_FULL_SHA__'
+          WORKFLOW_ATTEMPT: ${{ github.run_attempt }}
+        run: >-
+          python -I -B platform/scripts/verify_runtime_evidence.py
+          --root target --evidence-dir runtime-evidence
+          --profile "$CI_PROFILE" --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA"
+          --platform-sha "$PLATFORM_SHA" --workflow-attempt "$WORKFLOW_ATTEMPT"
+          --coverage-output "$RUNNER_TEMP/ci-platform-coverage-summary.json"
+
+  report:
+    name: Protected diagnostics only
+    if: always()
+    needs: [bind, deterministic, security, runtime, verify]
+    permissions: {}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Record independent outcomes without publishing a merge status
+        shell: bash
+        env:
+          BIND: ${{ needs.bind.result }}
+          DETERMINISTIC: ${{ needs.deterministic.result }}
+          SECURITY: ${{ needs.security.result }}
+          RUNTIME: ${{ needs.runtime.result }}
+          VERIFY: ${{ needs.verify.result }}
+        run: |
+          echo "event=$GITHUB_EVENT_NAME revision=$GITHUB_SHA attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_STEP_SUMMARY"
+          echo "bind=$BIND deterministic=$DETERMINISTIC security=$SECURITY runtime=$RUNTIME verify=$VERIFY" >> "$GITHUB_STEP_SUMMARY"
+          for outcome in "$BIND" "$DETERMINISTIC" "$SECURITY" "$RUNTIME" "$VERIFY"; do
+            if [[ "$outcome" != success ]]; then
+              echo "::error::Protected validation failed or did not finish."
+              exit 1
+            fi
+          done
+          echo "::error::Diagnostic evidence only. Independent hosted supervisor verification remains required."
+          exit 1

@@ -478,6 +478,31 @@ workflow, or use a supported `workflow_dispatch`/`repository_dispatch` path
 with promoter-bound run identity and fresh exact-head Security/Coverage
 readback. No synthetic provider pass is permitted.
 
+## Protected branch and scheduled diagnostics
+
+The inactive preview at `templates/pre-release/protected-validation-v1.yml`
+is outside the managed consumer set. Do not install it or use its results for
+admission. It has no scheduled effect in this repository. The provisional
+weekly schedule limits repeat compute while the costs of individual profiles
+remain unmeasured.
+
+The preview uses a fixed profile and a full platform commit. A protected
+`main` push uses the previous tip as policy and diff base, including for a
+multi-commit push. The scheduled job checks the protected tip against its own
+policy, including the full test suite and global coverage where applicable.
+It makes no claim about changed lines. The binding step checks both checkouts,
+the precise caller bytes and the platform lock. It rejects branch creation,
+deletion, forced updates and non-ancestor bases. This checks consistency only.
+An independent authority must verify the assigned profile and supported pin.
+
+Deterministic and security jobs run independently after binding. The isolated
+runtime requires both and uploads one short-lived artifact. A fresh job
+checks the matching attempt and evaluates applicable coverage. No step reads
+PR labels, contacts a review provider or publishes a required check. The
+summary reports the individual job outcomes and deliberately fails until
+supervisor integrity, hosted delivery, failure notification and recovery
+have been independently verified. Existing deployment controls are unchanged.
+
 ## Heavy final evidence
 
 `reusable-final.yml` runs from an immutable full platform SHA with read-only
