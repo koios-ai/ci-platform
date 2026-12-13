@@ -189,6 +189,79 @@ def test_python_networked_fetch_rejects_url_vcs_local_and_unpinned_dependencies(
         )
 
 
+@pytest.mark.parametrize(
+    ("root_manifest", "child", "error"),
+    [
+        (None, None, "pinned requirements.txt"),
+        (b"-r pins.txt\n", None, "unavailable"),
+        (b"-c pins.txt\n", b"sample>=1\n", "closed exact registry pin"),
+        (b"-r pins.txt\n", b"-r requirements.txt\n", "cycle"),
+        (b"--constraint pins.txt\n", b"#" * 256_001, "oversized"),
+        (b"-r pins.txt\n", b"\xff", "unavailable"),
+        (b"".join(f"-r pin{i}.txt\n".encode() for i in range(8)), None, "oversized"),
+    ],
+    ids=["pyproject-only", "missing", "unpinned", "cycle", "bytes", "encoding", "count"],
+)
+def test_python_manifest_preflight_matches_runtime(
+    tmp_path: Path, root_manifest: bytes | None, child: bytes | None, error: str
+) -> None:
+    runner = load_module(PROFILE_RUNNER, "manifest_preflight")
+    runtime = load_module(RUNTIME, "manifest_runtime")
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+    if root_manifest is not None:
+        (target / "requirements.txt").write_bytes(root_manifest)
+    if child is not None:
+        (target / "pins.txt").write_bytes(child)
+    for i in range(8):
+        (target / f"pin{i}.txt").write_bytes(b"sample==1\n")
+    for profile in ("python", "critical-ml"):
+        with pytest.raises(ValueError, match=error):
+            runner.plan(profile, target, lane="deterministic", platform_root=ROOT)
+    with pytest.raises(ValueError, match=error):
+        runtime._stage_python_manifests(target, tmp_path / "stage")
+    assert not (tmp_path / "stage").exists()
+
+
+def test_python_manifest_preflight_accepts_exact_limits_and_preserves_bytes(tmp_path: Path) -> None:
+    runner = load_module(PROFILE_RUNNER, "manifest_boundary_preflight")
+    runtime = load_module(RUNTIME, "manifest_boundary_runtime")
+    target = tmp_path / "target"
+    target.mkdir()
+    raw = b"sample==1\r\n#".ljust(256_000, b"x")
+    (target / "requirements.txt").write_bytes(b"".join(f"-r pin{i}.txt\n".encode() for i in range(7)))
+    for i in range(7):
+        (target / f"pin{i}.txt").write_bytes(raw if i == 6 else b"# pinned by another include\n")
+    assert runner.plan("python", target, platform_root=ROOT)
+    stage = runtime._stage_python_manifests(target, tmp_path / "stage")
+    assert len(list(stage.iterdir())) == 8
+    assert (stage / "pin6.txt").read_bytes() == raw
+
+
+def test_python_manifest_preflight_accepts_shared_includes_and_rechecks_at_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = load_module(PROFILE_RUNNER, "manifest_shared_preflight")
+    runtime = load_module(RUNTIME, "manifest_shared_runtime")
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "requirements.txt").write_bytes(b"-r a.txt\n-r b.txt\n")
+    for name in ("a.txt", "b.txt"):
+        (target / name).write_bytes(b"--constraint shared.txt\nsample==1\n")
+    shared = target / "shared.txt"
+    shared.write_bytes(b"sample==1\n")
+    (target / "run_isolated_runtime.py").write_text("raise RuntimeError('wrong reader')\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(target))
+    assert runner.plan("python", target, platform_root=ROOT)
+    stage = runtime._stage_python_manifests(target, tmp_path / "stage")
+    assert {p.name for p in stage.iterdir()} == {"requirements.txt", "a.txt", "b.txt", "shared.txt"}
+    shared.write_bytes(b"sample>=1\n")
+    with pytest.raises(ValueError, match="closed exact registry pin"):
+        runtime._stage_python_manifests(target, tmp_path / "second")
+    assert not (tmp_path / "second").exists()
+
+
 def test_generic_pre_v1_dependency_graph_remains_a_named_migration_blocker(
     tmp_path: Path,
 ) -> None:

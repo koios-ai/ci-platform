@@ -126,9 +126,13 @@ audit, type, and test work is staged into constrained OCI containers:
 
 - baseline parses repository JSON, TOML, and YAML;
 - Python runs pinned Ruff 0.14.14 and formatting on the trusted static lane.
-  A networked container sees only a closed exact-pin requirements graph;
-  networkless containers then run strict mypy 1.19.1 and the protected-base
-  pytest policy against separately installed dependencies;
+  The profile checks the complete exact-pin dependency graph before running
+  tools. A root requirements.txt is required. Up to eight distinct root-level
+  files of at most 256,000 bytes each may share includes. Missing files,
+  cycles and unresolved ranges block the run. The isolated runner reads and
+  validates the graph again before staging only those files for the networked
+  dependency container. Networkless containers then run strict mypy 1.19.1
+  and the protected-base pytest policy against separately installed dependencies.
 - critical-ML additionally requires protected leakage, lineage, model, parity,
   and schema hooks;
 - Node requires one lockfile, an exact `packageManager`, a protected-base

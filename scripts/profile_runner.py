@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.metadata
+import importlib.util
 import json
 import re
 import stat
@@ -166,8 +167,14 @@ def _powershell_plan(root: Path, lane: str) -> list[list[str]]:
 
 
 def _validate_python_platform(root: Path, platform_root: Path) -> None:
-    if not (root / "requirements.txt").is_file() and not (root / "pyproject.toml").is_file():
-        raise ValueError("Python profile requires requirements.txt or pyproject.toml")
+    # Load the same reader under -I without importing through the candidate tree.
+    reader = Path(__file__).resolve().with_name("run_isolated_runtime.py")
+    spec = importlib.util.spec_from_file_location("_ci_manifest_reader", reader)
+    if spec is None or spec.loader is None:
+        raise ValueError("immutable Python manifest reader is unavailable")
+    runtime = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runtime)
+    runtime.read_python_manifests(root)
     tools = platform_root / "requirements-dev.txt"
     if not tools.is_file():
         raise ValueError("immutable platform requirements-dev.txt is missing")
