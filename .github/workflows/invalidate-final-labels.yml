@@ -24,10 +24,12 @@ jobs:
       CI_PLATFORM_ROLE: label-controller
       GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Check out the exact trusted base action
+      # The event base can predate the workflow on reopen.
+      - name: Check out the protected workflow revision
+        id: source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.workflow_sha }}
           persist-credentials: false
           sparse-checkout: .github/actions/invalidate-final-labels
       - name: Remove labels from the exact lifecycle head
@@ -36,4 +38,4 @@ jobs:
           pull_request_number: ${{ github.event.pull_request.number }}
           event_head_sha: ${{ github.event.pull_request.head.sha }}
           lifecycle_event: ${{ github.event.action }}
-          trusted_source_sha: ${{ github.event.pull_request.base.sha }}
+          trusted_source_sha: ${{ steps.source.outputs.commit }}

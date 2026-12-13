@@ -403,6 +403,8 @@ def test_label_invalidator_is_current_head_bound_and_closed(
     assert module.trusted_action_source("koios-ai/ci-platform", PLATFORM_SHA, "", "")
     assert module.trusted_action_source("", "", BASE_SHA, BASE_SHA)
     assert not module.trusted_action_source("", "", BASE_SHA, SHA)
+    assert not module.trusted_action_source("", "", "", BASE_SHA)
+    assert not module.trusted_action_source("", "", "", "")
 
     class RedirectedResponse:
         def __enter__(self) -> RedirectedResponse:

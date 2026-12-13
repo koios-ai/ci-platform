@@ -412,8 +412,11 @@ to be exactly `refs/heads/main`. A PR targeting a release or feature branch
 cannot invoke a privileged controller from that branch's altered workflow.
 
 The label invalidator is now implemented as a consumer template and an
-installed platform canary workflow. It runs from the exact protected-base
-source on every new commit, reopen, or conversion to draft; removes both
+installed platform canary workflow. The canary checks out the immutable
+workflow revision and compares the checkout commit with the trusted event
+SHA. A reopened PR can still name an older base in its payload. The PR head
+is used only to identify the labels to invalidate. On every new commit,
+reopen, or conversion to draft the controller removes both
 `ci-final` and `ai-review-ready`; retries only labels still present on an
 exact-head/lifecycle readback; and fails if absence cannot be proved.
 The first two hosted delete canaries failed closed with HTTP 403 while the job
