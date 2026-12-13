@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import json
 import subprocess
+import sys
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -117,6 +118,7 @@ def test_python_runtime_plan_separates_networked_build_from_networkless_tests(tm
     protected_manifest.write_text("{}\n", encoding="utf-8")
 
     plan = module.python_runtime_plan(
+        storage=tmp_path,
         target=target,
         platform=platform,
         evidence=evidence,
@@ -144,7 +146,8 @@ def test_python_runtime_plan_separates_networked_build_from_networkless_tests(tm
     assert "/opt/ci-platform/contract/mypy-v1.ini" in typing
     assert "--cache-dir\0/tmp/mypy-cache" in "\0".join(typing)
     assert f"src={target.resolve()},dst=/workspace/target,readonly" in "\0".join(typing)
-    assert "target-site" in "\0".join(dependency)
+    assert str(tmp_path / "target-site" / "data") in "\0".join(dependency)
+    assert str(tmp_path / "runtime-output" / "data") in "\0".join(test)
     assert "target-site" in "\0".join(typing)
     assert "target-site" in "\0".join(test)
     assert "--trusted-site\0/opt/ci-platform-venv/lib/python3.12/site-packages" in "\0".join(test)
@@ -175,6 +178,7 @@ def test_python_networked_fetch_rejects_url_vcs_local_and_unpinned_dependencies(
     (target / "requirements.txt").write_text(requirement, encoding="utf-8")
     with pytest.raises(ValueError, match="closed exact registry pin"):
         module.python_runtime_plan(
+            storage=tmp_path,
             target=target,
             platform=tmp_path,
             evidence=tmp_path / "evidence",
@@ -458,6 +462,7 @@ def test_corepack_managers_are_blocked_until_their_artifacts_are_digest_bound(
 
     with pytest.raises(ValueError, match="digest-bound"):
         module.node_runtime_plan(
+            storage=tmp_path,
             target=target,
             platform=platform,
             evidence=tmp_path / "evidence",
@@ -490,6 +495,7 @@ def test_npm_runtime_plan_verifies_the_image_bound_manager_before_network_access
     monkeypatch.setattr(module, "_verifier_module", lambda: fake_verifier)
 
     plan, _ = module.node_runtime_plan(
+        storage=tmp_path,
         target=target,
         platform=platform,
         evidence=tmp_path / "evidence",
@@ -497,6 +503,8 @@ def test_npm_runtime_plan_verifies_the_image_bound_manager_before_network_access
     )
     verification = plan[0]
     assert "--network\0none" in "\0".join(verification)
+    assert str(tmp_path / "node-build" / "data") in "\0".join(plan[1])
+    assert str(tmp_path / "runtime-output" / "data") in "\0".join(plan[-1])
     assert module.NODE_RUNTIME_IMAGE in verification
     assert module.NODE_MANAGERS["npm"] in "\0".join(verification)
     assert "npm/package.json" in "\0".join(verification)
@@ -742,3 +750,122 @@ def test_runtime_logs_are_not_forwarded(monkeypatch: pytest.MonkeyPatch) -> None
     runtime._run(["docker", "run"])
     with pytest.raises(ValueError, match="image inspection"):
         runtime._run(["docker", "run"], capture_output=True)
+
+
+@pytest.mark.parametrize(
+    ("report", "blocks", "inodes", "valid"),
+    [
+        ("tmpfs rw,nosuid,nodev,noexec", 32768, 4096, True),
+        ("tmpfs rw,nodev,nosuid", 32768, 4096, False),
+        ("tmpfs rw,nosuid,nodev,noexec", 32769, 4096, False),
+        ("tmpfs rw,nosuid,nodev,noexec", 32768, 4097, False),
+        ("tmpfs rw,nosuid,nodev,noexec", 32768, 0, False),
+        ("ext4 rw,nosuid,nodev,noexec", 32768, 4096, False),
+    ],
+)
+def test_scratch_quota_checked_before_use(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, report: str, blocks: int, inodes: int, valid: bool
+) -> None:
+    runtime = load_module(RUNTIME, "scratch_quota")
+    calls = []
+
+    def record(command: list[str], **kwargs: Any) -> Any:
+        calls.append(command)
+        assert kwargs["check"] is True
+        return subprocess.CompletedProcess(command, 0, stdout=report)
+
+    fs = type("Volume", (), {"f_blocks": blocks, "f_frsize": 4096, "f_files": inodes})
+    monkeypatch.setattr(runtime.os, "statvfs", lambda _path: fs, raising=False)
+    monkeypatch.setattr(runtime.os, "getuid", lambda: 1001, raising=False)
+    monkeypatch.setattr(subprocess, "run", record)
+    path = tmp_path / "output"
+    error = (
+        pytest.raises(ValueError, match="runtime scratch")
+        if not valid
+        else pytest.raises(RuntimeError, match="test failure")
+    )
+    with error, runtime._scratch_mount(path, limit=runtime.OUTPUT_LIMIT, noexec=True):
+        assert valid
+        raise RuntimeError("test failure")
+    assert len(calls) == 3
+    assert calls[0][:4] == ["/usr/bin/sudo", "-n", "--", "/usr/bin/mount"]
+    assert "size=134217728,nr_inodes=4096,uid=1001,mode=700,nodev,nosuid,noexec" in calls[0]
+    assert calls[1][-2:] == ["--mountpoint", str(path)]
+    assert calls[-1] == ["/usr/bin/sudo", "-n", "--", "/usr/bin/umount", "--", str(path)]
+
+
+def test_runtime_extracts_only_bounded_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = load_module(RUNTIME, "extract")
+    verifier = runtime._verifier_module()
+    source = tmp_path / "source"
+    source.mkdir()
+    for name in verifier.NODE_EVIDENCE_FILES:
+        (source / name).write_bytes(b"case")
+    target = tmp_path / "extracted"
+    runtime._extract_payload(source, target, verifier.NODE_EVIDENCE_FILES, verifier)
+    (source / "node-test.tap").write_bytes(b"changed")
+    assert (target / "node-test.tap").read_bytes() == b"case"
+    monkeypatch.setattr(verifier, "MAX_BUNDLE_BYTES", 10)
+    with pytest.raises(ValueError, match="oversized"):
+        runtime._extract_payload(source, tmp_path / "bad", verifier.NODE_EVIDENCE_FILES, verifier)
+    assert not (tmp_path / "bad").exists()
+    (source / "node-test.tap").write_bytes(b"case")
+    (source / "runtime-attestation.json").write_bytes(b"{}")
+    with pytest.raises(ValueError, match="attestation"):
+        runtime._extract_payload(source, tmp_path / "bad", verifier.NODE_EVIDENCE_FILES, verifier)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux mount lifecycle")
+@pytest.mark.parametrize("fail_second", [False, True])
+def test_bounded_workspace_unwinds_mounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_second: bool) -> None:
+    runtime = load_module(RUNTIME, "workspace_mounts")
+    parent = tmp_path / "private"
+    parent.mkdir()
+    monkeypatch.setattr(runtime.tempfile, "mkdtemp", lambda **kw: str(parent))
+    order = []
+
+    def invoke(command: list[str], **kwargs: Any) -> None:
+        action = Path(command[3]).name
+        name = Path(command[-1]).name
+        order.append((action, name))
+        if fail_second and action == "mount" and name == "runtime-output":
+            raise subprocess.CalledProcessError(1, command)
+
+    def check(path: Path, *, limit: tuple[int, int], noexec: bool) -> None:
+        assert limit == (runtime.OUTPUT_LIMIT if path.name == "runtime-output" else runtime.DEPENDENCY_LIMIT)
+        assert noexec == (path.name == "runtime-output")
+
+    monkeypatch.setattr(runtime, "_check_quota", check)
+    monkeypatch.setattr(subprocess, "run", invoke)
+    expected = subprocess.CalledProcessError if fail_second else RuntimeError
+    with pytest.raises(expected), runtime._bounded_workspace("python") as storage:
+        assert not fail_second and storage == parent
+        raise RuntimeError("interrupted")
+    assert order == [("mount", "target-site"), ("mount", "runtime-output")] + (
+        [] if fail_second else [("umount", "runtime-output")]
+    ) + [("umount", "target-site")]
+    assert not parent.exists()
+
+
+@pytest.mark.parametrize("identifier", ["a" * 64, "unconfirmed", None])
+def test_timeout_cleanup_targets_only_confirmed_container(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, identifier: str | None
+) -> None:
+    runtime = load_module(RUNTIME, "container_timeout")
+    calls = []
+
+    def invoke(command: list[str], *, timeout: int = 3600) -> None:
+        calls.append(command)
+        if command[1] == "run":
+            path = Path(command[command.index("--cidfile") + 1])
+            assert path.parent == tmp_path
+            if identifier is not None:
+                path.write_text(identifier, encoding="ascii")
+            raise subprocess.TimeoutExpired(command, timeout)
+
+    monkeypatch.setattr(runtime, "_run", invoke)
+    valid = identifier == "a" * 64
+    with pytest.raises(subprocess.TimeoutExpired if valid else ValueError):
+        runtime._run_plan([["docker", "run", "--rm", "image"]], tmp_path)
+    assert calls[1:] == ([["docker", "container", "rm", "--force", identifier]] if valid else [])
+    assert not list(tmp_path.iterdir())
