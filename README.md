@@ -327,8 +327,15 @@ dependencies are separate from the platform interpreter. The coverage lane
 loads the complete test policy and protected test/support bytes from the exact
 protected base, applies those selectors to the candidate head, and runs the
 full suite once. Critical-ML additionally validates every mandatory
-safety-hook category. These runs remain diagnostic until the trusted
-target-supervisor and bounded-output blockers are closed.
+safety-hook category. The fresh verifier checks the platform revision and
+clean tree, reloads the policy and protected file hashes from the base commit,
+and compares the reported selectors and digest with those independently
+derived values. For critical suites it reconciles the recorded collection,
+per-file totals and individual JUnit cases. Coverage evaluation runs under
+isolated Python. Runtime containers have daemon logging disabled and their
+standard streams are discarded by the host. These checks detect inconsistent
+records, but the candidate still controls the scratch files. These runs remain
+diagnostic until the trusted supervisor and bounded-output blockers are closed.
 
 The active npm runtime admits only the supported package-lock v3 subset: every
 non-root package must use an official registry tarball and one canonical
@@ -337,7 +344,7 @@ locks receive bounded structural YAML screening but cannot run until their
 manager artifacts are digest-bound. Python Bandit receives the immutable
 `contract/bandit-v1.ini` through `--ini`, preventing a candidate `.bandit`
 file from changing the security selection. The Python runtime image build
-context is an allowlist of its Dockerfile, exact platform requirements, three
+context is an allowlist of its Dockerfile, Linux wheel lock, three
 runtime configs, and five runtime scripts; unrelated checkout bytes never
 enter the Docker daemon context.
 

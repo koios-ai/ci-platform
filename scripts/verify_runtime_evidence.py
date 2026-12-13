@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import pathlib
 import re
@@ -11,6 +12,7 @@ import stat
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+from collections import Counter
 from collections.abc import Mapping
 from typing import Any
 
@@ -25,6 +27,7 @@ PYTHON_EVIDENCE_FILES = {
     "pytest-junit.xml",
     "test-policy-summary.json",
 }
+CRITICAL_EVIDENCE_FILES = PYTHON_EVIDENCE_FILES | {"critical-junit.xml", "critical-collection.json"}
 NODE_EVIDENCE_FILES = {"node-test-summary.json", "node-test.tap"}
 POWERSHELL_EVIDENCE_FILES = {"pester-results.xml"}
 BASELINE_EVIDENCE_FILES = {"runtime-not-applicable.json"}
@@ -61,17 +64,19 @@ def _json(path: pathlib.Path) -> Mapping[str, Any]:
 
 def validate_bundle(root: pathlib.Path, allowlist: set[str]) -> None:
     """Require exactly the bounded, regular evidence files for one profile."""
-    root = root.resolve()
-    if not root.is_dir():
+    if root.is_symlink() or not root.is_dir():
         raise ValueError("runtime evidence directory is missing")
+    root = root.resolve()
     observed: set[str] = set()
     total = 0
-    for path in sorted(root.iterdir()):
+    for path in root.iterdir():
+        if path.name not in allowlist and path.name != "runtime-attestation.json":
+            raise ValueError("runtime evidence differs from the closed allowlist")
         try:
             metadata = path.lstat()
         except OSError as error:
             raise ValueError("runtime evidence entry is unavailable") from error
-        if path.is_symlink() or not stat.S_ISREG(metadata.st_mode):
+        if path.is_symlink() or not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
             raise ValueError("runtime evidence contains a non-regular entry")
         resolved = path.resolve(strict=True)
         if root not in resolved.parents:
@@ -91,19 +96,19 @@ def validate_bundle(root: pathlib.Path, allowlist: set[str]) -> None:
         raise ValueError("runtime evidence bundle is oversized")
 
 
-def _junit_counts(path: pathlib.Path) -> dict[str, int]:
+def _junit_results(path: pathlib.Path) -> tuple[dict[str, int], Counter[tuple[str, str]]]:
     raw = path.read_bytes()
-    if not raw or len(raw) > MAX_FILE_BYTES or b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
+    if not raw or len(raw) > MAX_FILE_BYTES or b"\0" in raw or b"<!" in raw:
         raise ValueError("runtime JUnit evidence is unsafe")
     try:
         root = ET.fromstring(raw)
     except ET.ParseError as error:
         raise ValueError("runtime JUnit evidence is malformed") from error
+    if root.tag not in {"testsuite", "testsuites"}:
+        raise ValueError("runtime JUnit root is invalid")
     suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
-    if not suites and root.tag == "testsuites":
-        suites = [root]
     if not suites:
-        raise ValueError("runtime JUnit evidence has no suite")
+        raise ValueError("runtime JUnit evidence has zero suites")
     counts = {
         key: sum(int(suite.attrib.get(key, "0")) for suite in suites)
         for key in ("errors", "failures", "skipped", "tests")
@@ -112,7 +117,94 @@ def _junit_counts(path: pathlib.Path) -> dict[str, int]:
         raise ValueError("runtime evidence reports zero executed tests")
     if counts["errors"] or counts["failures"] or counts["skipped"]:
         raise ValueError(f"runtime evidence is not fully green: {counts}")
-    return counts
+    cases: Counter[tuple[str, str]] = Counter()
+    for suite in suites:
+        records = suite.findall("testcase")
+        if (
+            any(not re.fullmatch(r"[0-9]{1,9}", suite.get(key, "")) for key in counts)
+            or int(suite.attrib["tests"]) != len(records)
+            or any(int(suite.attrib[key]) for key in ("errors", "failures", "skipped"))
+        ):
+            raise ValueError("runtime JUnit suite counts disagree with its cases")
+        for record in records:
+            name = record.get("name")
+            classname = record.get("classname")
+            if (
+                not name
+                or not classname
+                or any(child.tag not in {"properties", "system-out", "system-err"} for child in record)
+            ):
+                raise ValueError("runtime JUnit case is incomplete or unsuccessful")
+            cases[classname, name] += 1
+    if (
+        len(list(root.iter("testsuite"))) != len(suites)
+        or len(list(root.iter("testcase"))) != counts["tests"]
+        or any(item.tag in {"failure", "error", "skipped"} for item in root.iter())
+    ):
+        raise ValueError("runtime JUnit contains inconsistent outcomes")
+    return counts, cases
+
+
+def python_payload(profile: str) -> set[str]:
+    return CRITICAL_EVIDENCE_FILES if profile == "critical-ml" else PYTHON_EVIDENCE_FILES
+
+
+def _protected_policy(root: pathlib.Path, base_sha: str, profile: str) -> tuple[dict[str, Any], str]:
+    # Load the adjacent platform implementation even under python -I.
+    path = pathlib.Path(__file__).with_name("test_policy.py")
+    spec = importlib.util.spec_from_file_location("_verified_test_policy", path)
+    if spec is None or spec.loader is None:
+        raise ValueError("protected test policy implementation is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    policy, digest = module.load_policy_from_base(root, base_sha)
+    module.validate_profile_policy(policy, profile)
+    return policy, digest
+
+
+def _verify_critical_cases(evidence: pathlib.Path, critical: Mapping[str, Any], policy: Mapping[str, Any]) -> None:
+    categories = policy["critical_tests"]
+    selected = [path for group in sorted(categories) for path in categories[group]]
+    if critical["categories"] != categories or critical["selected_tests"] != selected:
+        raise ValueError("critical selection differs from the protected policy")
+    collection = _json(evidence / "critical-collection.json")
+    nodes = collection.get("nodeids")
+    if (
+        set(collection) != {"nodeids"}
+        or not isinstance(nodes, list)
+        or not 0 < len(nodes) <= 100_000
+        or not all(isinstance(node, str) and node and not any(c in node for c in "\r\n\0") for node in nodes)
+        or nodes != sorted(set(nodes))
+    ):
+        raise ValueError("critical collection is invalid")
+    by_file: Counter[str] = Counter()
+    expected: Counter[tuple[str, str]] = Counter()
+    for node in nodes:
+        # Match pytest JUnit classname and name, preserving parametrization.
+        prefix, bracket, params = node.partition("[")
+        parts = prefix.split("::")
+        if len(parts) < 2 or not all(parts):
+            raise ValueError("critical node ID is incomplete")
+        by_file[parts[0]] += 1
+        module = parts[0].removesuffix(".py").replace("/", ".")
+        expected[".".join([module, *parts[1:-1]]), parts[-1] + bracket + params] += 1
+    junit = evidence / "critical-junit.xml"
+    counts, actual = _junit_results(junit)
+    if (
+        set(by_file) != set(selected)
+        or dict(by_file) != critical["collected_by_file"]
+        or type(critical["collection_test_count"]) is not int
+        or critical["collection_test_count"] != len(nodes)
+        or critical["collection_digest"] != hashlib.sha256("".join(f"{node}\n" for node in nodes).encode()).hexdigest()
+        or critical["junit_digest"] != hashlib.sha256(junit.read_bytes()).hexdigest()
+        or not _same_counts(critical["test_counts"], counts)
+        or actual != expected
+    ):
+        raise ValueError("critical collection and execution records disagree")
+
+
+def _same_counts(observed: Any, expected: dict[str, int]) -> bool:
+    return observed == expected and all(type(value) is int for value in observed.values())
 
 
 def verify_python_evidence(
@@ -120,11 +212,13 @@ def verify_python_evidence(
     *,
     profile: str,
     base_sha: str,
-) -> dict[str, int]:
+    root: pathlib.Path,
+) -> str:
     if profile not in {"python", "critical-ml"} or not FULL_SHA.fullmatch(base_sha):
         raise ValueError("Python runtime verification inputs are invalid")
-    validate_bundle(evidence, PYTHON_EVIDENCE_FILES)
-    counts = _junit_counts(evidence / "pytest-junit.xml")
+    validate_bundle(evidence, python_payload(profile))
+    counts, _ = _junit_results(evidence / "pytest-junit.xml")
+    policy, digest = _protected_policy(root, base_sha, profile)
     summary = _json(evidence / "test-policy-summary.json")
     expected_keys = {
         "base_sha",
@@ -148,9 +242,18 @@ def verify_python_evidence(
         or summary["profile"] != profile
         or summary["status"] != "passed"
         or summary["unexpected_skip_policy"] != "fail"
-        or summary["test_counts"] != counts
-        or not isinstance(summary["policy_digest"], str)
-        or not re.fullmatch(r"[0-9a-f]{64}", summary["policy_digest"])
+        or not _same_counts(summary["test_counts"], counts)
+        or summary["policy_digest"] != digest
+        or any(
+            summary[key] != policy[key]
+            for key in (
+                "disabled_plugins",
+                "marker_exclusions",
+                "registered_markers",
+                "protected_support_files",
+                "test_roots",
+            )
+        )
     ):
         raise ValueError("test-policy summary is not bound to the verified runtime")
     critical = _json(evidence / "critical-safety-summary.json")
@@ -174,10 +277,9 @@ def verify_python_evidence(
             or not isinstance(per_file, Mapping)
             or not per_file
             or any(type(value) is not int or value <= 0 for value in per_file.values())
-            or critical.get("collection_test_count") != sum(per_file.values())
-            or critical.get("test_counts", {}).get("tests") != sum(per_file.values())
         ):
             raise ValueError("critical runtime evidence is incomplete")
+        _verify_critical_cases(evidence, critical, policy)
     elif critical != {
         "categories": {},
         "profile": profile,
@@ -185,7 +287,7 @@ def verify_python_evidence(
         "status": "not-applicable",
     }:
         raise ValueError("ordinary Python runtime has invalid critical evidence")
-    return counts
+    return digest
 
 
 def validate_node_policy(value: Mapping[str, Any]) -> dict[str, Any]:
@@ -314,7 +416,7 @@ def verify_node_evidence(evidence: pathlib.Path, policy: Mapping[str, Any]) -> N
 
 def verify_powershell_evidence(evidence: pathlib.Path) -> None:
     validate_bundle(evidence, POWERSHELL_EVIDENCE_FILES)
-    _junit_counts(evidence / "pester-results.xml")
+    _junit_results(evidence / "pester-results.xml")
 
 
 def verify_baseline_evidence(evidence: pathlib.Path) -> None:
@@ -363,7 +465,13 @@ def verify_attestation(
     }
     if any(value.get(key) != expected for key, expected in expected_provenance.items()):
         raise ValueError("runtime attestation provenance does not match the fresh verifier")
-    if value.get("schema_version") != 1 or value.get("status") != "captured-after-target-exit":
+    if (
+        type(value.get("schema_version")) is not int
+        or value.get("schema_version") != 1
+        or type(value.get("workflow_attempt")) is not int
+        or workflow_attempt < 1
+        or value.get("status") != "captured-after-target-exit"
+    ):
         raise ValueError("runtime attestation capture status is invalid")
     image_digest = value.get("image_digest")
     if not isinstance(image_digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_digest):
@@ -378,6 +486,14 @@ def verify_attestation(
     return image_digest
 
 
+def verify_platform_checkout(root: pathlib.Path, sha: str) -> None:
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    if head != sha or subprocess.check_output(
+        ["git", "status", "--porcelain", "--untracked-files=all", "--ignored"], cwd=root
+    ):
+        raise ValueError("fresh platform checkout does not match the workflow revision")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=pathlib.Path, required=True)
@@ -389,30 +505,35 @@ def main() -> int:
     parser.add_argument("--workflow-attempt", type=int, required=True)
     parser.add_argument("--coverage-output", type=pathlib.Path, required=True)
     args = parser.parse_args()
-    if not FULL_SHA.fullmatch(args.head_sha) or not FULL_SHA.fullmatch(args.platform_sha):
-        raise ValueError("candidate or platform SHA is malformed")
+    if not all(FULL_SHA.fullmatch(sha) for sha in (args.base_sha, args.head_sha, args.platform_sha)):
+        raise ValueError("runtime SHA is malformed")
+    if not sys.flags.isolated or args.workflow_attempt < 1:
+        raise ValueError("fresh verification requires isolated Python and a positive workflow attempt")
+    verify_platform_checkout(pathlib.Path(__file__).resolve().parents[1], args.platform_sha)
     checkout_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=args.root, text=True).strip()
     if checkout_head != args.head_sha:
         raise ValueError("fresh verifier checkout HEAD does not match runtime provenance")
     if args.profile in {"python", "critical-ml"}:
-        verify_python_evidence(args.evidence_dir, profile=args.profile, base_sha=args.base_sha)
-        summary = _json(args.evidence_dir / "test-policy-summary.json")
+        policy_digest = verify_python_evidence(
+            args.evidence_dir, root=args.root, profile=args.profile, base_sha=args.base_sha
+        )
         verify_attestation(
             args.evidence_dir,
-            PYTHON_EVIDENCE_FILES,
+            python_payload(args.profile),
             profile=args.profile,
             base_sha=args.base_sha,
             head_sha=args.head_sha,
             platform_sha=args.platform_sha,
             workflow_attempt=args.workflow_attempt,
-            policy_digest=str(summary["policy_digest"]),
+            policy_digest=policy_digest,
         )
         subprocess.run(
             [
                 sys.executable,
-                str(pathlib.Path(__file__).with_name("evaluate_coverage.py")),
+                "-I",
+                str(pathlib.Path(__file__).resolve().with_name("evaluate_coverage.py")),
                 "--coverage-json",
-                str(args.evidence_dir / "coverage.json"),
+                str((args.evidence_dir / "coverage.json").absolute()),
                 "--base-sha",
                 args.base_sha,
                 "--head-sha",
@@ -420,7 +541,7 @@ def main() -> int:
                 "--profile",
                 args.profile,
                 "--output",
-                str(args.coverage_output),
+                str(args.coverage_output.absolute()),
             ],
             cwd=args.root,
             check=True,

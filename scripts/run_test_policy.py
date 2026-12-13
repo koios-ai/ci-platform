@@ -253,7 +253,8 @@ def run_policy(
                 "test_counts": critical_counts,
                 "status": "passed",
             }
-            critical_junit.unlink()
+            _write_json(evidence_dir / "critical-collection.json", {"nodeids": collected_nodeids})
+            critical_junit.replace(evidence_dir / "critical-junit.xml")
         else:
             critical_summary = {
                 "categories": {},
