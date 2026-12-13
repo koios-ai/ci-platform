@@ -34,7 +34,8 @@ def render(profile: str, platform_sha: str) -> bytes:
 
 
 def _git(root: Path, *args: str) -> bytes:
-    return subprocess.check_output(["git", "--no-replace-objects", "-C", str(root), *args], timeout=30)
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    return subprocess.check_output(["git", "--no-replace-objects", "-C", str(root), *args], env=env, timeout=30)
 
 
 def _checkout(root: Path, sha: str) -> None:

@@ -22,8 +22,40 @@ gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
 
 
+def fixture_environment() -> dict[str, str]:
+    # Hooks inherit Git's own checkout and index even across a subsequent git -C.
+    return {
+        **{key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")},
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+    }
+
+
 def git(root: Path, *args: str) -> str:
-    return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+    return subprocess.check_output(["git", "-C", str(root), *args], env=fixture_environment(), text=True).strip()
+
+
+def test_fixture_ignores_hook_repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    outer = tmp_path / "outer"
+    inner = tmp_path / "inner"
+    for folder in (outer, inner):
+        folder.mkdir()
+        git(folder, "init", "-q", "-b", "main")
+        (folder / "file").write_text(folder.name, encoding="utf-8")
+    initial = commit(outer)
+    (outer / "file").write_text("pending", encoding="utf-8")
+    for key, path in {
+        "GIT_DIR": outer / ".git",
+        "GIT_WORK_TREE": outer,
+        "GIT_INDEX_FILE": outer / ".git/index",
+    }.items():
+        monkeypatch.setenv(key, str(path))
+    assert commit(inner) != initial
+    assert git(inner, "show", "HEAD:file") == "inner"
+    assert git(outer, "rev-parse", "HEAD") == initial
+    assert git(outer, "diff", "--name-only") == "file"
+    assert not git(outer, "diff", "--cached", "--name-only")
+    assert not any(key in fixture_environment() for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"))
 
 
 def commit(root: Path) -> str:
@@ -93,7 +125,7 @@ def test_protected_caller_end_to_end(sample: tuple[Path, dict[str, str]], tmp_pa
     workspace = tmp_path / "job"
     shutil.copytree(original, workspace)
     env = {
-        **os.environ,
+        **fixture_environment(),
         **values,
         "GITHUB_OUTPUT": str(tmp_path / "out"),
         "GITHUB_EVENT_NAME": event,
