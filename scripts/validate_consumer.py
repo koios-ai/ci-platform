@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import Any, cast
 
 import yaml
+from protected_validation import LOCK_LIMIT, parse_platform_lock
 from test_policy import POLICY_PATH as TEST_POLICY_PATH
 from test_policy import load_policy_file
 
@@ -534,17 +535,13 @@ def validate_consumer(
 
     lock_path = root / ".github" / "ci-platform.lock.json"
     lock_sha: str | None = None
-    if lock_path.is_file():
-        lock = json.loads(lock_path.read_text(encoding="utf-8"))
-        if not isinstance(lock, Mapping):
-            raise ValueError("ci-platform lock is malformed")
-        lock_sha = str(lock.get("sha", ""))
-        _require_sha(lock_sha, "ci-platform lock SHA")
-        if lock.get("contract_version") != 1 or set(lock) != {
-            "sha",
-            "contract_version",
-        }:
-            raise ValueError("ci-platform lock contract is not exactly version 1")
+    if lock_path.parent.is_symlink() or lock_path.is_symlink():
+        raise ValueError("ci-platform lock must not use a symbolic link")
+    if lock_path.exists():
+        if not lock_path.is_file():
+            raise ValueError("ci-platform lock must be a regular file")
+        with lock_path.open("rb") as stream:
+            lock_sha = parse_platform_lock(stream.read(LOCK_LIMIT + 1))
         platform_commit = subprocess.check_output(
             ["git", "-C", str(platform_root), "rev-parse", "HEAD"],
             text=True,
