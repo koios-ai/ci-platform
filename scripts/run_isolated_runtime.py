@@ -289,39 +289,41 @@ def _safe_manifest_path(value: str) -> pathlib.PurePosixPath:
     return candidate
 
 
-def _stage_python_manifests(target: pathlib.Path, destination: pathlib.Path) -> pathlib.Path:
-    """Copy only closed pinned requirement inputs; never expose source to a networked build."""
-    source = target / "requirements.txt"
-    if not source.is_file():
+def read_python_manifests(target: pathlib.Path) -> dict[pathlib.PurePosixPath, str]:
+    """Read the bounded input graph without writing files or resolving packages."""
+    if not (target / "requirements.txt").is_file():
         raise ValueError("isolated Python dependency fetch requires a pinned requirements.txt")
-    _prepare_writable(destination)
-    pending = [pathlib.PurePosixPath("requirements.txt")]
-    seen: set[pathlib.PurePosixPath] = set()
+    files: dict[pathlib.PurePosixPath, str] = {}
+    visiting: set[pathlib.PurePosixPath] = set()
     package = re.compile(
         r"^[A-Za-z0-9][A-Za-z0-9_.-]*(?:\[[A-Za-z0-9_,.-]+\])?"
         r"==[A-Za-z0-9][A-Za-z0-9_.+!-]*"
         r"(?:\s*;\s*[A-Za-z0-9_ .<>=!'\"()-]+)?$"
     )
-    while pending:
-        relative = pending.pop()
-        if relative in seen or len(seen) >= 8:
-            if relative in seen:
-                continue
+
+    def visit(relative: pathlib.PurePosixPath) -> None:
+        if relative in visiting:
+            raise ValueError("Python requirement include cycle")
+        if relative in files:
+            return
+        if len(files) + len(visiting) >= 8:
             raise ValueError("Python requirement include graph is oversized")
-        seen.add(relative)
+        visiting.add(relative)
         try:
-            text = _regular_target_file(target, relative).read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError, ValueError) as error:
+            with _regular_target_file(target, relative).open("rb") as stream:
+                data = stream.read(256_001)
+            if len(data) > 256_000:
+                raise ValueError("Python requirement manifest is oversized")
+            text = data.decode("utf-8")
+        except (OSError, UnicodeDecodeError) as error:
             raise ValueError(f"Python requirement manifest is unavailable: {relative}") from error
-        if len(text.encode("utf-8")) > 256_000:
-            raise ValueError("Python requirement manifest is oversized")
         for raw in text.splitlines():
             line = raw.strip()
             if not line or line.startswith("#"):
                 continue
             include = re.fullmatch(r"(?:-r|--requirement|-c|--constraint)\s+([A-Za-z0-9_.-]+)", line)
             if include:
-                pending.append(_safe_manifest_path(include.group(1)))
+                visit(_safe_manifest_path(include.group(1)))
                 continue
             if (
                 "://" in line
@@ -330,11 +332,23 @@ def _stage_python_manifests(target: pathlib.Path, destination: pathlib.Path) -> 
                 or line.startswith(("-", ".", "/"))
                 or not package.fullmatch(line)
             ):
-                raise ValueError(f"Python dependency is not a closed exact registry pin: {line!r}")
-        (destination / relative).write_text(text, encoding="utf-8")
+                raise ValueError(f"Python dependency is not a closed exact registry pin in {relative}")
+        visiting.remove(relative)
+        files[relative] = text
+
+    visit(pathlib.PurePosixPath("requirements.txt"))
+    return files
+
+
+def _stage_python_manifests(target: pathlib.Path, destination: pathlib.Path) -> pathlib.Path:
+    """Revalidate all inputs before creating a network-visible staging directory."""
+    files = read_python_manifests(target)
+    _prepare_writable(destination)
+    for relative, text in files.items():
+        path = destination / relative
+        path.write_text(text, encoding="utf-8", newline="")
+        path.chmod(0o444)
     destination.chmod(0o555)
-    for relative in seen:
-        (destination / relative).chmod(0o444)
     return destination
 
 
