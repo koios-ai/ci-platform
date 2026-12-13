@@ -479,6 +479,63 @@ def test_active_npm_lock_accepts_registry_resolution_with_sha512_integrity(tmp_p
     module._validate_node_lock(target, "package-lock.json")
 
 
+def test_npm_metadata_keeps_registry_and_integrity_checks(tmp_path: Path) -> None:
+    """Accept bounded descriptors without treating any metadata as a package source."""
+    module = load_module(RUNTIME, "runtime_npm_metadata")
+    url = "https://example.invalid/sponsor?a=1&b=2"
+    package = {
+        "version": "1.0.0",
+        "resolved": "https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz",
+        "integrity": "sha512-" + "A" * 86 + "==",
+        "funding": [url, {"type": "individual", "url": url}, {"url": url}],
+        "libc": ["glibc"],
+    }
+    lock = {"lockfileVersion": 3, "packages": {"": {}, "node_modules/pkg": package}}
+    (tmp_path / "package-lock.json").write_text(json.dumps(lock), encoding="utf-8")
+    module._validate_node_lock(tmp_path, "package-lock.json")
+    for funding in (url, {"url": url}, [url] * 8):
+        module._validate_package_lock_entry("node_modules/pkg", {**package, "funding": funding, "libc": ["musl"]})
+    for mutation in ({"resolved": url}, {"integrity": "invalid"}, {"dependencies": {"other": url}}, {"link": True}):
+        with pytest.raises(ValueError, match=r"source|integrity|non-registry|open schema"):
+            module._validate_package_lock_entry("node_modules/pkg", {**package, **mutation})
+
+
+@pytest.mark.parametrize(
+    "funding",
+    [
+        [],
+        ["https://example.invalid"] * 9,
+        [[]],
+        [False],
+        None,
+        {},
+        {"type": "github"},
+        {"url": "https://example.invalid", "other": True},
+        [{"type": 42, "url": "https://example.invalid"}],
+        {"type": "a" * 65, "url": "https://example.invalid"},
+        {"url": ["https://example.invalid"]},
+        "http://example.invalid",
+        "file:///local",
+        "https://name@example.invalid",
+        "https://example.invalid/\n",
+        "https://example.invalid/" + "a" * 2048,
+    ],
+)
+def test_npm_funding_metadata_is_bounded_and_closed(funding: Any) -> None:
+    """Reject malformed descriptors in both single and list forms."""
+    module = load_module(RUNTIME, "runtime_npm_funding")
+    with pytest.raises(ValueError, match="funding"):
+        module._validate_package_lock_entry("", {"funding": funding})
+
+
+@pytest.mark.parametrize("libc", [[], "glibc", [True], ["unknown"], ["musl", "musl"], ["musl", "glibc"], {}])
+def test_npm_libc_metadata_requires_one_supported_target(libc: Any) -> None:
+    """Keep ambiguous and unsupported platform selectors outside the npm subset."""
+    module = load_module(RUNTIME, "runtime_npm_libc")
+    with pytest.raises(ValueError, match="libc"):
+        module._validate_package_lock_entry("", {"libc": libc})
+
+
 def test_sha512_sri_requires_canonical_base64_padding_bits() -> None:
     """Catches syntactically valid Base64 whose discarded padding bits are nonzero."""
     module = load_module(RUNTIME, "runtime_sha512_sri_canonical")

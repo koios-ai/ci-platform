@@ -703,6 +703,32 @@ def _validate_lock_spec_mapping(value: Any, label: str) -> None:
             raise ValueError(f"Node lockfile {label} contains a non-registry dependency spec")
 
 
+def _validate_npm_funding(value: Any) -> None:
+    """Check inert funding metadata only. Never fetch these URLs."""
+    entries = value if isinstance(value, list) else [value]
+    if not 1 <= len(entries) <= 8:
+        raise ValueError("Node lockfile funding list is empty or oversized")
+    for entry in entries:
+        if isinstance(entry, Mapping):
+            if set(entry) not in ({"url"}, {"type", "url"}):
+                raise ValueError("Node lockfile funding descriptor is malformed")
+            if "type" in entry and (
+                not isinstance(entry["type"], str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", entry["type"])
+            ):
+                raise ValueError("Node lockfile funding type is malformed")
+            entry = entry["url"]
+        if (
+            not isinstance(entry, str)
+            or len(entry) > 2048
+            or not re.fullmatch(r"https://[A-Za-z0-9.-]{1,253}(?:/[A-Za-z0-9._~/?&=+-]*)?", entry)
+            or any(
+                not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+                for label in entry.split("/", 3)[2].split(".")
+            )
+        ):
+            raise ValueError("Node lockfile funding URL is malformed")
+
+
 def _validate_package_lock_entry(path: str, value: Any) -> None:
     if not _is_package_lock_path(path) or not isinstance(value, Mapping) or len(value) > 100:
         raise ValueError("Node lockfile package entry has an invalid closed schema")
@@ -718,6 +744,7 @@ def _validate_package_lock_entry(path: str, value: Any) -> None:
         "funding",
         "hasInstallScript",
         "integrity",
+        "libc",
         "license",
         "name",
         "optional",
@@ -782,9 +809,12 @@ def _validate_package_lock_entry(path: str, value: Any) -> None:
             or any(ord(character) < 32 for character in value[field])
         ):
             raise ValueError(f"Node lockfile {field} metadata is malformed")
-    for field in ("bin", "funding"):
-        if field in value and not isinstance(value[field], (str, Mapping)):
-            raise ValueError(f"Node lockfile {field} metadata is malformed")
+    if "bin" in value and not isinstance(value["bin"], (str, Mapping)):
+        raise ValueError("Node lockfile bin metadata is malformed")
+    if "funding" in value:
+        _validate_npm_funding(value["funding"])
+    if "libc" in value and value["libc"] not in (["glibc"], ["musl"]):
+        raise ValueError("Node lockfile libc selector is malformed")
 
     if "version" in value and (
         not isinstance(value["version"], str) or not NODE_LOCKED_VERSION.fullmatch(value["version"])
