@@ -957,7 +957,7 @@ def validate_toolchain_lock(root: Path) -> None:
     """Require one exact wheel digest per package and preserve every direct tool pin."""
     lock = root / LINUX_LOCK
     if lock.is_symlink() or not lock.is_file():
-        raise ValueError("missing platform wheel lock")
+        raise ValueError(f"missing platform wheel lock: {lock}")
     pins: dict[str, str] = {}
     for line in lock.read_text(encoding="utf-8").splitlines():
         match = re.fullmatch(r"([a-z0-9]+(?:-[a-z0-9]+)*)==([0-9]+(?:\.[0-9]+)*) --hash=sha256:[0-9a-f]{64}", line)
@@ -971,9 +971,9 @@ def validate_toolchain_lock(root: Path) -> None:
 
 
 def validate_workflow(root: Path) -> None:
-    validate_toolchain_lock(root)
     if not (root / "scripts/merge_gate_policy.py").is_file() or not (root / "scripts/profile_runner.py").is_file():
         raise ValueError("authoritative merge-gate scripts are missing")
+    validate_toolchain_lock(root)
     for profile, filename in PROFILE_WORKFLOWS.items():
         path = root / ".github" / "workflows" / filename
         workflow = load_yaml(path)
