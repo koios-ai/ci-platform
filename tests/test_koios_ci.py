@@ -948,6 +948,79 @@ def test_unresolved_provider_thread_fails_closed(tmp_path: Path) -> None:
     assert "unresolved-review-threads" in blocker_codes(result)
 
 
+@pytest.mark.parametrize("login", ["coderabbitai", "chatgpt-codex-connector", "CodeRabbitAI"])
+def test_graphql_bot_login_blocks_unresolved_thread(tmp_path: Path, login: str) -> None:
+    module = load_module("koios_ci_graphql_bot")
+    snapshot = provider_snapshot(unresolved=True)
+    thread = snapshot["threads"]["nodes"][0]
+    thread["comments"]["nodes"][0]["author"]["login"] = login
+    api = FakeAPI(snapshot=snapshot)
+    result = make_finalizer(module, tmp_path, api).finalize(REPOSITORY, 42)
+    assert "unresolved-review-threads" in blocker_codes(result)
+    assert not result["complete"] and not api.live_labels
+
+
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [
+        ("Review rate limited", "provider-rate-limit"),
+        ("Review limit reached", "provider-rate-limit"),
+        ("Review skipped", "coderabbit-evidence-invalid"),
+        ("Quota exceeded", "provider-quota-exhausted"),
+        ("Service unavailable", "coderabbit-evidence-invalid"),
+    ],
+)
+def test_terminal_check_without_review_stops_polling_and_rolls_back(tmp_path: Path, title: str, expected: str) -> None:
+    module = load_module("koios_ci_terminal_without_review")
+    snapshot = provider_snapshot()
+    snapshot["reviews"] = []
+    snapshot["issue_comments"] = []
+    snapshot["review_comments"] = []
+    check = snapshot["checks"][0]
+    check["conclusion"] = "neutral"
+    check["output"] = {"title": title, "summary": None, "text": None}
+    api = FakeAPI(snapshot=snapshot)
+    result = make_finalizer(module, tmp_path, api).finalize(REPOSITORY, 42, timeout_seconds=1, poll_seconds=1)
+    assert expected in blocker_codes(result)
+    assert "provider-timeout" not in blocker_codes(result)
+    assert api.provider_reads == 1
+    assert not result["complete"] and not api.live_labels
+
+
+def test_pending_check_without_review_can_still_wait(tmp_path: Path) -> None:
+    module = load_module("koios_ci_started_without_review")
+    snapshot = provider_snapshot()
+    snapshot["reviews"] = []
+    snapshot["checks"][0].update(status="in_progress", conclusion=None, completed_at=None)
+    api = FakeAPI(snapshot=snapshot)
+    result = make_finalizer(module, tmp_path, api).finalize(REPOSITORY, 42, timeout_seconds=0)
+    assert not result["complete"] and "coderabbit-evidence-pending" in blocker_codes(result)
+    assert api.live_labels == {"ci-final", "ai-review-ready"}
+
+
+@pytest.mark.parametrize("stage", ["queued", "in_progress", "foreign"])
+def test_wait_for_authentic_check_then_resume(tmp_path: Path, stage: str) -> None:
+    module = load_module("koios_ci_wait_authentic_check")
+    snapshot = provider_snapshot()
+    check = snapshot["checks"][0]
+    if stage == "foreign":
+        snapshot["issue_comments"] = []
+        check.update(app={"id": 123, "slug": "other"}, conclusion="neutral")
+        check["output"]["title"] = "Review rate limited"
+    else:
+        snapshot["reviews"] = snapshot["reviews"][:1]
+        check.update(status=stage, conclusion=None, completed_at=None)
+    api = FakeAPI(snapshot=snapshot)
+    finalizer = make_finalizer(module, tmp_path, api)
+    pending = finalizer.finalize(REPOSITORY, 42, timeout_seconds=0)
+    assert "coderabbit-evidence-pending" in blocker_codes(pending)
+    assert "provider-rate-limit" not in blocker_codes(pending)
+    assert not pending["complete"] and api.live_labels == {"ci-final", "ai-review-ready"}
+    api.snapshot = provider_snapshot()
+    assert finalizer.resume(REPOSITORY, 42, HEAD)["complete"]
+    assert len(api.labels) == 1
+
+
 def test_malformed_unresolved_provider_thread_fails_closed(
     tmp_path: Path,
 ) -> None:
@@ -1667,15 +1740,16 @@ def test_rest_adapter_inventory_preserves_every_same_head_run_attempt_and_zero_j
 
 
 @pytest.mark.parametrize("defect", ["short", "duplicate", "changed", "missing", "oversize", "none"])
-def test_workflow_inventory_requires_exact_pages(monkeypatch: pytest.MonkeyPatch, defect: str) -> None:
+@pytest.mark.parametrize("key", ["workflow_runs", "check_runs"])
+def test_workflow_inventory_requires_exact_pages(monkeypatch: pytest.MonkeyPatch, defect: str, key: str) -> None:
     module = load_module("koios_ci_paginated_inventory")
     api = module.GitHubRestAPI("ghs_ephemeral_test_only")
-    first = {"workflow_runs": [{"id": i} for i in range(1, 101)], "total_count": 101}
-    last = {"workflow_runs": [{"id": 101}], "total_count": 101}
+    first = {key: [{"id": i} for i in range(1, 101)], "total_count": 101}
+    last = {key: [{"id": 101}], "total_count": 101}
     if defect == "short":
-        last["workflow_runs"] = []
+        last[key] = []
     elif defect == "duplicate":
-        last["workflow_runs"] = [{"id": 1}]
+        last[key] = [{"id": 1}]
     elif defect == "changed":
         last["total_count"] = 102
     elif defect == "missing":
@@ -1685,10 +1759,10 @@ def test_workflow_inventory_requires_exact_pages(monkeypatch: pytest.MonkeyPatch
     pages = iter([first, last])
     monkeypatch.setattr(api, "_request", lambda *args, **kwargs: next(pages))
     if defect == "none":
-        assert len(api._paginate("/runs", "workflow_runs")) == 101
+        assert len(api._paginate("/runs", key)) == 101
     else:
         with pytest.raises(module.GitHubAPIError):
-            api._paginate("/runs", "workflow_runs")
+            api._paginate("/runs", key)
 
 
 @pytest.mark.parametrize("defect", ["attempt", "id", "event", "title", "jobs", "job_attempt", "none"])
