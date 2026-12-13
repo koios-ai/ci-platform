@@ -265,7 +265,9 @@ native DeepSource App/status identities, requires every configured Python
 dependency context and the unique newest App-owned `DeepSource analysis` check,
 and includes a digest of that evidence in the published check. Missing,
 pending, duplicated, malformed, failed, timed-out, or unavailable analysis
-evidence fails closed. Any observed `DeepSource: AI Review` context is
+evidence fails closed. Separate Python and Docker commit statuses do not
+substitute for the App-owned analysis check. Verify the delivery format before
+any consumer adoption. Any observed `DeepSource: AI Review` status or check is
 configuration drift and fails closed; it is never ignored or counted.
 `DeepSource: Test coverage` is ignored only while the trusted base config keeps
 that analyzer disabled. A

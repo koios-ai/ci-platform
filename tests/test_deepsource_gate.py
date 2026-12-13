@@ -78,7 +78,6 @@ def passing_statuses() -> list[dict[str, Any]]:
         status("DeepSource: Secrets", "success", 103),
         status("DeepSource: requirements-core-next.txt", "success", 102),
         status("DeepSource: requirements-compat-ag.txt", "success", 101),
-        status("DeepSource: AI Review", "pending", 100),
         status("DeepSource: Test coverage", "pending", 99),
         # Older state for the same context must not override the newest record.
         status("DeepSource: requirements-core-next.txt", "pending", 98),
@@ -137,7 +136,7 @@ def test_deepsource_policy_requires_configured_dependencies_and_ignores_disabled
             lambda values: [
                 (
                     {**item, "state": "pending", "id": 1000}
-                    if item["context"] == "DeepSource: requirements-core-next.txt"
+                    if item["context"] == "DeepSource: requirements-core-next.txt" and item["id"] == 102
                     else item
                 )
                 for item in values
@@ -145,10 +144,7 @@ def test_deepsource_policy_requires_configured_dependencies_and_ignores_disabled
             "pending",
         ),
         (
-            lambda values: [
-                ({**item, "state": "failure", "id": 1000} if item["context"] == "DeepSource: AI Review" else item)
-                for item in values
-            ],
+            lambda values: [*values, status("DeepSource: AI Review", "failure", 1000)],
             "failed",
         ),
         (
@@ -197,6 +193,65 @@ def test_deepsource_status_evidence_fails_closed(
     )
     assert result.state == expected_state
     assert result.passing is False
+
+
+@pytest.mark.parametrize("state", ["pending", "success", "failure", "error", "unknown"])
+@pytest.mark.parametrize("as_check", [False, True])
+def test_unexpected_ai_review_is_drift_even_with_passing_analysis(state: str, as_check: bool) -> None:
+    module = load_publisher("publisher_deepsource_drift")
+    policy = module.parse_deepsource_policy(CONFIG, CONFIG_BLOB_SHA)
+    statuses = passing_statuses()
+    checks = [analysis_check()]
+    if as_check:
+        checks.append({**analysis_check(205, conclusion=state), "name": "DeepSource: AI Review"})
+    else:
+        statuses.append(status("DeepSource: AI Review", state, 100))
+    result = module.evaluate_deepsource_signals(policy, statuses, checks, repository=REPOSITORY, head_sha=HEAD_SHA)
+    assert result.state == "failed"
+    assert "unexpected DeepSource AI Review" in result.details
+
+
+@pytest.mark.parametrize("context", ["deepsource: ai review", "DeepSource:  AI Review ", "DeepSource:AI Review"])
+def test_ai_status_cannot_be_ignored_by_formatting(context: str) -> None:
+    module = load_publisher("publisher_deepsource_drift_format")
+    policy = module.parse_deepsource_policy(CONFIG, CONFIG_BLOB_SHA)
+    result = module.evaluate_deepsource_signals(
+        policy,
+        [*passing_statuses(), status(context, "success", 100)],
+        [analysis_check()],
+        repository=REPOSITORY,
+        head_sha=HEAD_SHA,
+    )
+    assert result.state == "failed"
+
+
+@pytest.mark.parametrize("case", ["creator", "app", "duplicate", "conflict"])
+def test_deepsource_identity_is_unambiguous(case: str) -> None:
+    module = load_publisher("publisher_deepsource_identity")
+    policy = module.parse_deepsource_policy(CONFIG, CONFIG_BLOB_SHA)
+    statuses = passing_statuses()
+    check = analysis_check()
+    if case == "creator":
+        statuses[0]["creator"] = {**BOT, "id": float(BOT["id"])}
+    elif case == "app":
+        check["app"]["id"] = float(check["app"]["id"])
+    else:
+        statuses.append({**statuses[0], "state": "failure" if case == "conflict" else "success"})
+    result = module.evaluate_deepsource_signals(policy, statuses, [check], repository=REPOSITORY, head_sha=HEAD_SHA)
+    assert result.state == "failed"
+
+
+def test_analyzer_statuses_do_not_substitute_for_the_required_native_check() -> None:
+    module = load_publisher("publisher_deepsource_statuses_only")
+    policy = module.parse_deepsource_policy(CONFIG, CONFIG_BLOB_SHA)
+    statuses = [
+        *passing_statuses(),
+        status("DeepSource: Python", "success", 111),
+        status("DeepSource: Docker", "success", 112),
+    ]
+    result = module.evaluate_deepsource_signals(policy, statuses, [], repository=REPOSITORY, head_sha=HEAD_SHA)
+    assert result.state == "pending"
+    assert any("missing DeepSource analysis" in reason for reason in result.details)
 
 
 def test_native_deepsource_analysis_is_mandatory_and_github_wrapper_is_ignored() -> None:
@@ -284,5 +339,8 @@ def test_deepsource_config_parser_is_closed_and_fail_closed() -> None:
         module.parse_deepsource_policy(b"version = [broken", CONFIG_BLOB_SHA)
     with pytest.raises(ValueError):
         module.parse_deepsource_policy(b"version = 2\n", CONFIG_BLOB_SHA)
+    for replacement in (b"version = true", b"version = 1.0"):
+        with pytest.raises(ValueError):
+            module.parse_deepsource_policy(CONFIG.replace(b"version = 1", replacement), CONFIG_BLOB_SHA)
     with pytest.raises(ValueError):
         module.parse_deepsource_policy(CONFIG, "not-a-sha")
