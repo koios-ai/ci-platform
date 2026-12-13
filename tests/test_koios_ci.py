@@ -1307,15 +1307,20 @@ def test_provider_polling_stops_at_the_bounded_timeout(tmp_path: Path) -> None:
     assert api.provider_reads == 4
 
 
+@pytest.mark.parametrize(
+    "dependabot",
+    [
+        {"login": "dependabot[bot]", "id": 49699333, "type": "Bot"},
+        {"login": "dependabot[bot]", "id": 7, "type": "User"},
+        {"login": "other", "id": 49699333, "type": "Bot"},
+        {"login": "other", "id": 7, "node_id": "MDM6Qm90NDk2OTkzMzM=", "type": "Bot"},
+    ],
+)
 def test_dependabot_ai_bypass_remains_disabled_without_native_provenance(
     tmp_path: Path,
+    dependabot: dict[str, Any],
 ) -> None:
     module = load_module("koios_ci_dependabot")
-    dependabot = {
-        "login": "dependabot[bot]",
-        "id": 49699333,
-        "type": "Bot",
-    }
     api = FakeAPI(pulls=[pull(author=dependabot)])
     api.snapshot = module.ProviderUnavailable("outage")
     blocked = make_finalizer(module, tmp_path / "blocked", api).finalize(
@@ -1326,6 +1331,7 @@ def test_dependabot_ai_bypass_remains_disabled_without_native_provenance(
     assert blocked["complete"] is False
     assert blocked["dependabot"]["proof"] == "disabled"
     assert "dependabot-bypass-disabled" in blocker_codes(blocked)
+    assert not api.labels and not api.provider_reads
 
 
 def test_rerun_targets_only_revalidated_exact_attempt_once(tmp_path: Path) -> None:

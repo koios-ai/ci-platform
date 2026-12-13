@@ -2937,7 +2937,11 @@ def _evaluate_gate_jobs(
 
 def _looks_like_dependabot(pull_payload: dict[str, Any]) -> bool:
     user = pull_payload.get("user")
-    return isinstance(user, dict) and str(user.get("login", "")).lower() == DEPENDABOT_LOGIN
+    return isinstance(user, dict) and (
+        str(user.get("login", "")).casefold() == DEPENDABOT_LOGIN
+        or user.get("id") == 49699333
+        or user.get("node_id") == "MDM6Qm90NDk2OTkzMzM="
+    )
 
 
 def _parse_provider_timestamp(value: Any) -> datetime | None:

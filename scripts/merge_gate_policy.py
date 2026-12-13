@@ -100,39 +100,71 @@ def _workflow_provenance(context: dict[str, Any], profile: str) -> None:
         raise ValueError("workflow provenance is not immutable or does not match profile")
 
 
-def _is_dependabot(pull_request: dict[str, Any]) -> bool:
-    user = pull_request.get("user")
-    return isinstance(user, dict) and all(user.get(field) == value for field, value in DEPENDABOT_USER.items())
+def _mentions_dependabot(identity: Any) -> bool:
+    if not isinstance(identity, dict):
+        return False
+    return (
+        identity.get("id") == DEPENDABOT_USER["id"]
+        or identity.get("node_id") == DEPENDABOT_USER["node_id"]
+        or (isinstance(identity.get("login"), str) and identity["login"].casefold() == DEPENDABOT_USER["login"])
+    )
 
 
-def _dependabot_scope(
-    head_sha: str,
-    head: dict[str, Any],
-    repository: dict[str, Any],
-    changed_files: Any,
-) -> str | None:
-    head_repository = head.get("repo")
+def _exact_dependabot(identity: Any) -> bool:
+    return (
+        isinstance(identity, dict)
+        and type(identity.get("id")) is int
+        and all(identity.get(field) == value for field, value in DEPENDABOT_USER.items())
+    )
+
+
+def _dependabot_scope(event: dict[str, Any], changed_files: Any) -> str | None:
+    """Describe an exact dependency change for diagnostics only. Never grant admission."""
+    pull = event["pull_request"]
+    repository = event["repository"]
+    name = repository.get("full_name")
     if (
-        not isinstance(head_repository, dict)
-        or head_repository.get("id") != repository.get("id")
-        or head_repository.get("full_name") != repository.get("full_name")
+        not _exact_dependabot(pull.get("user"))
+        or not _exact_dependabot(event.get("sender"))
+        or type(event.get("number")) is not int
+        or event["number"] != pull["number"]
+        or not isinstance(name, str)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}", name)
+        or name.split("/")[1] in {".", ".."}
     ):
         return None
-    if (
-        not isinstance(changed_files, list)
-        or not changed_files
-        or any(not isinstance(path, str) or not path or "\\" in path for path in changed_files)
-    ):
+    for side in ("base", "head"):
+        repo = pull[side].get("repo")
+        if (
+            not isinstance(repo, dict)
+            or type(repo.get("id")) is not int
+            or repo["id"] != repository["id"]
+            or repo.get("full_name") != name
+        ):
+            return None
+    if not isinstance(changed_files, list) or not 1 <= len(changed_files) <= MAX_CHANGED_PATHS:
         return None
-    normalized = sorted(set(changed_files))
-    if len(normalized) != len(changed_files) or any(not DEPENDENCY_FILE.fullmatch(path) for path in normalized):
-        return None
+    paths: set[str] = set()
+    for path in changed_files:
+        if (
+            not isinstance(path, str)
+            or path in paths
+            or not DEPENDENCY_FILE.fullmatch(path)
+            or any(part in {"", ".", ".."} for part in path.split("/"))
+        ):
+            return None
+        paths.add(path)
     payload = json.dumps(
         {
+            "event_name": "pull_request",
+            "author": DEPENDABOT_USER,
+            "sender": DEPENDABOT_USER,
             "repository_id": repository["id"],
-            "repository": repository["full_name"],
-            "head_sha": head_sha,
-            "changed_files": normalized,
+            "repository": name,
+            "pull_request_number": pull["number"],
+            "base_sha": pull["base"]["sha"],
+            "head_sha": pull["head"]["sha"],
+            "changed_files": sorted(paths),
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -155,7 +187,7 @@ def evaluate(context: dict[str, Any]) -> dict[str, Any]:
     event = _mapping(context.get("event"), "event")
     repository = _mapping(event.get("repository"), "repository")
     repository_id = repository.get("id")
-    if not isinstance(repository_id, int) or repository_id <= 0:
+    if type(repository_id) is not int or repository_id <= 0:
         raise ValueError("repository id is malformed")
 
     lanes = execution_lanes(profile)
@@ -195,7 +227,7 @@ def evaluate(context: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("pull-request head SHA is malformed")
     if not isinstance(base_sha, str) or not SHA.fullmatch(base_sha):
         raise ValueError("pull-request base SHA is malformed")
-    if not isinstance(number, int) or number <= 0:
+    if type(number) is not int or number <= 0:
         raise ValueError("pull-request number is malformed")
     head_repository = _mapping(head.get("repo"), "pull-request head repository")
     if head_repository.get("id") != repository.get("id") or head_repository.get("full_name") != repository.get(
@@ -213,8 +245,8 @@ def evaluate(context: dict[str, Any]) -> dict[str, Any]:
         result["blocker"] = "draft-to-ready-hosted-rerun-canary"
         return result
 
-    if _is_dependabot(pull_request):
-        digest = _dependabot_scope(head_sha, head, repository, context.get("changed_files"))
+    if _mentions_dependabot(pull_request.get("user")) or _mentions_dependabot(event.get("sender")):
+        digest = _dependabot_scope(event, context.get("changed_files"))
         if digest is None:
             result["blocker"] = "dependabot-identity-or-scope-unverified"
             return result
