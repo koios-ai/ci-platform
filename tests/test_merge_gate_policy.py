@@ -45,10 +45,11 @@ def pull_request_context(**overrides: object) -> dict[str, object]:
         "event_name": "pull_request",
         "event": {
             "action": "synchronize",
+            "number": 17,
             "pull_request": {
                 "number": 17,
                 "draft": False,
-                "base": {"sha": BASE_SHA},
+                "base": {"sha": BASE_SHA, "repo": {"id": 123, "full_name": "koios-ai/example"}},
                 "head": {"sha": HEAD_SHA, "repo": {"id": 123, "full_name": "koios-ai/example"}},
                 "user": {"login": "contributor", "id": 7, "node_id": "user-node", "type": "User"},
             },
@@ -177,7 +178,7 @@ def test_policy_dependabot_is_closed_without_secrets_or_synthetic_pass() -> None
         "avatar_url": "https://avatars.githubusercontent.com/in/29110?v=4",
         "site_admin": False,
     }
-    context["event"]["sender"]["login"] = "maintainer"
+    context["event"]["sender"] = dict(DEPENDABOT_USER)
     result = module.evaluate(context)
     assert result["admitted"] is False
     assert result["blocker"] == "dependabot-no-secret-finalization"
@@ -190,7 +191,7 @@ def test_policy_dependabot_identity_and_scope_are_bound_to_exact_head() -> None:
     module = load_policy()
     context = pull_request_context()
     context["event"]["pull_request"]["user"] = {**DEPENDABOT_USER, "html_url": "https://github.com/apps/dependabot"}
-    context["event"]["sender"]["login"] = "maintainer"
+    context["event"]["sender"] = dict(DEPENDABOT_USER)
     context["changed_files"] = ["src/backdoor.py", "package-lock.json"]
     result = module.evaluate(context)
     assert result["admitted"] is False
@@ -214,7 +215,107 @@ def test_policy_dependabot_identity_and_scope_are_bound_to_exact_head() -> None:
         "node_id": "fake",
         "type": "User",
     }
-    assert module.evaluate(forged)["blocker"] != "dependabot-no-secret-finalization"
+    for candidate in (forged, mismatched_identity):
+        result = module.evaluate(candidate)
+        assert result["blocker"] == "dependabot-identity-or-scope-unverified"
+        assert not result["admitted"] and not result["provider_results"]
+        assert not result["dependabot_scope_digest"]
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "sender",
+        "sender_type",
+        "actor",
+        "sender_id",
+        "base_repo",
+        "base_name",
+        "number",
+        "missing_number",
+        "missing_repo",
+        "repository_name",
+        "alias",
+        "duplicate",
+        "traversal",
+        "empty",
+        "mixed",
+    ],
+)
+def test_bot_scope_requires_consistent_event_and_paths(defect: str) -> None:
+    module = load_policy()
+    context = pull_request_context()
+    event = context["event"]
+    pr = event["pull_request"]
+    pr["user"] = dict(DEPENDABOT_USER)
+    event["sender"] = dict(DEPENDABOT_USER)
+    if defect == "sender":
+        event["sender"] = {"login": "maintainer"}
+    elif defect == "sender_type":
+        event["sender"]["type"] = "User"
+    elif defect == "actor":
+        del pr["user"]["node_id"]
+    elif defect == "sender_id":
+        event["sender"]["id"] = float(DEPENDABOT_USER["id"])
+    elif defect == "base_repo":
+        pr["base"]["repo"]["id"] += 1
+    elif defect == "base_name":
+        pr["base"]["repo"]["full_name"] = "koios-ai/other"
+    elif defect == "number":
+        event["number"] += 1
+    elif defect == "missing_number":
+        del event["number"]
+    elif defect == "missing_repo":
+        del pr["base"]["repo"]
+    elif defect == "repository_name":
+        for repo in [event["repository"], pr["base"]["repo"], pr["head"]["repo"]]:
+            repo["full_name"] = "invalid"
+    elif defect == "alias":
+        pr["head"]["repo"]["id"] = 123.0
+    elif defect == "duplicate":
+        context["changed_files"] = ["package.json", "package.json"]
+    elif defect == "traversal":
+        context["changed_files"] = ["requirements/../other.txt"]
+    elif defect == "empty":
+        context["changed_files"] = []
+    else:
+        context["changed_files"] = ["package.json", "src/other.js"]
+    result = module.evaluate(context)
+    assert result["blocker"] == "dependabot-identity-or-scope-unverified"
+    assert not result["admitted"] and not result["provider_results"]
+    assert not result["dependabot_scope_digest"]
+
+
+def test_bot_digest_covers_both_revisions_repository_pull_and_paths() -> None:
+    module = load_policy()
+    context = pull_request_context()
+    event = context["event"]
+    pr = event["pull_request"]
+    pr["user"] = dict(DEPENDABOT_USER)
+    event["sender"] = dict(DEPENDABOT_USER)
+
+    def digest() -> str:
+        result = module.evaluate(context)
+        assert not result["admitted"] and not result["provider_results"]
+        assert result["blocker"] == "dependabot-no-secret-finalization"
+        assert len(result["dependabot_scope_digest"]) == 64
+        return result["dependabot_scope_digest"]
+
+    seen = {digest()}
+    context["changed_files"].reverse()
+    assert digest() in seen
+    pr["base"]["sha"] = "1" * 40
+    seen.add(digest())
+    pr["head"]["sha"] = "2" * 40
+    seen.add(digest())
+    event["number"] = pr["number"] = 22
+    seen.add(digest())
+    context["changed_files"].pop()
+    seen.add(digest())
+    for repo in [event["repository"], pr["base"]["repo"], pr["head"]["repo"]]:
+        repo["id"] = 789
+    seen.add(digest())
+    assert len(seen) == 6
 
 
 def test_changed_paths_refuse_ambiguous_git_merge_base(tmp_path: Path) -> None:
@@ -444,6 +545,7 @@ def test_dependabot_changed_files_include_deletions_and_both_rename_paths(tmp_pa
         "src/renamed.py",
     }
     pull_request["user"] = DEPENDABOT_USER
+    context["event"]["sender"] = dict(DEPENDABOT_USER)
     context["changed_files"] = changed_files
     assert module.evaluate(context)["blocker"] == "dependabot-identity-or-scope-unverified"
 
@@ -483,6 +585,7 @@ def test_dependabot_scope_includes_unchanged_source_of_a_copied_dependency_path(
 
     assert changed_files == ["requirements.txt", "src/unchanged.py"]
     pull_request["user"] = DEPENDABOT_USER
+    context["event"]["sender"] = dict(DEPENDABOT_USER)
     context["changed_files"] = changed_files
     assert module.evaluate(context)["blocker"] == "dependabot-identity-or-scope-unverified"
 
