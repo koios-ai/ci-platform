@@ -34,6 +34,9 @@ enabled = false
 [[analyzers]]
 name = "secrets"
 enabled = true
+
+[[analyzers]]
+name = "docker"
 """
 
 
@@ -76,6 +79,8 @@ def status(
 def passing_statuses() -> list[dict[str, Any]]:
     return [
         status("DeepSource: Secrets", "success", 103),
+        status("DeepSource: Python", "success", 104),
+        status("DeepSource: Docker", "success", 105),
         status("DeepSource: requirements-core-next.txt", "success", 102),
         status("DeepSource: requirements-compat-ag.txt", "success", 101),
         status("DeepSource: Test coverage", "pending", 99),
@@ -272,14 +277,59 @@ def test_deepsource_identity_is_unambiguous(case: str) -> None:
     assert result.state == "failed"
 
 
+@pytest.mark.parametrize("name", ["Python", "Docker", "Secrets", "Test coverage"])
+def test_deepsource_requires_each_enabled_analyzer(name: str) -> None:
+    module = load_publisher("publisher_deepsource_each")
+    policy = module.parse_deepsource_policy(CONFIG.replace(b"enabled = false", b"enabled = true"), CONFIG_BLOB_SHA)
+    context = f"DeepSource: {name}"
+    rows = [item for item in passing_statuses() if item["context"] != "DeepSource: Test coverage"]
+    rows.append(status("DeepSource: Test coverage", "success", 106))
+    rows = [item for item in rows if item["context"] != context]
+
+    def evaluate() -> Any:
+        return module.evaluate_deepsource_signals(
+            policy, rows, [analysis_check()], repository=REPOSITORY, head_sha=HEAD_SHA
+        )
+
+    missing = evaluate()
+    assert missing.state == "pending"
+    assert missing.details == (f"missing {context}",)
+    rows.append(status(context, "failure", 107))
+    assert evaluate().state == "failed"
+    rows.append(status(context, "success", 108))
+    assert evaluate().passing
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        CONFIG.replace(b'"docker"', b'"future"'),
+        CONFIG.replace(b'"docker"', b'"secrets"'),
+        CONFIG.replace(b"requirements-core-next.txt", b"other/requirements-compat-ag.txt"),
+        CONFIG.replace(b"requirements-core-next.txt", b"dir/Secrets"),
+        CONFIG.replace(b"requirements-core-next.txt", b"dir/SECRETS"),
+        CONFIG.replace(b"requirements-core-next.txt", b"other/Requirements-compat-ag.txt"),
+        CONFIG.replace(b"requirements-core-next.txt", b"AI Review"),
+        CONFIG.replace(b"requirements-core-next.txt", b"Test coverage"),
+        b'version = 1\n[[analyzers]]\nname = "python"\nenabled = false\n',
+    ],
+)
+def test_deepsource_rejects_ambiguous_or_unmapped_analyzers(raw: bytes) -> None:
+    module = load_publisher("publisher_deepsource_mapping")
+    with pytest.raises(ValueError):
+        module.parse_deepsource_policy(raw, CONFIG_BLOB_SHA)
+
+
+def test_deepsource_disabled_analyzer_needs_no_mapping_or_result() -> None:
+    module = load_publisher("publisher_deepsource_disabled")
+    policy = module.parse_deepsource_policy(CONFIG.replace(b"test-coverage", b"future"), CONFIG_BLOB_SHA)
+    assert policy.analyzer_contexts == frozenset({"DeepSource: Python", "DeepSource: Docker", "DeepSource: Secrets"})
+
+
 def test_analyzer_statuses_do_not_substitute_for_the_required_native_check() -> None:
     module = load_publisher("publisher_deepsource_statuses_only")
     policy = module.parse_deepsource_policy(CONFIG, CONFIG_BLOB_SHA)
-    statuses = [
-        *passing_statuses(),
-        status("DeepSource: Python", "success", 111),
-        status("DeepSource: Docker", "success", 112),
-    ]
+    statuses = passing_statuses()
     result = module.evaluate_deepsource_signals(policy, statuses, [], repository=REPOSITORY, head_sha=HEAD_SHA)
     assert result.state == "pending"
     assert any("missing DeepSource analysis" in reason for reason in result.details)
