@@ -402,15 +402,34 @@ class GitHubRestAPI:
         query: Mapping[str, str | int] | None = None,
     ) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
+        expected_count: int | None = None
+        seen_runs: set[int] = set()
         base_query = dict(query or {})
         base_query["per_page"] = 100
         for page in range(1, MAX_API_PAGES + 1):
             page_query = {**base_query, "page": page}
             payload = self._request("GET", path, query=page_query)
-            items = payload.get(key, []) if key else payload
+            items = _require_dict(payload).get(key) if key else payload
             if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
                 raise GitHubAPIError("GitHub API pagination payload was malformed")
+            if key == "workflow_runs":
+                count = payload.get("total_count")
+                if (
+                    type(count) is not int
+                    or not 0 <= count <= MAX_API_PAGES * 100
+                    or (expected_count is not None and count != expected_count)
+                    or len(items) != min(100, count - len(rows))
+                ):
+                    raise GitHubAPIError("workflow run page is incomplete or inconsistent")
+                expected_count = count
+                for item in items:
+                    run_id = item.get("id")
+                    if type(run_id) is not int or run_id <= 0 or run_id in seen_runs:
+                        raise GitHubAPIError("workflow run page contains invalid or repeated IDs")
+                    seen_runs.add(run_id)
             rows.extend(items)
+            if len(rows) == expected_count:
+                return rows
             if len(items) < 100:
                 return rows
         raise GitHubAPIError("GitHub API pagination exceeded the closed page limit")
@@ -450,8 +469,21 @@ class GitHubRestAPI:
             )
         )
         jobs_value = payload.get("jobs")
-        if not isinstance(jobs_value, list):
-            raise GitHubAPIError("run jobs payload was malformed")
+        if (
+            not isinstance(jobs_value, list)
+            or type(payload.get("total_count")) is not int
+            or payload["total_count"] != len(jobs_value)
+            or len(jobs_value) > 100
+            or any(
+                not isinstance(job, dict)
+                or type(job.get("run_id")) is not int
+                or job["run_id"] != run_id
+                or type(job.get("run_attempt")) is not int
+                or job["run_attempt"] != attempt
+                for job in jobs_value
+            )
+        ):
+            raise GitHubAPIError("run jobs payload was incomplete or from another attempt")
         return {
             "run_id": run_id,
             "run_attempt": attempt,
@@ -585,19 +617,30 @@ class GitHubRestAPI:
             query={"event": "workflow_dispatch"},
         )
         attempts: list[dict[str, Any]] = []
+        matches: list[dict[str, Any]] = []
+        attempt_count = 0
         for row in rows:
-            if row.get("display_title") != expected_title:
+            title = row.get("display_title")
+            if (
+                not isinstance(title, str)
+                or not title.strip()
+                or row.get("event") != "workflow_dispatch"
+                or type(row.get("workflow_id")) is not int
+                or row["workflow_id"] != workflow_id
+            ):
+                raise GitHubAPIError("workflow inventory dispatch identity is missing or inconsistent")
+            if title != expected_title:
                 continue
             run_id = row.get("id")
             run_attempt = row.get("run_attempt")
-            if (
-                type(run_id) is not int
-                or run_id <= 0
-                or type(run_attempt) is not int
-                or not 1 <= run_attempt <= 100
-                or row.get("workflow_id") != workflow_id
-            ):
+            if type(run_id) is not int or run_id <= 0 or type(run_attempt) is not int or not 1 <= run_attempt <= 100:
                 raise GitHubAPIError("same-head workflow inventory row is malformed")
+            attempt_count += run_attempt
+            if attempt_count > 1000:
+                raise GitHubAPIError("same-head workflow inventory exceeds the attempt limit")
+            matches.append(row)
+        for row in matches:
+            run_id, run_attempt = row["id"], row["run_attempt"]
             for attempt in range(1, run_attempt + 1):
                 attempt_row = (
                     row
@@ -609,6 +652,17 @@ class GitHubRestAPI:
                         )
                     )
                 )
+                if (
+                    type(attempt_row.get("id")) is not int
+                    or attempt_row["id"] != run_id
+                    or type(attempt_row.get("run_attempt")) is not int
+                    or attempt_row["run_attempt"] != attempt
+                    or type(attempt_row.get("workflow_id")) is not int
+                    or attempt_row["workflow_id"] != workflow_id
+                    or attempt_row.get("event") != "workflow_dispatch"
+                    or attempt_row.get("display_title") != expected_title
+                ):
+                    raise GitHubAPIError("workflow attempt identity does not match the requested dispatch")
                 jobs_payload = self.list_run_jobs(repository, run_id, attempt)
                 attempts.append(
                     {
@@ -1298,7 +1352,7 @@ class Finalizer:
                     "the newest same-repository pull-request/head run"
                 ),
             )
-        inventory_blocker = self._run_inventory_blocker(state, selected)
+        inventory_blocker = self._run_inventory_blocker(state, selected, jobs_payload["total_count"])
         if inventory_blocker:
             return self._block(state, *inventory_blocker)
 
@@ -1572,6 +1626,7 @@ class Finalizer:
         self,
         state: dict[str, Any],
         selected: dict[str, Any],
+        expected_jobs: int | None = None,
     ) -> tuple[str, str] | None:
         workflow = self.config.workflow
         if workflow is None:
@@ -1600,6 +1655,8 @@ class Finalizer:
             state,
             selected,
             workflow,
+            expected_jobs,
+            len(self.config.gate_jobs),
         )
 
     def _source_attestation_blocker(
@@ -2684,6 +2741,8 @@ def _validate_same_head_run_inventory(
     state: dict[str, Any],
     selected: dict[str, Any],
     workflow: WorkflowIdentity,
+    expected_jobs: int | None,
+    minimum_jobs: int,
 ) -> tuple[str, str] | None:
     expected_fields = {
         "readback",
@@ -2702,6 +2761,10 @@ def _validate_same_head_run_inventory(
         or not _external_json_is_bounded(payload)
         or set(payload) != expected_fields
         or payload.get("readback") != "complete"
+        or any(
+            type(payload.get(field)) is not int
+            for field in ("repository_id", "pull_request", "workflow_id", "selected_run_id", "selected_attempt")
+        )
         or payload.get("repository_id") != state["key"]["repository_id"]
         or payload.get("pull_request") != state["key"]["pull_request"]
         or payload.get("head_sha") != state["key"]["head_sha"]
@@ -2750,8 +2813,7 @@ def _validate_same_head_run_inventory(
         "stale",
         "startup_failure",
     }
-    seen: set[tuple[int, int]] = set()
-    normalized: list[tuple[datetime, int, int, dict[str, Any]]] = []
+    attempts: dict[int, dict[int, dict[str, Any]]] = {}
     for row in rows:
         if not isinstance(row, dict) or set(row) != row_fields:
             return (
@@ -2765,14 +2827,18 @@ def _validate_same_head_run_inventory(
             type(run_id) is not int
             or run_id <= 0
             or type(attempt) is not int
-            or attempt <= 0
-            or (run_id, attempt) in seen
+            or not 1 <= attempt <= 100
+            or attempt in attempts.get(run_id, {})
+            or type(row.get("workflow_id")) is not int
             or row.get("workflow_id") != workflow.workflow_id
             or row.get("display_title") != expected_title
-            or row.get("status") not in allowed_statuses
+            or not isinstance(row.get("status"), str)
+            or row["status"] not in allowed_statuses
+            or (row.get("conclusion") is not None and not isinstance(row["conclusion"], str))
+            or (row["status"] == "completed") != (row.get("conclusion") is not None)
             or row.get("conclusion") not in allowed_conclusions
             or type(total_jobs) is not int
-            or total_jobs < 0
+            or not 0 <= total_jobs <= 100
             or not _valid_api_timestamp(row.get("created_at"))
             or not _valid_api_timestamp(row.get("updated_at"))
         ):
@@ -2780,29 +2846,53 @@ def _validate_same_head_run_inventory(
                 "latest-run-inventory-invalid",
                 "same-head run inventory identity, state, or attempt is invalid",
             )
-        seen.add((run_id, attempt))
-        created = datetime.fromisoformat(str(row["created_at"]).replace("Z", "+00:00"))
-        normalized.append((created, run_id, attempt, row))
-    selected_key = (selected.get("id"), selected.get("run_attempt"))
-    selected_rows = [item for item in normalized if (item[1], item[2]) == selected_key]
-    if len(selected_rows) != 1 or selected_rows[0][3]["total_jobs"] <= 0:
-        return (
-            "latest-run-inventory-invalid",
-            "selected exact attempt is absent, duplicated, or has zero jobs in the complete inventory",
+        attempts.setdefault(run_id, {})[attempt] = row
+    exact = attempts.get(selected["id"], {}).get(selected["run_attempt"])
+    if (
+        exact is None
+        or exact["total_jobs"] < max(1, minimum_jobs)
+        or (expected_jobs is not None and exact["total_jobs"] != expected_jobs)
+        or exact["status"] != "completed"
+        or exact["conclusion"] != "success"
+        or any(
+            exact[field] != selected.get(field)
+            for field in ("display_title", "status", "conclusion", "created_at", "updated_at")
         )
-    selected_order = selected_rows[0][:3]
-    newer = [item for item in normalized if item[:3] > selected_order]
-    if newer:
-        newest = max(newer, key=lambda item: item[:3])[3]
-        return (
-            "newer-same-head-run-attempt",
-            (
-                "a newer same-PR/head workflow attempt exists: "
-                f"run={newest['id']} attempt={newest['attempt']} "
-                f"status={newest['status']} conclusion={newest['conclusion']} "
-                f"jobs={newest['total_jobs']}"
-            ),
-        )
+    ):
+        return ("latest-run-inventory-invalid", "inventory does not corroborate the selected successful attempt")
+
+    def timestamp(value: str) -> datetime:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+    selected_start = timestamp(exact["created_at"])
+    for run_id, history in attempts.items():
+        if len(history) != max(history):
+            return ("latest-run-inventory-invalid", "same-head workflow attempt history has gaps")
+        created = timestamp(history[1]["created_at"])
+        previous_update = created
+        for attempt in sorted(history):
+            row = history[attempt]
+            updated = timestamp(row["updated_at"])
+            if (
+                timestamp(row["created_at"]) != created
+                or updated < previous_update
+                or (attempt < len(history) and row["status"] != "completed")
+            ):
+                return ("latest-run-inventory-invalid", "same-head workflow chronology is inconsistent")
+            previous_update = updated
+        # A retry retains the dispatch creation time. Other dispatches must be
+        # terminal before the selected one began, including at second precision.
+        latest = history[len(history)]
+        if run_id == selected["id"]:
+            superseded = len(history) > selected["run_attempt"]
+        else:
+            superseded = latest["status"] != "completed" or previous_update >= selected_start
+        if superseded:
+            return (
+                "newer-same-head-run-attempt",
+                f"same-head attempt is newer or overlaps selection: run={run_id} attempt={latest['attempt']} "
+                f"status={latest['status']} conclusion={latest['conclusion']} jobs={latest['total_jobs']}",
+            )
     return None
 
 

@@ -338,7 +338,7 @@ class FakeAPI:
                     "status": "completed",
                     "conclusion": "success",
                     "created_at": "2026-07-27T10:00:00Z",
-                    "updated_at": "2026-07-27T10:04:00Z",
+                    "updated_at": "2026-07-27T10:00:00Z",
                     "total_jobs": 3,
                 }
             ],
@@ -785,6 +785,112 @@ def test_unverified_latest_run_inventory_blocks_older_success_selection(
     assert result["complete"] is False
     assert "newer-same-head-run-attempt" in blocker_codes(result)
     assert api.labels == []
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"status": "queued", "conclusion": None},
+        {"conclusion": "cancelled"},
+        {"status": []},
+        {"conclusion": {}},
+        {"updated_at": "2026-07-27T09:59:00Z"},
+        {"created_at": "2026-07-27T09:59:00Z"},
+        {"total_jobs": 0},
+        {"total_jobs": 2},
+    ],
+)
+def test_inventory_must_corroborate_selected_success(tmp_path: Path, changes: dict[str, Any]) -> None:
+    module = load_module("koios_ci_conflicting_inventory")
+    api = FakeAPI()
+    api.run_inventory["runs"][0].update(changes)
+    result = make_finalizer(module, tmp_path, api).finalize(REPOSITORY, 42)
+    assert "latest-run-inventory-invalid" in blocker_codes(result)
+    assert not result["complete"] and not api.labels
+
+
+@pytest.mark.parametrize(
+    ("status", "conclusion", "updated", "expected"),
+    [
+        ("completed", "startup_failure", "10:05", "newer-same-head-run-attempt"),
+        ("completed", "cancelled", "10:00", "newer-same-head-run-attempt"),
+        ("pending", None, "09:59", "newer-same-head-run-attempt"),
+        ("completed", None, "09:59", "latest-run-inventory-invalid"),
+        ("completed", "failure", "09:59", None),
+    ],
+)
+def test_older_dispatch_retry_must_have_finished_before_selection(
+    tmp_path: Path, status: str, conclusion: str | None, updated: str, expected: str | None
+) -> None:
+    module = load_module("koios_ci_old_dispatch_retry")
+    api = FakeAPI()
+    rows = api.run_inventory["runs"]
+    first = dict(rows[0], id=SUBJECT_RUN_ID - 1, created_at="2026-07-27T09:00:00Z", updated_at="2026-07-27T09:05:00Z")
+    rows.extend(
+        [
+            dict(
+                first,
+                attempt=2,
+                status=status,
+                conclusion=conclusion,
+                updated_at=f"2026-07-27T{updated}:00Z",
+                total_jobs=0,
+            ),
+            first,
+        ]
+    )
+    result = make_finalizer(module, tmp_path, api).finalize(REPOSITORY, 42)
+    if expected:
+        assert expected in blocker_codes(result)
+        assert not result["complete"] and not api.labels
+    else:
+        assert result["complete"] and api.labels
+
+
+def test_retry_discovered_after_label_write_revokes_both_labels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = load_module("koios_ci_late_dispatch_retry")
+    api = FakeAPI()
+
+    def read_inventory(*args: Any) -> dict[str, Any]:
+        rows = api.run_inventory["runs"]
+        if api.live_labels and len(rows) == 1:
+            rows.append(
+                dict(
+                    rows[0],
+                    attempt=2,
+                    status="completed",
+                    conclusion="startup_failure",
+                    total_jobs=0,
+                    updated_at="2026-07-27T10:01:00Z",
+                )
+            )
+        return api.run_inventory
+
+    monkeypatch.setattr(api, "list_same_head_run_inventory", read_inventory)
+    result = make_finalizer(module, tmp_path, api).finalize(REPOSITORY, 42)
+    assert "newer-same-head-run-attempt" in blocker_codes(result)
+    assert not result["complete"] and not api.live_labels
+    assert set(api.removed_labels) == {"ci-final", "ai-review-ready"}
+
+
+def test_inventory_rejects_missing_attempt(tmp_path: Path) -> None:
+    module = load_module("koios_ci_missing_attempt")
+    api = FakeAPI()
+    rows = api.run_inventory["runs"]
+    rows.append(
+        dict(
+            rows[0],
+            id=SUBJECT_RUN_ID - 1,
+            attempt=2,
+            created_at="2026-07-27T09:00:00Z",
+            updated_at="2026-07-27T09:05:00Z",
+        )
+    )
+    result = make_finalizer(module, tmp_path, api).finalize(REPOSITORY, 42)
+    assert "latest-run-inventory-invalid" in blocker_codes(result)
+    assert not api.labels
 
 
 def test_unverified_hosted_singleflight_blocks_before_label_mutation(
@@ -1552,6 +1658,77 @@ def test_rest_adapter_inventory_preserves_every_same_head_run_attempt_and_zero_j
         (SUBJECT_RUN_ID, 1, "success", 3),
         (SUBJECT_RUN_ID + 1, 1, "startup_failure", 0),
     ]
+
+
+@pytest.mark.parametrize("defect", ["short", "duplicate", "changed", "missing", "oversize", "none"])
+def test_workflow_inventory_requires_exact_pages(monkeypatch: pytest.MonkeyPatch, defect: str) -> None:
+    module = load_module("koios_ci_paginated_inventory")
+    api = module.GitHubRestAPI("ghs_ephemeral_test_only")
+    first = {"workflow_runs": [{"id": i} for i in range(1, 101)], "total_count": 101}
+    last = {"workflow_runs": [{"id": 101}], "total_count": 101}
+    if defect == "short":
+        last["workflow_runs"] = []
+    elif defect == "duplicate":
+        last["workflow_runs"] = [{"id": 1}]
+    elif defect == "changed":
+        last["total_count"] = 102
+    elif defect == "missing":
+        del first["total_count"]
+    elif defect == "oversize":
+        first["total_count"] = 1001
+    pages = iter([first, last])
+    monkeypatch.setattr(api, "_request", lambda *args, **kwargs: next(pages))
+    if defect == "none":
+        assert len(api._paginate("/runs", "workflow_runs")) == 101
+    else:
+        with pytest.raises(module.GitHubAPIError):
+            api._paginate("/runs", "workflow_runs")
+
+
+@pytest.mark.parametrize("defect", ["attempt", "id", "event", "title", "jobs", "job_attempt", "none"])
+def test_inventory_adapter_binds_historical_attempts(monkeypatch: pytest.MonkeyPatch, defect: str) -> None:
+    module = load_module("koios_ci_attempt_readback")
+    api = module.GitHubRestAPI("ghs_ephemeral_test_only")
+    prior = run()
+    latest = run(attempt=2)
+    if defect == "attempt":
+        prior["run_attempt"] = 2
+    elif defect == "id":
+        prior["id"] += 1
+    elif defect == "event":
+        prior["event"] = "push"
+    elif defect == "title":
+        del latest["display_title"]
+
+    def request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        if path.endswith("/jobs"):
+            attempt = int(path.split("/")[-2])
+            return {
+                "total_count": 2 if defect == "jobs" else 1,
+                "jobs": [{"run_id": SUBJECT_RUN_ID, "run_attempt": 3 if defect == "job_attempt" else attempt}],
+            }
+        return prior
+
+    monkeypatch.setattr(api, "get_repository", lambda repository: {"id": 123})
+    monkeypatch.setattr(api, "_paginate", lambda *args, **kwargs: [latest])
+    monkeypatch.setattr(api, "_request", request)
+    args = (REPOSITORY, 42, HEAD, BASE, WORKFLOW_ID, SUBJECT_RUN_ID, 2, PLATFORM_SHA)
+    if defect == "none":
+        assert [row["attempt"] for row in api.list_same_head_run_inventory(*args)["runs"]] == [1, 2]
+    else:
+        with pytest.raises(module.GitHubAPIError):
+            api.list_same_head_run_inventory(*args)
+
+
+def test_inventory_attempt_limit_is_checked_before_expansion(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module("koios_ci_attempt_limit")
+    api = module.GitHubRestAPI("ghs_ephemeral_test_only")
+    runs = [run(run_id=SUBJECT_RUN_ID + index, attempt=100) for index in range(11)]
+    monkeypatch.setattr(api, "get_repository", lambda repository: {"id": 123})
+    monkeypatch.setattr(api, "_paginate", lambda *args, **kwargs: runs)
+    monkeypatch.setattr(api, "_request", lambda *args, **kwargs: pytest.fail("unexpected expansion"))
+    with pytest.raises(module.GitHubAPIError, match="attempt limit"):
+        api.list_same_head_run_inventory(REPOSITORY, 42, HEAD, BASE, WORKFLOW_ID, SUBJECT_RUN_ID, 1, PLATFORM_SHA)
 
 
 def test_cli_finalize_and_json_status_use_injected_api_only(
