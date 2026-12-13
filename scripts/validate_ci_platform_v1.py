@@ -751,7 +751,8 @@ def validate_profile_contract(root: Path, *, as_of: dt.datetime | None = None) -
     expected_toolchain = {
         "control_plane_python": "3.12.13",
         "requirements_file": "requirements-dev.txt",
-        "requirements_state": "exact-versions-without-hashes",
+        "requirements_state": "linux-wheel-lock-hosted-unverified",
+        "linux_lockfile": "requirements-dev-linux.lock",
         "immutable_supply_chain_proven": False,
         "required_resolution": [
             "hash-locked-requirements-with-require-hashes",
@@ -945,7 +946,32 @@ def validate_profile_contract(root: Path, *, as_of: dt.datetime | None = None) -
         )
 
 
+LOCKED_INSTALL = (
+    "python -I -m pip --isolated install --disable-pip-version-check --only-binary=:all: "
+    "--require-hashes --force-reinstall --requirement "
+)
+LINUX_LOCK = "requirements-dev-linux.lock"
+
+
+def validate_toolchain_lock(root: Path) -> None:
+    """Require one exact wheel digest per package and preserve every direct tool pin."""
+    lock = root / LINUX_LOCK
+    if lock.is_symlink() or not lock.is_file():
+        raise ValueError("missing platform wheel lock")
+    pins: dict[str, str] = {}
+    for line in lock.read_text(encoding="utf-8").splitlines():
+        match = re.fullmatch(r"([a-z0-9]+(?:-[a-z0-9]+)*)==([0-9]+(?:\.[0-9]+)*) --hash=sha256:[0-9a-f]{64}", line)
+        if not match or match[1] in pins:
+            raise ValueError("invalid or duplicate platform wheel pin")
+        pins[match[1]] = match[2]
+    for line in (root / "requirements-dev.txt").read_text(encoding="utf-8").splitlines():
+        name, sep, version = line.partition("==")
+        if not sep or pins.get(re.sub(r"[-_.]+", "-", name).lower()) != version:
+            raise ValueError("platform wheel lock differs from direct requirements")
+
+
 def validate_workflow(root: Path) -> None:
+    validate_toolchain_lock(root)
     if not (root / "scripts/merge_gate_policy.py").is_file() or not (root / "scripts/profile_runner.py").is_file():
         raise ValueError("authoritative merge-gate scripts are missing")
     for profile, filename in PROFILE_WORKFLOWS.items():
@@ -983,6 +1009,18 @@ def validate_workflow(root: Path) -> None:
             step.get("with", {}).get("python-version") != "3.12.13" for step in setup_python_steps
         ):
             raise ValueError("merge gate control-plane Python patch version is not immutable")
+        for lane in ("fast-deterministic", "deterministic", "security", "coverage"):
+            installs = [step for step in jobs[lane]["steps"] if str(step.get("name", "")).startswith("Install pinned ")]
+            expected = LOCKED_INSTALL + "platform/" + LINUX_LOCK + "\npython -I -m pip check"
+            if len(installs) != 1 or installs[0] != {
+                "name": {
+                    "fast-deterministic": "Install pinned platform-only fast tools",
+                    "coverage": "Install pinned verifier-only dependencies",
+                }.get(lane, "Install pinned platform runner dependencies"),
+                "shell": "bash",
+                "run": expected + "\n",
+            }:
+                raise ValueError(f"{lane} requires the locked platform toolchain")
         selected_profile = jobs["fast-scope"].get("outputs", {}).get("profile")
         if "strategy" in jobs["deterministic"] or selected_profile != "${{ steps.scope.outputs.profile }}":
             raise ValueError("merge gate must select one source-owned profile")
@@ -1022,7 +1060,6 @@ def validate_workflow(root: Path) -> None:
             or "profile_runner.py --execute" not in fast_raw
             or "--lane deterministic" not in fast_raw
             or "secret_scan.py" not in fast_raw
-            or "platform/requirements-dev.txt" not in fast_raw
             or "pending protected affected-test supervisor canary" not in fast_raw
             or fast_step_names != expected_fast_step_names
             or any(command in fast_raw.lower() for command in forbidden_fast_commands)
@@ -1193,9 +1230,14 @@ def validate_workflow(root: Path) -> None:
         len(setup_steps) != 1
         or setup_steps[0].get("with", {}).get("python-version") != "3.12.13"
         or len(install_steps) != 1
-        or "requirements-dev.txt" not in str(install_steps[0].get("run", ""))
+        or install_steps[0]
+        != {
+            "name": "Install pinned validation dependencies",
+            "shell": "bash",
+            "run": LOCKED_INSTALL + LINUX_LOCK,
+        }
         or len(integrity_steps) != 1
-        or "pip check" not in str(integrity_steps[0].get("run", ""))
+        or integrity_steps[0].get("run") != "python -I -m pip check"
         or len(validate_steps) != 1
         or "--structural-only" not in str(validate_steps[0].get("run", ""))
     ):

@@ -144,6 +144,8 @@ def copy_contract_fixture(tmp_path: Path) -> Path:
         ".github/workflows/continuous-validation.yml",
         ".github/workflows/required.yml",
         ".github/workflows/reusable-final.yml",
+        "requirements-dev.txt",
+        "requirements-dev-linux.lock",
         "contract/v1.json",
         "contract/public-prerelease-v1.json",
         "contract/mypy-v1.ini",
@@ -1863,7 +1865,8 @@ def test_non_final_candidates_cannot_launch_profile_commands() -> None:
         assert "profile_runner.py --execute" in fast_commands
         assert "--lane deterministic" in fast_commands
         assert "secret_scan.py" in fast_commands
-        assert "platform/requirements-dev.txt" in fast_commands
+        assert "--require-hashes" in fast_commands
+        assert "platform/requirements-dev-linux.lock" in fast_commands
         assert "target/requirements" not in fast_commands
         assert "run_isolated_runtime.py" not in fast_commands
         assert "run_test_policy.py" not in fast_commands
@@ -2023,7 +2026,8 @@ def test_continuous_validation_provisions_pinned_runtime_and_dependencies() -> N
     assert python_setup["uses"] == "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97"
     assert python_setup["with"]["python-version"] == "3.12.13"
     install = next(step for step in steps if step.get("name") == "Install pinned validation dependencies")
-    assert "requirements-dev.txt" in install["run"]
+    assert "--require-hashes" in install["run"]
+    assert "requirements-dev-linux.lock" in install["run"]
     integrity = next(step for step in steps if step.get("name") == "Verify validation dependency integrity")
     assert "pip check" in integrity["run"]
     validate = next(step for step in steps if step.get("name") == "Validate immutable platform contract")
@@ -2113,6 +2117,36 @@ def test_validator_allows_non_root_job_runner_text_in_job_env(tmp_path: Path, al
     path.write_text(raw, encoding="utf-8")
 
     load_validator().validate_workflow(fixture)
+
+
+@pytest.mark.parametrize("filename", ["continuous-validation.yml", "merge-gate-v1.yml"])
+def test_validator_rejects_unhashed_install(tmp_path: Path, filename: str) -> None:
+    fixture = copy_contract_fixture(tmp_path)
+    workflow = fixture / ".github/workflows" / filename
+    workflow.write_text(workflow.read_text(encoding="utf-8").replace("--require-hashes ", "", 1), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"pinned structural runtime|locked platform toolchain"):
+        load_validator().validate_workflow(fixture)
+
+
+@pytest.mark.parametrize("mutation", ["duplicate", "missing", "no_hash", "wrong_version", "extra_source"])
+def test_validator_rejects_invalid_wheel_lock(tmp_path: Path, mutation: str) -> None:
+    fixture = copy_contract_fixture(tmp_path)
+    lock = fixture / "requirements-dev-linux.lock"
+    lines = lock.read_text(encoding="utf-8").splitlines()
+    pin = next(line for line in lines if line.startswith("pytest=="))
+    lines.remove(pin)
+    lines.extend(
+        {
+            "duplicate": [pin, pin],
+            "missing": [],
+            "no_hash": [pin.split()[0]],
+            "wrong_version": ["pytest==0.0.1 " + pin.split()[1]],
+            "extra_source": [pin, "--find-links ./local"],
+        }[mutation]
+    )
+    lock.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="platform wheel"):
+        load_validator().validate_toolchain_lock(fixture)
 
 
 def test_v1_validator_rejects_a_floating_control_plane_python_minor(tmp_path: Path) -> None:
@@ -2301,7 +2335,8 @@ def test_v1_contract_closes_ai_cost_controls_and_future_dependabot_exemption() -
     assert contract["x-platform-toolchain-integrity"] == {
         "control_plane_python": "3.12.13",
         "requirements_file": "requirements-dev.txt",
-        "requirements_state": "exact-versions-without-hashes",
+        "requirements_state": "linux-wheel-lock-hosted-unverified",
+        "linux_lockfile": "requirements-dev-linux.lock",
         "immutable_supply_chain_proven": False,
         "required_resolution": [
             "hash-locked-requirements-with-require-hashes",

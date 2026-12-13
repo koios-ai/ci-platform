@@ -82,9 +82,10 @@ runs; merge-group, `main` push, and scheduled runs retain independent keys and
 are never cancelled by that policy. The platform's privileged
 `pull_request_target` label invalidator also admits only same-repository heads,
 so an external fork cannot allocate its write-capable runner.
-Those requirements are not yet hash locked, so the control-plane supply chain
-remains blocked until `--require-hashes` or a digest-pinned prebuilt image is
-used.
+Source validation and the five candidate profile workflows install the same
+Linux x86-64 wheel lock with `--require-hashes` and binary distributions only.
+The lock covers direct tools and their dependencies. Hosted consumer evidence
+and an independent audit are still required before release.
 
 The organization must own a required, non-repository-editable, single-select
 `ci_profile` property. It has no default, empty, or inherited value: a user
@@ -637,6 +638,20 @@ pair but fails AI admission closed behind
 hosted mapping proves the associated queued PR evidence. PR-head AI success must never be copied or relabeled
 onto a merge group.
 
+## Updating the validation toolchain
+
+Keep direct tool versions in `requirements-dev.txt` for local development.
+On Ubuntu 24.04 x86-64 with the workflow Python version, resolve in a fresh
+environment using `python -I -m pip --isolated install --ignore-installed
+--dry-run --only-binary=:all: --report ../resolution.json -r requirements-dev.txt`.
+For each entry in `install`, normalize the package name to lowercase with
+runs of dots, underscores or hyphens replaced by one hyphen. Record one
+`name==version --hash=sha256:digest` line in `requirements-dev-linux.lock`
+using the wheel's `download_info.archive_info.hashes.sha256`. Sort the lines.
+Review the changes and wheel origins, then run the workflow install and
+`python -I -m pip check` in a disposable environment. Keep the report
+outside the publication tree. Test a deliberately wrong digest there too.
+
 ## Local verification
 
 ```powershell
@@ -695,9 +710,8 @@ On Linux, run the same hermetic test harness with
   completion evidence.
 - Node Corepack manager artifacts (pnpm 10.4.1 and Yarn 4.7.0) and the
   PowerShell Pester 5.7.1 artifact still need immutable digest binding.
-- The control-plane selects Python 3.12.13, but `requirements-dev.txt` has exact
-  versions without artifact hashes. Release requires a hash-locked
-  `--require-hashes` install or a digest-pinned prebuilt platform image.
+- The Python 3.12.13 Linux wheel lock only covers the platform tools. Target
+  dependency isolation and hosted supply-chain verification remain open.
 - The active source-bound merge gate checks out the platform source separately.
   The old required/reusable-final workflows are inactive legacy evidence, not
   v1 candidates. Public publication is authorized only for a sanitized root
