@@ -998,6 +998,29 @@ def test_pending_check_without_review_can_still_wait(tmp_path: Path) -> None:
     assert api.live_labels == {"ci-final", "ai-review-ready"}
 
 
+@pytest.mark.parametrize("stage", ["queued", "in_progress", "foreign"])
+def test_wait_for_authentic_check_then_resume(tmp_path: Path, stage: str) -> None:
+    module = load_module("koios_ci_wait_authentic_check")
+    snapshot = provider_snapshot()
+    check = snapshot["checks"][0]
+    if stage == "foreign":
+        snapshot["issue_comments"] = []
+        check.update(app={"id": 123, "slug": "other"}, conclusion="neutral")
+        check["output"]["title"] = "Review rate limited"
+    else:
+        snapshot["reviews"] = snapshot["reviews"][:1]
+        check.update(status=stage, conclusion=None, completed_at=None)
+    api = FakeAPI(snapshot=snapshot)
+    finalizer = make_finalizer(module, tmp_path, api)
+    pending = finalizer.finalize(REPOSITORY, 42, timeout_seconds=0)
+    assert "coderabbit-evidence-pending" in blocker_codes(pending)
+    assert "provider-rate-limit" not in blocker_codes(pending)
+    assert not pending["complete"] and api.live_labels == {"ci-final", "ai-review-ready"}
+    api.snapshot = provider_snapshot()
+    assert finalizer.resume(REPOSITORY, 42, HEAD)["complete"]
+    assert len(api.labels) == 1
+
+
 def test_malformed_unresolved_provider_thread_fails_closed(
     tmp_path: Path,
 ) -> None:

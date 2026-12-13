@@ -2984,6 +2984,17 @@ def _latest_provider_item(
     return max(ordered, key=lambda candidate: (candidate[0], candidate[1]))[2], False
 
 
+def _owned_provider_check(check: dict[str, Any], provider: ProviderIdentity, head_sha: str) -> bool:
+    app = check.get("app")
+    return (
+        check.get("head_sha") == head_sha
+        and isinstance(app, dict)
+        and type(app.get("id")) is int
+        and app["id"] == provider.app_id
+        and app.get("slug") == provider.app_slug
+    )
+
+
 def _provider_failure(provider: ProviderIdentity, evidence: list[str]) -> tuple[str, str] | None:
     text = " ".join(evidence).lower()
     marker = next((item for item in PROVIDER_FAILURE_MARKERS if item in text), None)
@@ -3212,6 +3223,10 @@ def _evaluate_provider_snapshot(
         ]
         latest_review, review_ordering_invalid = _latest_provider_item(provider_reviews, "submitted_at")
         latest_delivery, delivery_ordering_invalid = _latest_provider_item(provider_deliveries, "updated_at")
+        # Only a provider-owned check may stop the wait before a review
+        # and delivery exist. Retain all same-name rows for the final verdict.
+        if latest_review is None or latest_delivery is None:
+            provider_checks = [item for item in provider_checks if _owned_provider_check(item, provider, head_sha)]
         check_rows = [
             {
                 **item,
@@ -3247,14 +3262,7 @@ def _evaluate_provider_snapshot(
                     )
                 )
                 continue
-            check_app = latest_check.get("app")
-            if (
-                latest_check.get("head_sha") != head_sha
-                or not isinstance(check_app, dict)
-                or type(check_app.get("id")) is not int
-                or check_app["id"] != provider.app_id
-                or check_app.get("slug") != provider.app_slug
-            ):
+            if not _owned_provider_check(latest_check, provider, head_sha):
                 blockers.append((f"{provider.name}-evidence-invalid", f"{provider.name} check identity is invalid"))
                 continue
             check_text = [native_output[field] or "" for field in ("title", "summary", "text")]
@@ -3271,12 +3279,18 @@ def _evaluate_provider_snapshot(
             latest_review is None
             or latest_delivery is None
             or (provider.check_name is not None and latest_check is None)
+            or (
+                latest_check is not None
+                and latest_check.get("status") in ("queued", "pending", "waiting", "requested", "in_progress")
+                and latest_check.get("conclusion") is None
+                and latest_check.get("completed_at") is None
+            )
         ):
             statuses[provider.name] = "pending"
             blockers.append(
                 (
                     f"{provider.name}-evidence-pending",
-                    f"{provider.name} exact-head native review, App delivery, or required check is absent",
+                    f"{provider.name} exact-head native review, App delivery, or required check is pending",
                 )
             )
             pending = True
