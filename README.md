@@ -265,8 +265,12 @@ native DeepSource App/status identities, requires every configured Python
 dependency context and the unique newest App-owned `DeepSource analysis` check,
 and includes a digest of that evidence in the published check. Missing,
 pending, duplicated, malformed, failed, timed-out, or unavailable analysis
-evidence fails closed. Any observed `DeepSource: AI Review` context is
-configuration drift and fails closed; it is never ignored or counted.
+evidence fails closed. Separate Python and Docker commit statuses do not
+substitute for the App-owned analysis check. Verify the delivery format before
+any consumer adoption. An authenticated `DeepSource: AI Review` status or check
+signals configuration drift. Name collisions fail separately as untrusted
+evidence. Neither can authorize a pass. The refusal digest includes the
+observed record IDs and outcomes when their IDs are valid.
 `DeepSource: Test coverage` is ignored only while the trusted base config keeps
 that analyzer disabled. A
 pull request cannot delete or weaken its own config to bypass this gate because

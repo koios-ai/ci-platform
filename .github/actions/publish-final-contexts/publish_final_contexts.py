@@ -127,7 +127,7 @@ def parse_deepsource_policy(raw: bytes, config_blob_sha: str) -> DeepSourcePolic
         document = tomllib.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
         raise ValueError("DeepSource config is not valid UTF-8 TOML") from error
-    if document.get("version") != 1:
+    if type(document.get("version")) is not int or document["version"] != 1:
         raise ValueError("DeepSource config version must be exactly 1")
     analyzers = document.get("analyzers")
     if not isinstance(analyzers, list) or not analyzers:
@@ -239,14 +239,40 @@ def _deepsource_evaluation(
     )
 
 
+def _is_deepsource_ai_review(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    provider, _, name = value.partition(":")
+    return provider.strip().casefold() == "deepsource" and " ".join(name.casefold().split()) == "ai review"
+
+
+def _trusted_status(item: Mapping[str, Any], repository: str) -> bool:
+    creator = item.get("creator")
+    target_url = item.get("target_url")
+    return (
+        isinstance(creator, Mapping)
+        and type(creator.get("id")) is int
+        and all(creator.get(key) == value for key, value in DEEPSOURCE_STATUS_CREATOR.items())
+        and isinstance(target_url, str)
+        and _valid_deepsource_target(repository, target_url)
+    )
+
+
+def _trusted_review_check(item: Mapping[str, Any], head_sha: str) -> bool:
+    app = item.get("app")
+    return (
+        isinstance(app, Mapping)
+        and type(app.get("id")) is int
+        and all(app.get(key) == value for key, value in DEEPSOURCE_CHECK_APP.items())
+        and item.get("head_sha") == head_sha
+    )
+
+
 def _is_ignored_deepsource_status(
     policy: DeepSourcePolicy,
     context: str,
-    state: str,
 ) -> bool:
     if context == "DeepSource: Test coverage" and not policy.test_coverage_enabled:
-        return True
-    if context == "DeepSource: AI Review" and state not in {"failure", "error"}:
         return True
     if context.startswith("DeepSource: requirements"):
         return context not in policy.dependency_contexts
@@ -285,6 +311,32 @@ def evaluate_deepsource_signals(
     if not FULL_SHA.fullmatch(head_sha):
         raise ValueError("DeepSource target head SHA is malformed")
 
+    # Disabled review is a policy invariant, independent of provider outcome.
+    # Inspect the full history before selecting or ignoring any rows.
+    review_statuses = [item for item in statuses if _is_deepsource_ai_review(item.get("context"))]
+    review_checks = [item for item in check_runs if _is_deepsource_ai_review(item.get("name"))]
+    if review_statuses or review_checks:
+        if any(type(row.get("id")) is not int or row["id"] < 1 for row in (*review_statuses, *review_checks)):
+            return _deepsource_evaluation("failed", policy=policy, details=("malformed AI Review identity",))
+        # An ambiguous identity cannot substantiate provider activity or grant a pass.
+        reasons = set()
+        for row in review_statuses:
+            reasons.add(
+                "unexpected DeepSource AI Review"
+                if _trusted_status(row, repository)
+                else "untrusted AI Review evidence"
+            )
+        for row in review_checks:
+            reasons.add(
+                "unexpected DeepSource AI Review"
+                if _trusted_review_check(row, head_sha)
+                else "untrusted AI Review evidence"
+            )
+        return _deepsource_evaluation(
+            "failed", policy=policy, statuses=review_statuses, checks=review_checks, details=sorted(reasons)
+        )
+
+    seen_status_ids: set[int] = set()
     newest: dict[str, Mapping[str, Any]] = {}
     malformed_details: list[str] = []
     for item in statuses:
@@ -302,6 +354,10 @@ def evaluate_deepsource_signals(
         ):
             malformed_details.append("malformed native status metadata")
             continue
+        if identifier in seen_status_ids:
+            malformed_details.append("duplicate DeepSource status ID")
+            continue
+        seen_status_ids.add(identifier)
         prior = newest.get(context)
         prior_id = prior.get("id") if isinstance(prior, Mapping) else None
         if not isinstance(prior_id, int) or identifier > prior_id:
@@ -317,16 +373,9 @@ def evaluate_deepsource_signals(
     identity_failures: list[str] = []
     for context, item in sorted(newest.items()):
         state = str(item.get("state") or "").lower()
-        if _is_ignored_deepsource_status(policy, context, state):
+        if _is_ignored_deepsource_status(policy, context):
             continue
-        creator = item.get("creator")
-        target_url = item.get("target_url")
-        if (
-            not isinstance(creator, Mapping)
-            or any(creator.get(key) != value for key, value in DEEPSOURCE_STATUS_CREATOR.items())
-            or not isinstance(target_url, str)
-            or not _valid_deepsource_target(repository, target_url)
-        ):
+        if not _trusted_status(item, repository):
             identity_failures.append(f"{context}: untrusted provider identity")
             continue
         if state not in {"error", "failure", "pending", "success"}:
@@ -354,6 +403,9 @@ def evaluate_deepsource_signals(
             or app.get("slug") != DEEPSOURCE_CHECK_APP["slug"]
             or item.get("name") != DEEPSOURCE_ANALYSIS_CHECK
         ):
+            continue
+        if type(app.get("id")) is not int:
+            check_failures.append("malformed DeepSource application ID")
             continue
         identifier = item.get("id")
         status = item.get("status")
