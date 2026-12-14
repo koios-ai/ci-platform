@@ -578,6 +578,200 @@ def test_active_npm_lock_accepts_registry_resolution_with_sha512_integrity(tmp_p
     module._validate_node_lock(target, "package-lock.json")
 
 
+def _npm_artifact(name: str, **extra: Any) -> dict[str, Any]:
+    return {
+        "version": "1.0.0",
+        "resolved": f"https://registry.npmjs.org/{name}/-/{name.split('/')[-1]}-1.0.0.tgz",
+        "integrity": "sha512-" + "A" * 86 + "==",
+        **extra,
+    }
+
+
+def _npm_legacy_inventory() -> dict[str, Any]:
+    return {
+        "": {"dependencies": {"parent": "^1.0.0"}},
+        "node_modules/parent": _npm_artifact(
+            "parent",
+            dependencies={"OldLib": "^1.0.0", "helper": "^1.0.0 "},
+            peerDependencies={"@scope/peer": "npm:helper@>=1.0.0-dev.1 || >=1.0.0-beta <1.0.0-dev"},
+            peerDependenciesMeta={"@scope/peer": {"optional": True}},
+        ),
+        "node_modules/OldLib": _npm_artifact("OldLib", engines=["node >= 0.2.0"]),
+        "node_modules/helper": _npm_artifact("helper", workspaces=["docs"]),
+    }
+
+
+def test_npm_registry_metadata_preserves_exact_inputs(tmp_path: Path) -> None:
+    module = load_module(RUNTIME, "runtime_npm_legacy_ok")
+    target = tmp_path / "target"
+    target.mkdir()
+    packages = _npm_legacy_inventory()
+    packages["node_modules/parent/node_modules/@scope/pkg"] = _npm_artifact("@scope/pkg")
+    (target / "package.json").write_text(json.dumps({"packageManager": "npm@10.9.2", **packages[""]}), encoding="utf-8")
+    raw = json.dumps({"lockfileVersion": 3, "packages": packages}).encode()
+    (target / "package-lock.json").write_bytes(raw)
+    assert module._node_configuration(target) == ("npm", "package-lock.json")
+    module._materialize_node_build(target, tmp_path / "inputs", "package-lock.json")
+    assert (tmp_path / "inputs" / "package-lock.json").read_bytes() == raw
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("resolved", "https://registry.npmjs.org/other/-/other-1.0.0.tgz"),
+        ("resolved", "https://registry.npmjs.org/pkg/-/pkg-2.0.0.tgz"),
+        ("resolved", "https://registry.npmjs.org/Pkg/-/Pkg-1.0.0.tgz"),
+        ("resolved", "https://registry.npmjs.org/pkg/-/other-1.0.0.tgz"),
+        ("name", "other"),
+        ("engines", ["node >= 1.0.0", "node >= 1.0.0"]),
+        ("engines", ["npm >= 1.0.0"]),
+        ("engines", ["node >= 1.0.0\n"]),
+        ("workspaces", [".."]),
+        ("workspaces", ["a/b"]),
+        ("workspaces", ["*"]),
+        ("workspaces", ["node_modules"]),
+        ("workspaces", {"packages": ["docs"]}),
+        ("dependencies", {"pkg": "^1.0.0  "}),
+        ("dependencies", {"pkg": "^1.0.0\t"}),
+        ("dependencies", {"pkg": "npm:other@1.2.3"}),
+    ],
+)
+def test_npm_legacy_rules_reject_unbound_metadata(field: str, value: Any) -> None:
+    module = load_module(RUNTIME, "runtime_npm_bad_descriptor")
+    with pytest.raises(ValueError):
+        module._validate_package_lock_entry("node_modules/pkg", {**_npm_artifact("pkg"), field: value})
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "npm:helper@latest",
+        "npm:helper@npm:other@1.0.0",
+        "npm:helper@file:other",
+        "npm:other/repo@1.0.0",
+        "npm:helper@1.0.0 ",
+        "npm:helper@^1.2.3 || *",
+        "npm:@scope/peer@1.0.0",
+    ],
+)
+def test_npm_optional_peer_is_a_bounded_registry_range(spec: str) -> None:
+    module = load_module(RUNTIME, "runtime_npm_peer_range")
+    package = _npm_legacy_inventory()["node_modules/parent"]
+    package["peerDependencies"]["@scope/peer"] = spec
+    with pytest.raises(ValueError):
+        module._validate_package_lock_entry("node_modules/parent", package)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "case",
+        "nested-case",
+        "edge-case",
+        "installed-peer",
+        "missing-target",
+        "missing-mixed",
+        "conflicting-target",
+        "required-peer",
+        "root-workspace",
+        "link",
+        "missing-sri",
+        "source",
+    ],
+)
+def test_npm_conflicts_block_materialization(tmp_path: Path, case: str) -> None:
+    module = load_module(RUNTIME, "runtime_npm_cross_entry")
+    packages = _npm_legacy_inventory()
+    if case == "case":
+        packages["node_modules/oldlib"] = _npm_artifact("oldlib")
+    elif case == "nested-case":
+        packages["node_modules/oldlib/node_modules/helper"] = _npm_artifact("helper")
+    elif case == "edge-case":
+        packages["node_modules/parent"]["dependencies"]["oldlib"] = "^1.0.0"
+    elif case == "installed-peer":
+        packages["node_modules/parent/node_modules/@scope/peer"] = _npm_artifact("@scope/peer")
+    elif case == "missing-target":
+        del packages["node_modules/helper"]
+    elif case == "missing-mixed":
+        del packages["node_modules/OldLib"]
+    elif case == "conflicting-target":
+        packages["node_modules/other"] = _npm_artifact(
+            "other",
+            peerDependencies={"@scope/peer": "npm:parent@1.0.0"},
+            peerDependenciesMeta={"@scope/peer": {"optional": True}},
+        )
+    elif case == "required-peer":
+        del packages["node_modules/parent"]["peerDependenciesMeta"]
+    elif case == "root-workspace":
+        packages[""]["workspaces"] = ["docs"]
+    elif case == "link":
+        packages["node_modules/helper"]["link"] = True
+    elif case == "missing-sri":
+        del packages["node_modules/helper"]["integrity"]
+    else:
+        packages["node_modules/helper"]["resolved"] = _npm_artifact("other")["resolved"]
+    (tmp_path / "package.json").write_text('{"packageManager":"npm@10.9.2"}', encoding="utf-8")
+    (tmp_path / "package-lock.json").write_text(
+        json.dumps({"lockfileVersion": 3, "packages": packages}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError):
+        module._materialize_node_build(tmp_path, tmp_path / "inputs", "package-lock.json")
+    assert not (tmp_path / "inputs" / "package-lock.json").exists()
+
+
+@pytest.mark.parametrize("changed", ["package.json", "package-lock.json", None])
+def test_npm_plan_validates_staged_pair_before_both_commands(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    changed: str | None,
+) -> None:
+    module = load_module(RUNTIME, "runtime_npm_staged")
+    target = tmp_path / "candidate"
+    target.mkdir()
+    packages = _npm_legacy_inventory()
+    (target / "package.json").write_text(json.dumps({"packageManager": "npm@10.9.2", **packages[""]}), encoding="utf-8")
+    (target / "package-lock.json").write_text(
+        json.dumps({"lockfileVersion": 3, "packages": packages}), encoding="utf-8"
+    )
+    verifier = type("Verifier", (), {"load_node_policy_from_base": staticmethod(lambda _target, _base: {})})
+    monkeypatch.setattr(module, "_verifier_module", lambda: verifier)
+    original = module._materialize_node_build
+
+    def stage(source: Path, destination: Path, lock: str) -> None:
+        original(source, destination, lock)
+        if changed:
+            (destination / changed).write_bytes(b"{}")
+
+    monkeypatch.setattr(module, "_materialize_node_build", stage)
+
+    def plan() -> list[list[str]]:
+        return module.node_runtime_plan(
+            storage=tmp_path,
+            target=target,
+            platform=tmp_path / "platform",
+            evidence=tmp_path / "evidence",
+            base_sha="a" * 40,
+        )[0]
+
+    if changed:
+        with pytest.raises(ValueError, match=r"packageManager|package-lock|lockfile"):
+            plan()
+    else:
+        commands = plan()
+        for index, action in [(1, "ci"), (2, "audit")]:
+            assert action in commands[index]
+            assert str(tmp_path / "node-build" / "data") in "\0".join(commands[index])
+        assert "--ignore-scripts" in commands[1]
+
+
+def test_npm_root_workspace_rejected_before_planning(tmp_path: Path) -> None:
+    module = load_module(RUNTIME, "runtime_npm_root")
+    (tmp_path / "package.json").write_text('{"packageManager":"npm@10.9.2","workspaces":["docs"]}', encoding="utf-8")
+    (tmp_path / "package-lock.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="workspace"):
+        module._node_configuration(tmp_path)
+
+
 def test_npm_metadata_keeps_registry_and_integrity_checks(tmp_path: Path) -> None:
     """Accept bounded descriptors without treating any metadata as a package source."""
     module = load_module(RUNTIME, "runtime_npm_metadata")
