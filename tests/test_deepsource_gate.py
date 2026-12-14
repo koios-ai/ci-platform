@@ -521,16 +521,53 @@ def test_analyzer_level_dependency_paths_require_each_native_result() -> None:
 
 
 @pytest.mark.parametrize(
-    "invalid",
+    ("declaration", "contexts"),
+    [(b"[]", set()), (b'["other.txt"]', {"DeepSource: other.txt"})],
+)
+def test_single_dependency_declaration(declaration: bytes, contexts: set[str]) -> None:
+    module = load_publisher("publisher_deepsource_single_path")
+    raw = b'version = 1\n[[analyzers]]\nname = "python"\ndependency_file_paths = ' + declaration
+    assert module.parse_deepsource_policy(raw, CONFIG_BLOB_SHA).dependency_contexts == contexts
+
+
+@pytest.mark.parametrize(
+    ("invalid", "reason"),
     [
-        CONFIG.replace(b"[analyzers.meta]", b"dependency_file_paths = []\n[analyzers.meta]"),
-        CONFIG.replace(b"[analyzers.meta]", b'dependency_file_paths = ["other.txt"]\n[analyzers.meta]'),
-        CONFIG.replace(b"[analyzers.meta]", b'dependency_file_paths = "other.txt"\n[analyzers.meta]'),
-        CONFIG.replace(b"  [analyzers.meta]\n", b"").replace(b"requirements-core-next.txt", b"../other.txt"),
-        CONFIG + b'\ndependency_file_paths = ["other.txt"]\n',
+        (
+            CONFIG.replace(b"[analyzers.meta]", b'dependency_file_paths = ["other.txt"]\n[analyzers.meta]'),
+            "multiple declarations",
+        ),
+        (b'version = 1\n[[analyzers]]\nname = "python"\ndependency_file_paths = "other.txt"\n', "must be a list"),
+        (
+            CONFIG.replace(b"  [analyzers.meta]\n", b"").replace(b"requirements-core-next.txt", b"../other.txt"),
+            "escapes",
+        ),
+        (CONFIG + b'\ndependency_file_paths = ["other.txt"]\n', "supported analyzer"),
     ],
 )
-def test_dependency_declarations_cannot_be_ignored(invalid: bytes) -> None:
+def test_dependency_declarations_cannot_be_ignored(invalid: bytes, reason: str) -> None:
     module = load_publisher("publisher_deepsource_invalid_paths")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=reason):
         module.parse_deepsource_policy(invalid, CONFIG_BLOB_SHA)
+
+
+def test_only_provider_updates_establish_run_history() -> None:
+    module = load_publisher("publisher_deepsource_status_history")
+    policy = module.parse_deepsource_policy(CONFIG, CONFIG_BLOB_SHA)
+    rows = passing_statuses()
+    other = status("DeepSource: Python", "success", 401, creator={**BOT, "id": 1})
+    other["target_url"] = other["target_url"].replace("000001/", "000002/")
+    rows.append(other)
+
+    def evaluate() -> Any:
+        return module.evaluate_deepsource_signals(
+            policy, rows, [analysis_check()], repository=REPOSITORY, head_sha=HEAD_SHA
+        )
+
+    assert evaluate().state == "failed"
+    rows.insert(0, status("DeepSource: Python", "pending", 402))
+    assert evaluate().state == "pending"
+    rows.append(status("DeepSource: Python", "success", 403))
+    assert evaluate().passing
+    other["creator"] = BOT
+    assert evaluate().state == "failed"

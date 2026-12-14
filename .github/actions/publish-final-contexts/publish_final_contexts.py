@@ -272,15 +272,19 @@ def _is_deepsource_ai_review(value: Any) -> bool:
     return provider.strip().casefold() == "deepsource" and " ".join(name.casefold().split()) == "ai review"
 
 
-def _trusted_status(item: Mapping[str, Any], repository: str) -> bool:
+def _deepsource_creator(item: Mapping[str, Any]) -> bool:
     creator = item.get("creator")
-    target_url = item.get("target_url")
     return (
         isinstance(creator, Mapping)
         and type(creator.get("id")) is int
         and all(creator.get(key) == value for key, value in DEEPSOURCE_STATUS_CREATOR.items())
-        and isinstance(target_url, str)
-        and _valid_deepsource_target(repository, target_url)
+    )
+
+
+def _trusted_status(item: Mapping[str, Any], repository: str) -> bool:
+    target_url = item.get("target_url")
+    return (
+        _deepsource_creator(item) and isinstance(target_url, str) and _valid_deepsource_target(repository, target_url)
     )
 
 
@@ -415,6 +419,14 @@ def evaluate_deepsource_signals(
         seen_status_ids.add(identifier)
         if _is_ignored_deepsource_status(policy, context):
             continue
+        prior = newest.get(context)
+        prior_id = prior.get("id") if isinstance(prior, Mapping) else None
+        if not isinstance(prior_id, int) or identifier > prior_id:
+            newest[context] = item
+        # Every writer can block the latest status. Only the provider
+        # can supply run history once a newer update supersedes that row.
+        if not _deepsource_creator(item):
+            continue
         if state.lower() not in {"error", "failure", "pending", "success"}:
             malformed_details.append(f"{context}: invalid provider state")
             continue
@@ -427,10 +439,8 @@ def evaluate_deepsource_signals(
         if routes.setdefault(context, route) != route or owners.setdefault(route, context) != context:
             malformed_details.append("ambiguous DeepSource report target")
             continue
-        prior = newest.get(context)
-        prior_id = prior.get("id") if isinstance(prior, Mapping) else None
-        if not isinstance(prior_id, int) or identifier > prior_id:
-            newest[context] = item
+    if any(not _deepsource_creator(item) for item in newest.values()):
+        malformed_details.append("untrusted latest DeepSource status")
     # Status IDs order updates within a context. They cannot establish
     # which of several asynchronous provider runs owns the whole result.
     if len(runs) > 1:
