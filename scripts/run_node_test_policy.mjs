@@ -75,7 +75,7 @@ if (allFiles.length === 0 || allFiles.length > 128 ||
 const root = "/workspace/target";
 for (const relative of allFiles) {
   const name = path.resolve(root, relative);
-  if (relative.length > 512 || relative.split("/").includes("node_modules") ||
+  if ((vitest && relative.length > 512) || relative.split("/").includes("node_modules") ||
       name !== root + "/" + relative || !fs.existsSync(name) ||
       fs.realpathSync(name) !== name || !fs.statSync(name).isFile()) {
     fail("declared Node test file is unavailable");
@@ -93,7 +93,12 @@ if (vitest) {
   }
   // Run discovery once. The independent Python verifier compares the exact result set
   // with the protected manifest, including unexpected files and minimum assertion counts.
-  const report = path.join(fs.mkdtempSync("/tmp/vitest-"), "report.json");
+  // Keep the original directory open across the child process. Read only the
+  // regular file opened relative to that directory, without following a link.
+  const { O_RDONLY, O_NOFOLLOW, O_DIRECTORY, O_NONBLOCK } = fs.constants;
+  const folder = fs.mkdtempSync("/tmp/vitest-");
+  const dir = fs.openSync(folder, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+  const report = path.join(folder, "report.json");
   const result = spawnSync(process.execPath, [
     entry, "run", "--reporter=json", "--configLoader=bundle", "--maxWorkers=2",
     `--outputFile=${report}`, "--dangerouslyIgnoreUnhandledErrors=false",
@@ -105,14 +110,32 @@ if (vitest) {
     maxBuffer: 10_000_000,
     timeout: 1_800_000,
   });
-  if (result.error || result.status !== 0 || !fs.existsSync(report)) {
+  if (result.error || result.status !== 0) {
     fail("Vitest did not return a successful report");
   }
-  const stat = fs.lstatSync(report);
-  if (!stat.isFile() || !stat.size || stat.size > 10_000_000 || fs.realpathSync(report) !== report) {
-    fail("invalid Vitest report file");
+  const fd = fs.openSync(`/proc/self/fd/${dir}/report.json`, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  fs.closeSync(dir);
+  let data;
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1 || !stat.size || stat.size > 10_000_000) {
+      fail("invalid Vitest report file");
+    }
+    data = Buffer.alloc(stat.size);
+    let offset = 0;
+    while (offset < data.length) {
+      const count = fs.readSync(fd, data, offset, data.length - offset, offset);
+      if (!count) fail("truncated Vitest report");
+      offset += count;
+    }
+    const after = fs.fstatSync(fd);
+    if (after.size !== stat.size || after.ctimeMs !== stat.ctimeMs || after.nlink !== 1) {
+      fail("Vitest report changed while being read");
+    }
+  } finally {
+    fs.closeSync(fd);
   }
-  fs.writeFileSync(path.join(output, "vitest-report.json"), fs.readFileSync(report), {mode: 0o600, flag:"wx"});
+  fs.writeFileSync(path.join(output, "vitest-report.json"), data, { mode: 0o600, flag: "wx" });
   if (policy.test_files.length === 0) process.exit(0);
 }
 const perFile = {};

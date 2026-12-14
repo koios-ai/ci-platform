@@ -108,12 +108,22 @@ def test_node_v1_preserves_case_distinct_linux_files() -> None:
         verify.node_payload({**policy(), "test_files": legacy["test_files"]})
 
 
+def test_node_v1_preserves_deep_linux_paths() -> None:
+    files = ["nested/" * 80 + "tool.mjs"]
+    legacy = {"version": 1, "adapter": "node-test", "test_files": files, "unexpected_skip_policy": "fail"}
+    assert verify.node_payload(legacy) == set(verify.NODE_EVIDENCE_FILES)
+    with pytest.raises(ValueError):
+        verify.node_payload({**policy(), "test_files": files})
+
+
 def test_vitest_discovery_and_reporting_controls() -> None:
     runner = (ROOT / "scripts" / "run_node_test_policy.mjs").read_text(encoding="utf-8")
     assert '"--dangerouslyIgnoreUnhandledErrors=false"' in runner
     assert "...policy.test_files.map((file) => `--exclude=${file}`)" in runner
     assert '"--reporter=json"' in runner and "`--outputFile=${report}`" in runner
-    assert "fs.readFileSync(report)" in runner and "stat.size > 10_000_000" in runner
+    assert "fs.fstatSync(fd)" in runner and "stat.size > 10_000_000" in runner
+    assert "O_NOFOLLOW | O_NONBLOCK" in runner and "fs.readSync(fd," in runner
+    assert "fs.readFileSync(report)" not in runner and "fs.existsSync(report)" not in runner
 
 
 def test_vitest_exact_inventory_and_mixed_tooling(tmp_path: Path) -> None:

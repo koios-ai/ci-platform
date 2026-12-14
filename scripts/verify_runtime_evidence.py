@@ -291,11 +291,11 @@ def verify_python_evidence(
     return digest
 
 
-def _safe_test_path(path: Any, *, vitest: bool) -> bool:
+def _safe_test_path(path: Any, *, vitest: bool, version: int) -> bool:
     pattern = SAFE_VITEST_PATH if vitest else SAFE_NODE_PATH
     return (
         isinstance(path, str)
-        and len(path) <= 512
+        and (version == 1 or len(path) <= 512)
         and bool(pattern.fullmatch(path))
         and all(part not in {".", "..", "node_modules"} for part in path.split("/"))
     )
@@ -318,7 +318,9 @@ def validate_node_policy(value: Mapping[str, Any]) -> dict[str, Any]:
         or (version == 2 and not vitest)
         or len(vitest) > 128
         or any(
-            not _safe_test_path(path, vitest=True) or type(count) is not int or not 1 <= count <= 100_000
+            not _safe_test_path(path, vitest=True, version=version)
+            or type(count) is not int
+            or not 1 <= count <= 100_000
             for path, count in vitest.items()
         )
     ):
@@ -327,7 +329,7 @@ def validate_node_policy(value: Mapping[str, Any]) -> dict[str, Any]:
     if (
         not isinstance(files, list)
         or not 1 <= len(files) + len(vitest) <= 128
-        or any(not _safe_test_path(path, vitest=False) for path in files)
+        or any(not _safe_test_path(path, vitest=False, version=version) for path in files)
         or len(set(files)) != len(files)
         or (version == 2 and len({p.lower() for p in [*files, *vitest]}) != len(files) + len(vitest))
         or files != sorted(files)
