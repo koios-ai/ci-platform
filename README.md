@@ -544,6 +544,25 @@ Only the consumer coverage uploader has `id-token: write`. It checks out no
 code, downloads same-run evidence, verifies every component and digest, and
 then performs the Codecov OIDC upload.
 
+### Offline template comparison
+
+In a trusted platform clone with both commits already present, run
+`python scripts/template_upgrade.py PREVIOUS CANDIDATE --propose` with two
+distinct full commit IDs. Capture stdout as bytes without shell transcoding.
+The proposal records SHA-256 digests before and after placeholder substitution
+for every file in both template trees. The tool reads the committed blobs
+without switching checkouts or executing either version.
+
+For an independent comparison, supply those exact bytes on stdin to
+`python scripts/template_upgrade.py PREVIOUS CANDIDATE --check SHA256`.
+Use a digest from an independently reviewed copy outside candidate control.
+A digest supplied alongside an untrusted proposal establishes no authority.
+Both sets must match. Reverse the two IDs to rehearse returning to the earlier
+template set. No files are installed and no release is authorized. This
+comparison does not validate project-specific policies or change the
+single-revision lock enforced by the consumer validator. The protected
+release manifest and its approval process are still outstanding.
+
 ## Consumer installation
 
 Copy `templates/consumer/.github` into a target repository. Replace every
