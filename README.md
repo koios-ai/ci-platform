@@ -759,6 +759,42 @@ Review the changes and wheel origins, then run the workflow install and
 `python -I -m pip check` in a disposable environment. Keep the report
 outside the publication tree. Test a deliberately wrong digest there too.
 
+### Offline Node manager verification
+
+Use Python 3.12 and a trusted Node installation on PATH from the reviewed
+platform checkout. `scripts/verify_node_manager.py` checks local files without
+fetching, installing, executing or enabling a package manager. Supply only
+files obtained from the exact declared HTTPS URLs in a separate trusted
+acquisition step. The URL comparison checks the declaration. An offline
+file alone cannot attest its download history.
+
+```bash
+python -I -B scripts/verify_node_manager.py pnpm@10.4.1 \
+  https://registry.npmjs.org/pnpm/-/pnpm-10.4.1.tgz pnpm-10.4.1.tgz
+python -I -B scripts/verify_node_manager.py pnpm@11.25.0 \
+  https://registry.npmjs.org/pnpm/-/pnpm-11.25.0.tgz pnpm-11.25.0.tgz
+python -I -B scripts/verify_node_manager.py yarn@4.7.0 \
+  https://registry.npmjs.org/@yarnpkg/cli-dist/-/cli-dist-4.7.0.tgz cli-dist-4.7.0.tgz \
+  --script-source https://repo.yarnpkg.com/4.7.0/packages/yarnpkg-cli/bin/yarn.js \
+  --script yarn.js
+```
+
+The pinned [npm registry key](https://registry.npmjs.org/-/npm/v1/keys)
+verifies the package name, version and integrity signature. The digest check
+precedes any archive parsing. The verifier then checks the signed manifest
+and executable entry. Following the [Corepack distribution formats](https://github.com/nodejs/corepack/blob/main/config.json),
+the output is the SHA-512 of the pnpm tarball or the Yarn script. The latter
+must equal the exact script inside the signed archive. No candidate metadata,
+tags or ranges select a key or digest.
+
+For updates, independently compare the registry key and expiry with the
+reviewed Corepack key set. Review the exact release, signature, archive hash
+and entry point before updating the pins and replaying positive and negative
+checks. Treat a key change or expiry as a stop for revalidation. The verifier
+uses its pinned key snapshot and does not check live revocation. Verification
+does not provision the runtime. Keep both managers blocked until exact offline
+consumption, workspace validation and hosted evidence are independently proven.
+
 ## Local verification
 
 ```powershell
@@ -814,8 +850,9 @@ On Linux, run the same hermetic test harness with
 - GitHub Code Quality still needs authenticated organization `No repositories`
   enforcement and billing-cessation receipts; the disabled UI alone is not
   completion evidence.
-- Node Corepack manager artifacts (pnpm 10.4.1 and Yarn 4.7.0) and the
-  PowerShell Pester 5.7.1 artifact still need immutable digest binding.
+- The offline Node verifier has digest pins. The runtime still needs to
+  consume the exact verified bytes in isolation. PowerShell Pester 5.7.1
+  still needs immutable digest binding.
 - The Python 3.12.13 Linux wheel lock only covers the platform tools. Target
   dependency isolation and hosted supply-chain verification remain open.
 - The active source-bound merge gate checks out the platform source separately.
