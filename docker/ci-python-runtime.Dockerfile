@@ -13,6 +13,7 @@ RUN python -m venv /opt/ci-platform-venv \
     && rm /tmp/ci-platform-requirements.lock
 
 COPY contract/coverage-v1.ini contract/mypy-v1.ini contract/pytest-v1.ini /opt/ci-platform/contract/
+COPY --chmod=0555 scripts/mypy_target_site.py /opt/ci-platform/scripts/
 COPY scripts/run_module_isolated.py scripts/run_platform_script.py scripts/run_pytest_isolated.py scripts/run_test_policy.py scripts/test_policy.py /opt/ci-platform/scripts/
 RUN chmod -R a-w /opt/ci-platform /opt/ci-platform-venv
 
