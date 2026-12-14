@@ -659,6 +659,8 @@ def _node_configuration(target: pathlib.Path) -> tuple[str, str]:
     declaration = f"{manager}@{NODE_MANAGERS[manager]}"
     if package.get("packageManager") != declaration:
         raise ValueError(f"Node runtime requires exact packageManager {declaration}")
+    if manager == "npm" and "workspaces" in package:
+        raise ValueError("Node npm root workspaces are unsupported")
     for field in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
         dependencies = package.get(field, {})
         if not isinstance(dependencies, Mapping):
@@ -720,6 +722,23 @@ def _is_npm_package_name(value: str) -> bool:
     return bool(re.fullmatch(r"@[a-z0-9][a-z0-9._~-]{0,99}/[a-z0-9][a-z0-9._~-]{0,99}", value))
 
 
+def _npm_lock_name(value: str) -> bool:
+    # Preserve the spelling of legacy unscoped names without relaxing manifest or scoped names.
+    return _is_npm_package_name(value) or bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._~-]{0,213}", value))
+
+
+def _optional_peer_target(spec: str) -> str:
+    """Only uninstalled, optional peer declarations may describe a registry alias."""
+    target, separator, constraint = spec.removeprefix("npm:").partition("@")
+    if not separator or not _is_npm_package_name(target) or len(spec) > 200:
+        raise ValueError("Node lockfile has an unsupported peer alias")
+    for clause in constraint.split(" || "):
+        for part in clause.split(" "):
+            if not re.fullmatch(r"(?:[~^]|[<>]=?)?[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?", part):
+                raise ValueError("Node lockfile peer alias requires a registry version range")
+    return target
+
+
 def _is_package_lock_path(value: str) -> bool:
     if value == "":
         return True
@@ -730,22 +749,39 @@ def _is_package_lock_path(value: str) -> bool:
             return False
         index += 1
         if parts[index].startswith("@"):
-            if index + 1 >= len(parts) or not _is_npm_package_name(f"{parts[index]}/{parts[index + 1]}"):
+            if (
+                index + 1 >= len(parts)
+                or parts[index + 1] == "node_modules"
+                or not _is_npm_package_name(f"{parts[index]}/{parts[index + 1]}")
+            ):
                 return False
             index += 2
         else:
-            if not _is_npm_package_name(parts[index]):
+            if parts[index].lower() == "node_modules" or not _npm_lock_name(parts[index]):
                 return False
             index += 1
     return True
 
 
-def _validate_lock_spec_mapping(value: Any, label: str) -> None:
+def _validate_lock_spec_mapping(value: Any, label: str, *, transitive: bool, peers: Any) -> None:
     if not isinstance(value, Mapping) or len(value) > 10_000:
         raise ValueError(f"Node lockfile {label} must be a bounded object")
+    valid_name = _npm_lock_name if transitive and label == "dependencies" else _is_npm_package_name
     for name, spec in value.items():
-        if not isinstance(name, str) or not _is_npm_package_name(name):
+        if not isinstance(name, str) or not valid_name(name):
             raise ValueError(f"Node lockfile {label} contains an invalid package name")
+        if isinstance(spec, str) and transitive:
+            if (
+                label == "peerDependencies"
+                and name.startswith("@")
+                and spec.startswith("npm:")
+                and isinstance(peers, Mapping)
+                and peers.get(name) == {"optional": True}
+            ):
+                _optional_peer_target(spec)
+                continue
+            if label == "dependencies" and re.fullmatch(r"[~^]?[0-9]+\.[0-9]+\.[0-9]+ ", spec):
+                spec = spec[:-1]  # Validate the version without rewriting the original bytes.
         if not isinstance(spec, str) or not _is_node_registry_spec(spec):
             raise ValueError(f"Node lockfile {label} contains a non-registry dependency spec")
 
@@ -803,14 +839,30 @@ def _validate_package_lock_entry(path: str, value: Any) -> None:
         "resolved",
         "version",
     }
+    if path and "workspaces" in value:
+        directories = value["workspaces"]
+        if (
+            not isinstance(directories, list)
+            or len(directories) != 1
+            or not isinstance(directories[0], str)
+            or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", directories[0])
+        ):
+            raise ValueError("Node lockfile invalid transitive workspace metadata")
+        allowed.add("workspaces")
     unknown = set(value) - allowed
     if unknown:
         raise ValueError(f"Node lockfile package entry has an open schema: {sorted(unknown)}")
     for field in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
         if field in value:
-            _validate_lock_spec_mapping(value[field], field)
+            _validate_lock_spec_mapping(
+                value[field], field, transitive=bool(path), peers=value.get("peerDependenciesMeta")
+            )
     if "engines" in value:
         engines = value["engines"]
+        if path and isinstance(engines, list) and len(engines) == 1 and isinstance(engines[0], str):
+            legacy = re.fullmatch(r"node >= ([0-9]+\.[0-9]+\.[0-9]+)", engines[0])
+            if legacy:
+                engines = {"node": ">= " + legacy.group(1)}
         if (
             not isinstance(engines, Mapping)
             or len(engines) > 32
@@ -878,6 +930,44 @@ def _validate_package_lock_entry(path: str, value: Any) -> None:
     if path and not {"version", "resolved", "integrity"} <= set(value):
         raise ValueError("Node lockfile registry package lacks version, resolution, or integrity")
 
+    if path:
+        name = path.removeprefix("node_modules/").split("/node_modules/")[-1]
+        version = value["version"]
+        expected = f"https://registry.npmjs.org/{name}/-/{name.split('/')[-1]}-{version}.tgz"
+        if not version.isascii() or value.get("name", name) != name or value["resolved"] != expected:
+            raise ValueError("Node lockfile registry source does not match package identity")
+
+
+def _check_npm_identities(packages: Mapping[str, Any]) -> None:
+    spellings: dict[str, str] = {}
+    installed: set[str] = set()
+    aliases: dict[str, str] = {}
+
+    def record(name: str) -> None:
+        if spellings.setdefault(name.lower(), name) != name:
+            raise ValueError("Node lockfile has conflicting package name casing")
+
+    for path, entry in packages.items():
+        if path:
+            chain = path.removeprefix("node_modules/").split("/node_modules/")
+            for name in chain:
+                record(name)
+            installed.add(chain[-1])
+        for group in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
+            for name, spec in entry.get(group, {}).items():
+                record(name)
+                if spec.startswith("npm:"):
+                    target = _optional_peer_target(spec)
+                    record(target)
+                    if aliases.setdefault(name, target) != target:
+                        raise ValueError("Node lockfile has conflicting peer targets")
+    if aliases.keys() & installed:
+        raise ValueError("Node lockfile cannot install a peer alias")
+    if set(aliases.values()) - installed:
+        raise ValueError("Node lockfile peer target lacks a registry package")
+    if any(name.lower() != name and name not in installed for name in spellings.values()):
+        raise ValueError("Node lockfile mixed-case dependency lacks a registry package")
+
 
 def _validate_package_lock_value(value: Any) -> None:
     if not isinstance(value, Mapping):
@@ -902,6 +992,7 @@ def _validate_package_lock_value(value: Any) -> None:
         if not isinstance(path, str):
             raise ValueError("Node lockfile package path is malformed")
         _validate_package_lock_entry(path, entry)
+    _check_npm_identities(packages)
 
 
 def _reject_duplicate_yaml_keys(node: yaml.nodes.Node, *, depth: int = 0) -> int:
@@ -1085,6 +1176,10 @@ def node_runtime_plan(
     _validate_node_lock(target, lock)
     build_root = storage / "node-build" / "data"
     _materialize_node_build(target, build_root, lock)
+    # Check the exact staged pair shared by install and audit before either command can run.
+    if _node_configuration(build_root) != (manager, lock):
+        raise ValueError("Node staged manager does not match the selected lockfile")
+    _validate_node_lock(build_root, lock)
     runtime_output = _prepare_writable(storage / "runtime-output" / "data")
     policy_root = evidence.parent / "protected-policy"
     _prepare_writable(policy_root)

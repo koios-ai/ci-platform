@@ -369,6 +369,16 @@ non-root package must use an official registry tarball and one canonical
 SHA-512 SRI, and unknown/source-bearing lock fields fail closed. The supported
 metadata subset includes a single glibc or musl selector and up to eight
 HTTPS funding strings or descriptors with a URL and optional type. The
+registry tarball URL must match the installed name, case and locked version
+exactly. Reject conflicting name spellings across package paths and dependency
+declarations. Only transitive records can carry a single literal workspace
+directory, a legacy single Node minimum engine list, or a simple numeric
+dependency range with one trailing space. Root workspaces stay unsupported.
+A scoped optional peer can refer to an unscoped registry package by a
+bounded npm version range only when the target is present and the alias
+itself is absent from the installed inventory. This does not enable installing
+aliases. Validate the staged manifest and lock again before constructing
+install and audit commands. Preserve the committed bytes. The
 runtime never fetches funding links and keeps npm funding disabled. pnpm and Yarn
 locks receive bounded structural YAML screening but cannot run until their
 manager artifacts are digest-bound. Python Bandit receives the immutable
