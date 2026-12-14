@@ -289,6 +289,43 @@ def _safe_manifest_path(value: str) -> pathlib.PurePosixPath:
     return candidate
 
 
+def _has_wheel_hashes(text: str) -> bool:
+    return any("--hash=" in line and not line.lstrip().startswith("#") for line in text.split("\n"))
+
+
+def _validate_wheel_lock(text: str) -> None:
+    """Accept only a flat, fully hashed set of normalized, exact registry pins."""
+    error = "expected a closed exact registry pin with SHA-256 wheel hashes"
+    names: set[str] = set()
+    hashes: set[str] = set()
+    continued = False
+    for line in text.replace("\r\n", "\n").removesuffix("\n").split("\n"):
+        if continued:
+            if not line.startswith("    --hash="):
+                raise ValueError(error)
+            line = line[4:]
+        else:
+            pin, separator, line = line.partition(" ")
+            match = re.fullmatch(
+                r"([a-z0-9]+(?:-[a-z0-9]+)*)==[0-9]+(?:\.[0-9]+)*"
+                r"(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?(?:\.dev[0-9]+)?",
+                pin,
+            )
+            if not separator or not match or match[1] in names:
+                raise ValueError(error)
+            names.add(match[1])
+            hashes.clear()
+        continued = line == "\\" or line.endswith(" \\")
+        if line == "\\":
+            continue
+        for field in line.removesuffix(" \\").split(" "):
+            if not re.fullmatch(r"--hash=sha256:[0-9a-f]{64}", field) or field in hashes:
+                raise ValueError(error)
+            hashes.add(field)
+    if continued:
+        raise ValueError(error)
+
+
 def read_python_manifests(target: pathlib.Path) -> dict[pathlib.PurePosixPath, str]:
     """Read the bounded input graph without writing files or resolving packages."""
     if not (target / "requirements.txt").is_file():
@@ -317,6 +354,13 @@ def read_python_manifests(target: pathlib.Path) -> dict[pathlib.PurePosixPath, s
             text = data.decode("utf-8")
         except (OSError, UnicodeDecodeError) as error:
             raise ValueError(f"Python requirement manifest is unavailable: {relative}") from error
+        if _has_wheel_hashes(text):
+            if relative != pathlib.PurePosixPath("requirements.txt"):
+                raise ValueError("Python wheel locks must be the complete root manifest")
+            _validate_wheel_lock(text)
+            visiting.remove(relative)
+            files[relative] = text
+            return
         for raw in text.splitlines():
             line = raw.strip()
             if not line or line.startswith("#"):
@@ -368,6 +412,7 @@ def python_runtime_plan(
     target_site = _prepare_writable(storage / "target-site" / "data")
     runtime_output = _prepare_writable(storage / "runtime-output" / "data")
     manifests = _stage_python_manifests(target, evidence.parent / "python-manifests")
+    hashed = _has_wheel_hashes((manifests / "requirements.txt").read_text(encoding="utf-8"))
     try:
         protected_metadata = protected_base_manifest.lstat()
     except OSError as error:
@@ -399,6 +444,7 @@ def python_runtime_plan(
             "--disable-pip-version-check",
             "--no-cache-dir",
             "--no-compile",
+            *(["--only-binary=:all:", "--require-hashes", "--ignore-installed"] if hashed else []),
             "--target",
             "/workspace/target-site",
             "--requirement",
@@ -427,6 +473,7 @@ def python_runtime_plan(
             "pip_audit",
             "--",
             "--strict",
+            *(["--require-hashes", "--disable-pip"] if hashed else []),
             "--requirement",
             "/workspace/target/requirements.txt",
         ],

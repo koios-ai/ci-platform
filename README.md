@@ -610,6 +610,21 @@ fixture also contains a non-exact registry bound, demonstrating that a legacy
 requirements-plus-constraints graph must be normalized into the closed
 platform manifest contract rather than admitted as arbitrary network input.
 
+The Python profile also accepts a flat, fully hashed `requirements.txt`
+within the same byte limit. Use normalized lowercase names, exact versions
+and one or more SHA-256 digests per package. A digest can follow the pin on
+the same line or use four-space continuation lines as produced by a lock
+export without annotations or a header. Keep the complete dependency set
+in this one file. Mixed unhashed pins, duplicate names, includes, markers,
+comments and source overrides are rejected in this mode.
+
+The isolated installer requires hashes and binary wheels for the entire
+dependency resolution, ignoring preinstalled packages. The strict audit
+reads the same complete pins without starting another installer. A missing
+dependency or an incompatible wheel must fail installation even if the audit
+succeeds. The older exact-pin format retains its existing checks. Neither
+format establishes hosted isolation or authorizes rollout.
+
 Set the numeric repository variable `CI_REQUIRED_WORKFLOW_ID` to the workflow
 ID of the organization ruleset `CI / required` workflow. The final preflight
 uses that immutable ID—not a name search—to verify the newest successful fast
