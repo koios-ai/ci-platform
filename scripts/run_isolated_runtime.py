@@ -121,6 +121,7 @@ def container_command(
     workdir: str = "/workspace/target",
     entrypoint: str | None = None,
     environment: Mapping[str, str] | None = None,
+    vitest_scratch: bool = False,
 ) -> list[str]:
     """Build one shell-free Docker command with the fixed runtime boundary."""
     if network not in {"bridge", "none"}:
@@ -155,6 +156,20 @@ def container_command(
         "--env",
         "HOME=/tmp",
     ]
+    if vitest_scratch:
+        if (
+            network != "none"
+            or not dependencies_read_only
+            or dependencies_destination != "/workspace/target/node_modules"
+        ):
+            raise ValueError("Vitest scratch requires an offline test with read-only dependencies")
+        command.extend(
+            (
+                "--tmpfs",
+                "/workspace/target/node_modules/.vite-temp:"
+                "rw,noexec,nosuid,nodev,size=16777216,mode=0700,uid=65532,gid=65532",
+            )
+        )
     if target is not None:
         command.extend(("--mount", _mount(target, "/workspace/target", readonly=True)))
     if dependencies is not None:
@@ -1160,6 +1175,20 @@ def _npm_manager_verification() -> list[str]:
     return ["node", "-e", script]
 
 
+VITEST_VERSION = "4.1.12"
+VITEST_INTEGRITY = "sha512-5eWdz2yb3ajxWF3C8C4TjkXl7FGm3n2E/VlazALrQHzK7nYMSGFnCZto0bbPNl77AwkOZVLk0YnBAejUu0NiWA=="
+
+
+def _check_vitest_pin(root: pathlib.Path) -> None:
+    # Called only after closed v3 validation, including exact tarball URL and package identity.
+    lock = json.loads(
+        _regular_target_file(root, "package-lock.json").read_bytes(), object_pairs_hook=_object_without_duplicates
+    )
+    package = lock["packages"].get("node_modules/vitest", {})
+    if package.get("version") != VITEST_VERSION or package.get("integrity") != VITEST_INTEGRITY:
+        raise ValueError("Vitest does not match the platform release and integrity pin")
+
+
 def node_runtime_plan(
     *,
     storage: pathlib.Path,
@@ -1180,6 +1209,8 @@ def node_runtime_plan(
     if _node_configuration(build_root) != (manager, lock):
         raise ValueError("Node staged manager does not match the selected lockfile")
     _validate_node_lock(build_root, lock)
+    if policy.get("adapter") == "vitest":
+        _check_vitest_pin(build_root)
     runtime_output = _prepare_writable(storage / "runtime-output" / "data")
     policy_root = evidence.parent / "protected-policy"
     _prepare_writable(policy_root)
@@ -1228,7 +1259,25 @@ def node_runtime_plan(
         },
     )
     node_modules = build_root / "node_modules"
+    steps = [manager_verification, dependency, audit]
+    vitest = policy.get("adapter") == "vitest"
+    if vitest:
+        # Docker cannot create a nested tmpfs mount point under a read-only bind.
+        # Prepare an empty directory in the isolated install, rejecting existing entries.
+        steps.append(
+            container_command(
+                image=NODE_RUNTIME_IMAGE,
+                target=None,
+                evidence=None,
+                dependencies=node_modules,
+                dependencies_read_only=False,
+                network="none",
+                workdir="/workspace/dependencies",
+                arguments=["node", "-e", "require('node:fs').mkdirSync('.vite-temp')"],
+            )
+        )
     test = container_command(
+        vitest_scratch=vitest,
         image=NODE_RUNTIME_IMAGE,
         target=target,
         evidence=runtime_output,
@@ -1246,7 +1295,7 @@ def node_runtime_plan(
             "/workspace/runtime-output",
         ],
     )
-    return [manager_verification, dependency, audit, test], policy
+    return [*steps, test], policy
 
 
 def powershell_runtime_plan(
@@ -1431,12 +1480,13 @@ def execute(
                 base_sha=base_sha,
             )
             _run_plan(plan, storage)
-            _extract_payload(storage / "runtime-output" / "data", scratch, verifier.NODE_EVIDENCE_FILES, verifier)
+            node_files = verifier.node_payload(policy)
+            _extract_payload(storage / "runtime-output" / "data", scratch, node_files, verifier)
         verifier.verify_node_evidence(scratch, policy)
         _promote(
             scratch=scratch,
             evidence=evidence,
-            payload_files=verifier.NODE_EVIDENCE_FILES,
+            payload_files=node_files,
             profile=profile,
             base_sha=base_sha,
             head_sha=head_sha,

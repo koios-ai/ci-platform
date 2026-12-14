@@ -805,6 +805,43 @@ uses its pinned key snapshot and does not check live revocation. Verification
 does not provision the runtime. Keep both managers blocked until exact offline
 consumption, workspace validation and hosted evidence are independently proven.
 
+### Protected Node tests
+
+The protected base supplies `.github/ci-platform-node-test-policy.json`.
+Version 1 keeps the existing `node-test` adapter. Version 2 supports npm
+projects using Vitest 4.1.12 with optional Node tooling tests. Example:
+
+```json
+{
+  "version": 2,
+  "adapter": "vitest",
+  "test_files": ["tests/tools.mjs"],
+  "vitest_files": {"tests/component.test.tsx": 2, "tests/unit.test.ts": 1},
+  "unexpected_skip_policy": "fail"
+}
+```
+
+List every Vitest file and its minimum number of passing assertions. List
+the separate Node files in sorted order or use an empty array for Vitest
+alone. The combined maximum is 128 files. Review inventory and count changes
+against the protected base. The runner checks the locked Vitest release and
+archive integrity before installation. It runs discovery once without
+network access, with two workers at most. The bundle loader uses a 16 MiB
+temporary filesystem at `node_modules/.vite-temp`. A separate offline step
+creates the empty mount point and rejects pre-existing entries. The test
+keeps installed dependencies and project files read-only. The runner sends
+the JSON report to a dedicated temporary file, rejects unhandled errors and
+reserves the listed Node tooling files for the separate TAP run. The verifier
+compares the raw JSON file set and per-file results against the manifest. Extra or missing
+files, duplicate full test names within a file, skips, incomplete tests,
+snapshot drift and inconsistent totals block acceptance. Node tooling
+still requires its own summary and TAP checks. The attestation covers all
+required reports and the protected policy.
+
+A matching report cannot prove independent execution. Keep supervisor and
+hosted verification requirements in force. This adapter does not replace
+coverage, type checking, application builds or bespoke grading commands.
+
 ### Offline pnpm workspace comparison
 
 Run from the trusted platform checkout with its Python dependencies and a

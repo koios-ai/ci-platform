@@ -48,21 +48,96 @@ if (!output) {
   fail("node evidence output path is missing");
 }
 const policy = JSON.parse(fs.readFileSync(policyPath, "utf8"));
+const vitest = policy.version === 2;
+if (vitest) expectedKeys.push("vitest_files");
+const safeVitest = /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*\.(?:test|spec)\.[cm]?[jt]sx?$/;
+const suite = policy.vitest_files ?? {};
+const files = Object.keys(suite);
 if (
   Object.keys(policy).sort().join("\0") !== expectedKeys.sort().join("\0") ||
-  policy.version !== 1 ||
-  policy.adapter !== "node-test" ||
+  (!vitest && policy.version !== 1) ||
+  policy.adapter !== (vitest ? "vitest" : "node-test") ||
   policy.unexpected_skip_policy !== "fail" ||
   !Array.isArray(policy.test_files) ||
-  policy.test_files.length === 0 ||
-  policy.test_files.length > 128 ||
-  new Set(policy.test_files).size !== policy.test_files.length ||
-  policy.test_files.some((item) => typeof item !== "string" || !SAFE_PATH.test(item))
+  (vitest && (!files.length || Array.isArray(suite))) ||
+  files.some((p) => !safeVitest.test(p) || !Number.isInteger(suite[p]) || suite[p] < 1 || suite[p] > 100000) ||
+  policy.test_files.some((item, i) => typeof item !== "string" || !SAFE_PATH.test(item) ||
+    (i > 0 && item <= policy.test_files[i - 1]))
 ) {
   fail("protected Node test policy is invalid");
 }
 
+const allFiles = [...files, ...policy.test_files];
+if (allFiles.length === 0 || allFiles.length > 128 ||
+    (vitest && new Set(allFiles.map((p) => p.toLowerCase())).size !== allFiles.length)) {
+  fail("invalid protected file inventory");
+}
+const root = "/workspace/target";
+for (const relative of allFiles) {
+  const name = path.resolve(root, relative);
+  if ((vitest && relative.length > 512) || relative.split("/").includes("node_modules") ||
+      name !== root + "/" + relative || !fs.existsSync(name) ||
+      fs.realpathSync(name) !== name || !fs.statSync(name).isFile()) {
+    fail("declared Node test file is unavailable");
+  }
+}
+
 fs.mkdirSync(output, { recursive: true });
+if (vitest) {
+  const base = root + "/node_modules/vitest";
+  const entry = base + "/vitest.mjs";
+  const metadata = JSON.parse(fs.readFileSync(base + "/package.json", "utf8"));
+  if (metadata.name !== "vitest" || metadata.version !== "4.1.12" ||
+      fs.realpathSync(entry) !== entry || !fs.statSync(entry).isFile()) {
+    fail("unexpected Vitest installation");
+  }
+  // Run discovery once. The independent Python verifier compares the exact result set
+  // with the protected manifest, including unexpected files and minimum assertion counts.
+  // Keep the original directory open across the child process. Read only the
+  // regular file opened relative to that directory, without following a link.
+  const { O_RDONLY, O_NOFOLLOW, O_DIRECTORY, O_NONBLOCK } = fs.constants;
+  const folder = fs.mkdtempSync("/tmp/vitest-");
+  const dir = fs.openSync(folder, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+  const report = path.join(folder, "report.json");
+  const result = spawnSync(process.execPath, [
+    entry, "run", "--reporter=json", "--configLoader=bundle", "--maxWorkers=2",
+    `--outputFile=${report}`, "--dangerouslyIgnoreUnhandledErrors=false",
+    ...policy.test_files.map((file) => `--exclude=${file}`),
+    "--no-cache", "--no-watch", "--passWithNoTests=false", "--allowOnly=false",
+  ], {
+    cwd: root,
+    env: { CI: "true", HOME: "/tmp", PATH: process.env.PATH },
+    maxBuffer: 10_000_000,
+    timeout: 1_800_000,
+  });
+  if (result.error || result.status !== 0) {
+    fail("Vitest did not return a successful report");
+  }
+  const fd = fs.openSync(`/proc/self/fd/${dir}/report.json`, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  fs.closeSync(dir);
+  let data;
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1 || !stat.size || stat.size > 10_000_000) {
+      fail("invalid Vitest report file");
+    }
+    data = Buffer.alloc(stat.size);
+    let offset = 0;
+    while (offset < data.length) {
+      const count = fs.readSync(fd, data, offset, data.length - offset, offset);
+      if (!count) fail("truncated Vitest report");
+      offset += count;
+    }
+    const after = fs.fstatSync(fd);
+    if (after.size !== stat.size || after.ctimeMs !== stat.ctimeMs || after.nlink !== 1) {
+      fail("Vitest report changed while being read");
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.writeFileSync(path.join(output, "vitest-report.json"), data, { mode: 0o600, flag: "wx" });
+  if (policy.test_files.length === 0) process.exit(0);
+}
 const perFile = {};
 const tap = [];
 for (const relative of policy.test_files) {
