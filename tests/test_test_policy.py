@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -540,7 +541,15 @@ def _exercise_fresh_verifier(workspace: Path, base_sha: str, digest: str) -> Non
     platform_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=platform, text=True).strip()
     runtime = load_module(ROOT / "scripts" / "run_isolated_runtime.py", "runtime_promotion")
     verifier = load_module(ROOT / "scripts" / "verify_runtime_evidence.py", "bundle_verifier")
+    env = {
+        **os.environ,
+        "GITHUB_REPOSITORY_ID": "44",
+        "GITHUB_RUN_ID": "721",
+        "GITHUB_EVENT_NAME": "merge_group",
+        "GITHUB_RUN_ATTEMPT": "1",
+    }
     runtime._promote(
+        workflow_identity=verifier.read_workflow_identity(env, 1),
         scratch=workspace.parent / "evidence",
         evidence=workspace / "runtime-evidence",
         payload_files=verifier.CRITICAL_EVIDENCE_FILES,
@@ -574,7 +583,7 @@ def _exercise_fresh_verifier(workspace: Path, base_sha: str, digest: str) -> Non
         "--coverage-output",
         "coverage-summary.json",
     ]
-    subprocess.run(command, cwd=workspace, check=True, timeout=30)
+    subprocess.run(command, cwd=workspace, env=env, check=True, timeout=30)
     assert json.loads((workspace / "coverage-summary.json").read_bytes())["status"] == "passed"
 
 

@@ -168,6 +168,7 @@ def test_pester_binds_exact_files_package_and_image(tmp_path: Path) -> None:
         head_sha="b" * 40,
         platform_sha="c" * 40,
         workflow_attempt=1,
+        workflow_identity={"repository_id": "44", "run_id": "741", "event_name": "push"},
         policy_digest=digest,
     )
     runtime._promote(

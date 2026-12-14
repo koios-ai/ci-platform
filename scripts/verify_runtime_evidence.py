@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import os
 import pathlib
 import re
 import stat
@@ -527,6 +528,8 @@ def verify_node_evidence(evidence: pathlib.Path, policy: Mapping[str, Any]) -> N
 
 
 PESTER_SHA256 = "4a27904c6814a5fbe4758f8e49861f6a1994aee77b71165a5c43c0371ba6c580"
+NODE_IMAGE_DIGEST = "sha256:1c18d9ab3af4585870b92e4dbc5cac5a0dc77dd13df1a5905cea89fc720eb05b"
+NO_RUNTIME_IMAGE_DIGEST = "sha256:" + hashlib.sha256(b"no-runtime-image\n").hexdigest()
 POWERSHELL_IMAGE_DIGEST = "sha256:042240d57ec9e47e511033b92625a8d95875ee5860af3015992c248b58a8be81"
 
 
@@ -604,6 +607,20 @@ def verify_baseline_evidence(evidence: pathlib.Path) -> None:
         raise ValueError("baseline runtime N/A evidence is invalid")
 
 
+def read_workflow_identity(env: Mapping[str, str], attempt: int) -> dict[str, str]:
+    """Read the identity independently in the capture and fresh verification jobs."""
+    repository = env.get("GITHUB_REPOSITORY_ID", "")
+    run = env.get("GITHUB_RUN_ID", "")
+    event = env.get("GITHUB_EVENT_NAME", "")
+    if any(not re.fullmatch(r"[1-9][0-9]{0,19}", value) for value in (repository, run)):
+        raise ValueError("runtime repository or run ID is malformed")
+    if event not in {"pull_request", "merge_group", "push", "schedule"}:
+        raise ValueError("unsupported runtime event")
+    if type(attempt) is not int or attempt < 1 or env.get("GITHUB_RUN_ATTEMPT") != str(attempt):
+        raise ValueError("runtime attempt differs from the runner")
+    return {"repository_id": repository, "run_id": run, "event_name": event}
+
+
 def verify_attestation(
     evidence: pathlib.Path,
     payload_files: set[str],
@@ -613,6 +630,7 @@ def verify_attestation(
     head_sha: str,
     platform_sha: str,
     workflow_attempt: int,
+    workflow_identity: Mapping[str, str],
     policy_digest: str,
 ) -> str:
     validate_bundle(evidence, payload_files)
@@ -630,6 +648,7 @@ def verify_attestation(
         "schema_version",
         "status",
         "workflow_attempt",
+        "workflow_identity",
     }
     if set(value) != expected_keys:
         raise ValueError("runtime attestation has an open schema")
@@ -639,13 +658,14 @@ def verify_attestation(
         "head_sha": head_sha,
         "platform_sha": platform_sha,
         "workflow_attempt": workflow_attempt,
+        "workflow_identity": workflow_identity,
         "policy_digest": policy_digest,
     }
     if any(value.get(key) != expected for key, expected in expected_provenance.items()):
         raise ValueError("runtime attestation provenance does not match the fresh verifier")
     if (
         type(value.get("schema_version")) is not int
-        or value.get("schema_version") != 1
+        or value.get("schema_version") != 2
         or type(value.get("workflow_attempt")) is not int
         or workflow_attempt < 1
         or value.get("status") != "captured-after-target-exit"
@@ -654,6 +674,10 @@ def verify_attestation(
     image_digest = value.get("image_digest")
     if not isinstance(image_digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_digest):
         raise ValueError("runtime attestation image digest is invalid")
+    if profile == "baseline" and image_digest != NO_RUNTIME_IMAGE_DIGEST:
+        raise ValueError("unexpected baseline runtime image")
+    if profile == "node" and image_digest != NODE_IMAGE_DIGEST:
+        raise ValueError("unexpected Node runtime image")
     if profile == "powershell" and image_digest != POWERSHELL_IMAGE_DIGEST:
         raise ValueError("unexpected PowerShell runtime image")
     hashes = value.get("evidence_sha256")
@@ -689,6 +713,7 @@ def main() -> int:
         raise ValueError("runtime SHA is malformed")
     if not sys.flags.isolated or args.workflow_attempt < 1:
         raise ValueError("fresh verification requires isolated Python and a positive workflow attempt")
+    identity = read_workflow_identity(os.environ, args.workflow_attempt)
     verify_platform_checkout(pathlib.Path(__file__).resolve().parents[1], args.platform_sha)
     checkout_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=args.root, text=True).strip()
     if checkout_head != args.head_sha:
@@ -705,6 +730,7 @@ def main() -> int:
             head_sha=args.head_sha,
             platform_sha=args.platform_sha,
             workflow_attempt=args.workflow_attempt,
+            workflow_identity=identity,
             policy_digest=policy_digest,
         )
         subprocess.run(
@@ -738,6 +764,7 @@ def main() -> int:
             head_sha=args.head_sha,
             platform_sha=args.platform_sha,
             workflow_attempt=args.workflow_attempt,
+            workflow_identity=identity,
             policy_digest=hashlib.sha256(
                 (json.dumps(policy, ensure_ascii=True, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
             ).hexdigest(),
@@ -753,6 +780,7 @@ def main() -> int:
             head_sha=args.head_sha,
             platform_sha=args.platform_sha,
             workflow_attempt=args.workflow_attempt,
+            workflow_identity=identity,
             policy_digest=policy_digest,
         )
     else:
@@ -765,6 +793,7 @@ def main() -> int:
             head_sha=args.head_sha,
             platform_sha=args.platform_sha,
             workflow_attempt=args.workflow_attempt,
+            workflow_identity=identity,
             policy_digest=hashlib.sha256(b"baseline-runtime-not-applicable-v1\n").hexdigest(),
         )
     return 0

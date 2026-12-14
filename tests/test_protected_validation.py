@@ -132,6 +132,8 @@ def test_protected_caller_end_to_end(sample: tuple[Path, dict[str, str]], tmp_pa
         "RUNNER_TEMP": str(tmp_path),
         "HEAD_SHA": values["GITHUB_SHA"],
         "WORKFLOW_ATTEMPT": "1",
+        "GITHUB_RUN_ID": "701",
+        "GITHUB_RUN_ATTEMPT": "1",
     }
     if event == "schedule":
         env.update(CRON=gate.SCHEDULE, PUSH_BEFORE="", PUSH_AFTER="", PUSH_REF="")
@@ -163,9 +165,20 @@ def test_protected_caller_end_to_end(sample: tuple[Path, dict[str, str]], tmp_pa
     downloaded = workspace / "runtime-evidence"
     shutil.copytree(tmp_path / "ci-platform-runtime-evidence", downloaded)
     execute("verify")
-    env["WORKFLOW_ATTEMPT"] = "2"
+    for key, changed in (
+        ("GITHUB_RUN_ID", "702"),
+        ("GITHUB_REPOSITORY_ID", "23"),
+        ("GITHUB_EVENT_NAME", "push" if event == "schedule" else "schedule"),
+        ("GITHUB_RUN_ATTEMPT", "2"),
+    ):
+        previous = env[key]
+        env[key] = changed
+        execute("verify", ok=False)
+        env[key] = previous
+    execute("verify")
+    env["WORKFLOW_ATTEMPT"] = env["GITHUB_RUN_ATTEMPT"] = "2"
     execute("verify", ok=False)
-    env["WORKFLOW_ATTEMPT"] = "1"
+    env["WORKFLOW_ATTEMPT"] = env["GITHUB_RUN_ATTEMPT"] = "1"
     (downloaded / "runtime-not-applicable.json").write_text("{}", encoding="utf-8")
     execute("verify", ok=False)
     (workspace / "target" / "sample.json").write_text("{", encoding="utf-8")
