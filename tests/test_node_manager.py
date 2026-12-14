@@ -86,13 +86,31 @@ def test_yarn_compares_the_actual_executable(verifier: ModuleType) -> None:
             verifier.yarn_digest(entry, wrong)
 
 
+@pytest.mark.parametrize(
+    ("selector", "url", "script_source"),
+    [
+        ("pnpm@10.4.1", "https://registry.npmjs.org/pnpm/-/pnpm-10.4.1.tgz", None),
+        (
+            "yarn@4.7.0",
+            "https://registry.npmjs.org/@yarnpkg/cli-dist/-/cli-dist-4.7.0.tgz",
+            "https://repo.yarnpkg.com/4.7.0/packages/yarnpkg-cli/bin/yarn.js",
+        ),
+    ],
+)
 def test_archive_is_bound_to_the_verified_pin(
-    verifier: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    verifier: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    selector: str,
+    url: str,
+    script_source: str | None,
 ) -> None:
     """Exercise the byte checks separately from the real registry signatures above."""
-    selector = "pnpm@10.4.1"
     pin = verifier.PINS[selector]
-    url = "https://registry.npmjs.org/pnpm/-/pnpm-10.4.1.tgz"
+    script = tmp_path / "yarn.js" if script_source is not None else None
+    entry = b"fixture only"
+    if script is not None:
+        script.write_bytes(entry)
     path = tmp_path / "input.tgz"
     checked = []
     monkeypatch.setattr(verifier, "verify_signature", checked.append)
@@ -100,7 +118,7 @@ def test_archive_is_bound_to_the_verified_pin(
     for field in ("name", "version", "bin", None):
         body = json.dumps(manifest if field is None else {**manifest, field: {} if field == "bin" else "other"})
         with tarfile.open(path, "w:gz") as archive:
-            for name, payload in (("package.json", body.encode()), (pin.entry, b"fixture only")):
+            for name, payload in (("package.json", body.encode()), (pin.entry, entry)):
                 member = tarfile.TarInfo("package/" + name)
                 member.size = len(payload)
                 archive.addfile(member, io.BytesIO(payload))
@@ -110,10 +128,19 @@ def test_archive_is_bound_to_the_verified_pin(
         monkeypatch.setitem(verifier.PINS, selector, expected)
         if field is not None:
             with pytest.raises(ValueError, match="identity"):
-                verifier.verify(selector, url, path)
+                verifier.verify(selector, url, path, script_source, script)
         else:
-            assert verifier.verify(selector, url, path) == digest.hex()
+            result = verifier.verify(selector, url, path, script_source, script)
+            if script is None:
+                assert result == digest.hex()
+            else:
+                assert result == hashlib.sha512(entry).hexdigest()
+                assert result != digest.hex()
+                script.write_bytes(entry + b"\n")
+                with pytest.raises(ValueError, match="script differs"):
+                    verifier.verify(selector, url, path, script_source, script)
+                script.write_bytes(entry)
             path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
             with pytest.raises(ValueError, match="digest"):
-                verifier.verify(selector, url, path)
+                verifier.verify(selector, url, path, script_source, script)
         assert checked[-1] == expected
