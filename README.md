@@ -795,6 +795,31 @@ uses its pinned key snapshot and does not check live revocation. Verification
 does not provision the runtime. Keep both managers blocked until exact offline
 consumption, workspace validation and hosted evidence are independently proven.
 
+### Offline pnpm workspace comparison
+
+Run from the trusted platform checkout with its Python dependencies and a
+trusted, complete local Git clone. Supply an independently selected full
+commit ID. The command reads Git objects, ignores checkout edits and never
+runs a package manager or project code.
+
+```bash
+python -I -B scripts/verify_pnpm_workspace.py "$LOCAL_REPOSITORY" "$COMMIT_SHA"
+```
+
+This comparison covers lockfile v9, a root package and named members in
+literal directories or single-level trailing `/*` patterns. Empty patterns
+are allowed. Each tracked package must belong to exactly one pattern outside
+the root. Each local dependency must declare `workspace:*` and lock to the
+canonical relative path of that name's member in the same dependency group.
+The comparison also checks the used default catalog, override inventory and
+direct importer keys. Output contains the commit and counts only.
+
+A match only describes the committed graph. It does not authenticate
+registry sources, prove override range applicability, validate patch contents,
+interpret every package manager setting or establish installation safety.
+Keep manager provisioning, frozen installation, runtime and rollout blocked
+until their separate requirements are met.
+
 ## Local verification
 
 ```powershell
