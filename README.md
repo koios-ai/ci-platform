@@ -146,12 +146,12 @@ audit, type, and test work is staged into constrained OCI containers:
   audits production and development dependencies at the lowest blocking
   severity, and rejects non-registry manifest, override, and lockfile sources.
   pnpm and Yarn remain blocked until their Corepack artifacts are digest-bound;
-- PowerShell remains blocked before any PSGallery access until the Pester 5.7.1
-  artifact is digest-bound.
+- PowerShell requires a preloaded image and an explicit, locally supplied
+  Pester 5.7.1 archive. Hosted workflows supply neither and stay blocked.
 
-These target-runtime results remain diagnostic. For Python, critical-ML and
-npm, the Linux runner needs non-interactive sudo for two temporary tmpfs
-mounts in a private host-generated directory. Dependency installation gets
+These target-runtime results remain diagnostic. For Python, critical-ML,
+npm and PowerShell, the Linux runner needs non-interactive sudo for two
+temporary tmpfs mounts in a private host-generated directory. Dependency installation gets
 2 GiB and 131,072 inodes. Runtime output gets 128 MiB and 4,096 inodes with
 execution disabled. Both require nodev and nosuid. The supervisor checks
 the actual mount types, flags, byte limits and inode limits before running
@@ -349,8 +349,20 @@ containers.
 The Python supervisor stages a base-SHA-bound manifest containing the protected
 test policy and protected-file digests and mounts it read-only; the target
 runtime does not require Git. Node Corepack manager downloads remain blocked
-until pnpm 10.4.1 and Yarn 4.7.0 artifacts are digest-bound, and PowerShell
-remains blocked until the Pester 5.7.1 artifact is digest-bound.
+until pnpm 10.4.1 and Yarn 4.7.0 artifacts are digest-bound.
+
+For an offline PowerShell rehearsal, supply `--pester-package` to the isolated
+runner with a local copy of the [Pester 5.7.1 package](https://www.powershellgallery.com/packages/Pester/5.7.1).
+The runner checks all 325,233 bytes against the SHA-256 pin before opening
+the archive. It stages six fixed module files in bounded storage and mounts
+them read-only. The command cannot pull an image or download a module.
+Both Git revisions must contain a nonempty `tests/**/*.Tests.ps1` inventory.
+The candidate must retain every base file. The verifier checks the complete
+candidate file list against JUnit suites and requires a distinct passing
+result for each reported case, with at least one per file. File coverage
+does not establish that every historical case ran. The policy digest binds
+the file inventory and the archive digest. The image digest is checked
+separately. No hosted acquisition, activation or release change is included.
 
 The immutable platform runner owns command construction: repository strings
 are not passed to a shell, Node tests come from a protected-base per-file
@@ -928,8 +940,9 @@ On Linux, run the same hermetic test harness with
   enforcement and billing-cessation receipts; the disabled UI alone is not
   completion evidence.
 - The offline Node verifier has digest pins. The runtime still needs to
-  consume the exact verified bytes in isolation. PowerShell Pester 5.7.1
-  still needs immutable digest binding.
+  consume the exact verified bytes in isolation. PowerShell now has an
+  offline package pin. Hosted acquisition, execution and independent
+  verification remain open.
 - The Python 3.12.13 Linux wheel lock only covers the platform tools. Target
   dependency isolation and hosted supply-chain verification remain open.
 - The active source-bound merge gate checks out the platform source separately.

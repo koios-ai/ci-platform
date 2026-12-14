@@ -7,6 +7,7 @@ import base64
 import binascii
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.parse
+import zipfile
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from types import ModuleType
@@ -246,7 +248,7 @@ def _scratch_mount(path: pathlib.Path, *, limit: tuple[int, int], noexec: bool) 
 
 @contextmanager
 def _bounded_workspace(profile: str) -> Iterator[pathlib.Path]:
-    if sys.platform != "linux" or profile not in {"node", "python", "critical-ml"}:
+    if sys.platform != "linux" or profile not in {"node", "python", "critical-ml", "powershell"}:
         raise ValueError("bounded runtime storage requires a Linux runner and a supported profile")
     # Use a private, host-generated path. Never interpolate a checkout or
     # caller-provided artifact path into a privileged mount command.
@@ -1301,14 +1303,69 @@ def node_runtime_plan(
     return [*steps, test], policy
 
 
+PESTER_PACKAGE_BYTES = 325233
+PESTER_FILES = (
+    "Pester.psd1",
+    "Pester.psm1",
+    "Pester.ps1",
+    "Pester.Format.ps1xml",
+    "PesterConfiguration.Format.ps1xml",
+    "bin/netstandard2.0/Pester.dll",
+)
+
+
+def _stage_pester(package: pathlib.Path, module_root: pathlib.Path) -> None:
+    """Extract only the fixed PowerShell Core payload from the authenticated bytes."""
+    metadata = package.lstat()
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_size != PESTER_PACKAGE_BYTES or metadata.st_nlink != 1:
+        raise ValueError("invalid Pester package file")
+    with package.open("rb") as stream:
+        raw = stream.read(PESTER_PACKAGE_BYTES + 1)
+    if len(raw) != PESTER_PACKAGE_BYTES or hashlib.sha256(raw).hexdigest() != _verifier_module().PESTER_SHA256:
+        raise ValueError("Pester package digest mismatch")
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        module_root.mkdir()
+        for relative in PESTER_FILES:
+            dest = module_root / "Pester" / "5.7.1" / relative
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with dest.open("xb") as output:
+                output.write(archive.read(relative))
+
+
 def powershell_runtime_plan(
     *,
     target: pathlib.Path,
     platform: pathlib.Path,
-    evidence: pathlib.Path,
+    storage: pathlib.Path,
+    package: pathlib.Path | None,
 ) -> list[list[str]]:
-    del target, platform, evidence
-    raise ValueError("PowerShell runtime is blocked until a digest-bound Pester 5.7.1 artifact is available")
+    if package is None:
+        raise ValueError("PowerShell runtime requires a digest-bound Pester 5.7.1 artifact")
+    modules = storage / "target-site" / "data"
+    _stage_pester(package, modules)
+    runner = platform / "scripts" / "run_pester_policy.ps1"
+    output = _prepare_writable(storage / "runtime-output" / "data")
+    command = container_command(
+        image=POWERSHELL_RUNTIME_IMAGE,
+        target=target,
+        evidence=output,
+        dependencies=modules,
+        network="none",
+        entrypoint="pwsh",
+        environment={"POWERSHELL_TELEMETRY_OPTOUT": "1", "POWERSHELL_UPDATECHECK": "Off"},
+        extra_mounts=((runner, "/opt/ci-platform/run_pester_policy.ps1", True),),
+        arguments=[
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            "/opt/ci-platform/run_pester_policy.ps1",
+            "/workspace/dependencies",
+            "/workspace/runtime-output/pester-results.xml",
+        ],
+    )
+    command.insert(3, "--pull=never")
+    return [command]
 
 
 def _docker_environment() -> dict[str, str]:
@@ -1425,7 +1482,10 @@ def execute(
     head_sha: str,
     platform_sha: str,
     workflow_attempt: int,
+    pester_package: pathlib.Path | None = None,
 ) -> None:
+    if pester_package is not None and profile != "powershell":
+        raise ValueError("Pester package is only valid for PowerShell")
     if any(not FULL_SHA.fullmatch(value) for value in (base_sha, head_sha, platform_sha)):
         raise ValueError("runtime provenance SHA is malformed")
     if workflow_attempt <= 0:
@@ -1499,10 +1559,15 @@ def execute(
             policy_digest=_canonical_digest(policy),
         )
     elif profile == "powershell":
-        for command in powershell_runtime_plan(target=target, platform=platform, evidence=evidence):
-            _run(command)
-        scratch = evidence.parent / "runtime-output"
-        verifier.verify_powershell_evidence(scratch)
+        if pester_package is None:
+            raise ValueError("PowerShell runtime requires a digest-bound Pester 5.7.1 artifact")
+        inventory = verifier.pester_inventory(target, base_sha, head_sha)
+        scratch = evidence.parent / "extracted-runtime"
+        with _bounded_workspace(profile) as storage:
+            plan = powershell_runtime_plan(target=target, platform=platform, storage=storage, package=pester_package)
+            _run_plan(plan, storage)
+            _extract_payload(storage / "runtime-output" / "data", scratch, verifier.POWERSHELL_EVIDENCE_FILES, verifier)
+        policy_digest = verifier.verify_powershell_evidence(scratch, inventory=inventory)
         _promote(
             scratch=scratch,
             evidence=evidence,
@@ -1513,7 +1578,7 @@ def execute(
             platform_sha=platform_sha,
             workflow_attempt=workflow_attempt,
             image_digest=_image_digest(POWERSHELL_RUNTIME_IMAGE),
-            policy_digest=hashlib.sha256(b"pester-all-tests-v1\n").hexdigest(),
+            policy_digest=policy_digest,
         )
     elif profile == "baseline":
         scratch = _prepare_writable(evidence.parent / "runtime-output")
@@ -1546,6 +1611,7 @@ def main() -> int:
     parser.add_argument("--head-sha", required=True)
     parser.add_argument("--platform-sha", required=True)
     parser.add_argument("--workflow-attempt", type=int, required=True)
+    parser.add_argument("--pester-package", type=pathlib.Path)
     args = parser.parse_args()
     execute(
         target=args.target,
@@ -1556,6 +1622,7 @@ def main() -> int:
         head_sha=args.head_sha,
         platform_sha=args.platform_sha,
         workflow_attempt=args.workflow_attempt,
+        pester_package=args.pester_package,
     )
     return 0
 

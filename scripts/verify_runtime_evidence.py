@@ -98,7 +98,11 @@ def validate_bundle(root: pathlib.Path, allowlist: set[str]) -> None:
 
 
 def _junit_results(path: pathlib.Path) -> tuple[dict[str, int], Counter[tuple[str, str]]]:
-    raw = path.read_bytes()
+    counts, cases, _ = _parse_junit(path.read_bytes())
+    return counts, cases
+
+
+def _parse_junit(raw: bytes) -> tuple[dict[str, int], Counter[tuple[str, str]], ET.Element]:
     if not raw or len(raw) > MAX_FILE_BYTES or b"\0" in raw or b"<!" in raw:
         raise ValueError("runtime JUnit evidence is unsafe")
     try:
@@ -143,7 +147,7 @@ def _junit_results(path: pathlib.Path) -> tuple[dict[str, int], Counter[tuple[st
         or any(item.tag in {"failure", "error", "skipped"} for item in root.iter())
     ):
         raise ValueError("runtime JUnit contains inconsistent outcomes")
-    return counts, cases
+    return counts, cases, root
 
 
 def python_payload(profile: str) -> set[str]:
@@ -522,9 +526,75 @@ def verify_node_evidence(evidence: pathlib.Path, policy: Mapping[str, Any]) -> N
             raise ValueError(f"Node TAP counts differ from summary for {match.group(1)}")
 
 
-def verify_powershell_evidence(evidence: pathlib.Path) -> None:
+PESTER_SHA256 = "4a27904c6814a5fbe4758f8e49861f6a1994aee77b71165a5c43c0371ba6c580"
+POWERSHELL_IMAGE_DIGEST = "sha256:042240d57ec9e47e511033b92625a8d95875ee5860af3015992c248b58a8be81"
+
+
+def _pester_paths(root: pathlib.Path, revision: str) -> set[str]:
+    if not FULL_SHA.fullmatch(revision):
+        raise ValueError("invalid Pester revision")
+    tree = subprocess.check_output(["git", "ls-tree", "-r", "-z", revision, "--", "tests"], cwd=root)
+    paths = set()
+    for entry in tree.split(b"\0"):
+        if not entry:
+            continue
+        metadata, raw_path = entry.split(b"\t", 1)
+        if not raw_path.lower().endswith(b".tests.ps1"):
+            continue
+        if not (
+            metadata.split()[:2] in ([b"100644", b"blob"], [b"100755", b"blob"])
+            and re.fullmatch(rb"tests/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+\.Tests\.ps1", raw_path)
+            and len(raw_path) <= 512
+        ):
+            raise ValueError("unsupported Pester test path")
+        paths.add(raw_path.decode("ascii"))
+    if not 1 <= len(paths) <= 512 or len({name.lower() for name in paths}) != len(paths):
+        raise ValueError("Pester inventory must be nonempty, bounded and unambiguous")
+    return paths
+
+
+def pester_inventory(root: pathlib.Path, base_sha: str, head_sha: str) -> list[str]:
+    base = _pester_paths(root, base_sha)
+    head = _pester_paths(root, head_sha)
+    if not base <= head:
+        raise ValueError("protected Pester test file is missing")
+    return sorted(head)
+
+
+def verify_powershell_evidence(evidence: pathlib.Path, *, inventory: list[str]) -> str:
     validate_bundle(evidence, POWERSHELL_EVIDENCE_FILES)
-    _junit_results(evidence / "pester-results.xml")
+    path = evidence / "pester-results.xml"
+    counts, cases, report = _parse_junit(path.read_bytes())
+    if (
+        report.tag != "testsuites"
+        or report.get("name") != "Pester"
+        or report.get("tests") != str(counts["tests"])
+        or any(report.get(key) != "0" for key in ("errors", "failures", "disabled"))
+        or any(child.tag != "testsuite" for child in report)
+        or not inventory
+        or any(number != 1 for number in cases.values())
+    ):
+        raise ValueError("Pester report totals or identities are invalid")
+    expected = ["/workspace/target/" + item for item in inventory]
+    if sorted(suite.get("name", "") for suite in report) != sorted(expected):
+        raise ValueError("Pester suites differ from the Git test inventory")
+    for suite in report:
+        version = suite.findall("./properties/property[@name='framework-version']")
+        if (
+            len(version) != 1
+            or version[0].get("value") != "5.7.1"
+            or suite.get("package") != suite.get("name")
+            or suite.get("disabled") != "0"
+            or int(suite.attrib["tests"]) == 0
+            or any(child.tag not in {"properties", "testcase"} for child in suite)
+            or any(
+                case.get("status") != "Passed" or case.get("classname") != suite.get("name")
+                for case in suite.findall("testcase")
+            )
+        ):
+            raise ValueError("incomplete or inconsistent Pester suite")
+    policy = {"adapter": "pester-all-tests-v1", "sha256": PESTER_SHA256, "files": inventory}
+    return hashlib.sha256((json.dumps(policy, sort_keys=True, separators=(",", ":")) + "\n").encode()).hexdigest()
 
 
 def verify_baseline_evidence(evidence: pathlib.Path) -> None:
@@ -584,6 +654,8 @@ def verify_attestation(
     image_digest = value.get("image_digest")
     if not isinstance(image_digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_digest):
         raise ValueError("runtime attestation image digest is invalid")
+    if profile == "powershell" and image_digest != POWERSHELL_IMAGE_DIGEST:
+        raise ValueError("unexpected PowerShell runtime image")
     hashes = value.get("evidence_sha256")
     if not isinstance(hashes, Mapping) or set(hashes) != payload_files:
         raise ValueError("runtime attestation evidence digest inventory is incomplete")
@@ -671,7 +743,8 @@ def main() -> int:
             ).hexdigest(),
         )
     elif args.profile == "powershell":
-        verify_powershell_evidence(args.evidence_dir)
+        inventory = pester_inventory(args.root, args.base_sha, args.head_sha)
+        policy_digest = verify_powershell_evidence(args.evidence_dir, inventory=inventory)
         verify_attestation(
             args.evidence_dir,
             POWERSHELL_EVIDENCE_FILES,
@@ -680,7 +753,7 @@ def main() -> int:
             head_sha=args.head_sha,
             platform_sha=args.platform_sha,
             workflow_attempt=args.workflow_attempt,
-            policy_digest=hashlib.sha256(b"pester-all-tests-v1\n").hexdigest(),
+            policy_digest=policy_digest,
         )
     else:
         verify_baseline_evidence(args.evidence_dir)

@@ -380,7 +380,7 @@ def test_generic_pre_v1_dependency_graph_remains_a_named_migration_blocker(
     assert "first-critical-consumer-python-manifest-v1-migration" in contract["x-merge-gate-v1"]["release_blockers"]
 
 
-def test_pester_profile_is_blocked_until_the_module_artifact_is_digest_bound(tmp_path: Path) -> None:
+def test_pester_profile_is_blocked_without_the_digest_bound_package(tmp_path: Path) -> None:
     """Catches a mutable PSGallery download entering an otherwise pinned runtime."""
     module = load_module(RUNTIME, "runtime_pester_network_boundary")
     target = tmp_path / "target"
@@ -393,7 +393,8 @@ def test_pester_profile_is_blocked_until_the_module_artifact_is_digest_bound(tmp
         module.powershell_runtime_plan(
             target=target,
             platform=platform,
-            evidence=tmp_path / "evidence",
+            storage=tmp_path / "storage",
+            package=None,
         )
 
 
@@ -1338,7 +1339,10 @@ def test_runtime_extracts_only_bounded_data(tmp_path: Path, monkeypatch: pytest.
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux mount lifecycle")
 @pytest.mark.parametrize("fail_second", [False, True])
-def test_bounded_workspace_unwinds_mounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_second: bool) -> None:
+@pytest.mark.parametrize("profile", ["python", "powershell"])
+def test_bounded_workspace_unwinds_mounts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_second: bool, profile: str
+) -> None:
     runtime = load_module(RUNTIME, "workspace_mounts")
     parent = tmp_path / "private"
     parent.mkdir()
@@ -1359,7 +1363,7 @@ def test_bounded_workspace_unwinds_mounts(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setattr(runtime, "_check_quota", check)
     monkeypatch.setattr(subprocess, "run", invoke)
     expected = subprocess.CalledProcessError if fail_second else RuntimeError
-    with pytest.raises(expected), runtime._bounded_workspace("python") as storage:
+    with pytest.raises(expected), runtime._bounded_workspace(profile) as storage:
         assert not fail_second and storage == parent
         raise RuntimeError("interrupted")
     assert order == [("mount", "target-site"), ("mount", "runtime-output")] + (
