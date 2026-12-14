@@ -272,8 +272,18 @@ protected-base commit contains `.deepsource.toml`. The immutable platform
 publisher polls commit statuses and check runs for the exact PR head, pins the
 native DeepSource App/status identities, and requires a distinct status for
 each enabled analyzer (Python, Docker, Secrets or Test coverage) and each
-configured Python dependency file. Unknown enabled analyzers, duplicate
+configured Python dependency file. Declare `dependency_file_paths` directly
+on the [Python analyzer](https://docs.deepsource.com/docs/platform/reference/core-analyzers).
+The parser also accepts the existing nested metadata form. Declaring both
+or setting paths on another enabled analyzer blocks evaluation.
+Unknown enabled analyzers, duplicate
 names, ambiguous dependency basenames and empty active policies fail closed.
+Each active status must link to the exact repository and commit in GitHub
+and to a distinct analyzer or dependency report in one DeepSource run.
+Repeated updates to the same report use the newest status ID. Multiple
+run IDs in the active history block evaluation, even on a retry of the
+same commit. Status order alone cannot establish which run superseded
+another. Verify provider run ownership and retry behavior before adoption.
 The publisher also requires the unique newest App-owned `DeepSource analysis` check
 and includes a digest of that evidence in the published check. Missing,
 pending, duplicated, malformed, failed, timed-out, or unavailable analysis
