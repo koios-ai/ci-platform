@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
+import subprocess
 from pathlib import Path
 from types import ModuleType
 
@@ -55,6 +57,60 @@ def write_security_platform(platform: Path) -> None:
         }
     }
     (platform / "contract" / "v1.json").write_text(json.dumps(contract), encoding="utf-8")
+
+
+def test_node_plan_runs_isolated_validator_from_platform(tmp_path: Path) -> None:
+    """Run the exact planned command from a candidate checkout with an independent protected policy."""
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.invalid", *args],
+            cwd=tmp_path,
+            env=env,
+            text=True,
+            timeout=30,
+        ).strip()
+
+    git("init", "-q")
+    policy = tmp_path / ".github" / "ci-platform-node-test-policy.json"
+    policy.parent.mkdir()
+    policy.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "adapter": "node-test",
+                "test_files": ["tests/sample.test.mjs"],
+                "unexpected_skip_policy": "fail",
+            }
+        ),
+        encoding="utf-8",
+    )
+    sample = tmp_path / "tests" / "sample.test.mjs"
+    sample.parent.mkdir()
+    sample.write_text("// fixture", encoding="utf-8")
+    (tmp_path / "package.json").write_text('{"packageManager":"npm@10.9.2"}', encoding="utf-8")
+    (tmp_path / "package-lock.json").write_text('{"lockfileVersion":3,"packages":{"":{}}}', encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "protected test manifest")
+    base = git("rev-parse", "HEAD")
+    policy.write_text("{}", encoding="utf-8")
+    (tmp_path / "verify_runtime_evidence.py").write_text('raise RuntimeError("candidate module")', encoding="utf-8")
+    env["PYTHONPATH"] = str(tmp_path)
+    commands = load_runner().plan("node", tmp_path, platform_root=ROOT, base_sha=base)
+    assert len(commands) == 1 and "-I" in commands[0]
+
+    def invoke() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            commands[0], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30, check=False
+        )
+
+    accepted = invoke()
+    assert accepted.returncode == 0, accepted.stderr
+    sample.unlink()
+    rejected = invoke()
+    assert rejected.returncode != 0
+    assert "declared Node test file is absent" in rejected.stderr
 
 
 def test_node_profile_requires_exactly_one_supported_lockfile_and_uses_its_manager(tmp_path: Path) -> None:
