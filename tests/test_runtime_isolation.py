@@ -1197,10 +1197,11 @@ def test_runtime_attestation_binds_payload_and_all_execution_provenance(tmp_path
         "head_sha": "b" * 40,
         "platform_sha": "c" * 40,
         "workflow_attempt": 3,
+        "workflow_identity": {"repository_id": "44", "run_id": "741", "event_name": "pull_request"},
         "policy_digest": "d" * 64,
     }
     attestation = {
-        "schema_version": 1,
+        "schema_version": 2,
         "status": "captured-after-target-exit",
         **context,
         "image_digest": "sha256:" + "e" * 64,
@@ -1209,10 +1210,23 @@ def test_runtime_attestation_binds_payload_and_all_execution_provenance(tmp_path
     (evidence / "runtime-attestation.json").write_text(json.dumps(attestation), encoding="utf-8")
     module.verify_attestation(evidence, {"proof.txt"}, **context)
 
-    candidate = dict(attestation)
-    candidate["head_sha"] = "f" * 40
-    (evidence / "runtime-attestation.json").write_text(json.dumps(candidate), encoding="utf-8")
-    with pytest.raises(ValueError, match="provenance"):
+    for change in (
+        {"head_sha": "f" * 40},
+        {"workflow_attempt": 3.0},
+        {"workflow_identity": {}},
+        {"workflow_identity": {**context["workflow_identity"], "run_id": 741}},
+        {"workflow_identity": {**context["workflow_identity"], "other": "1"}},
+        {"schema_version": 1},
+    ):
+        candidate = {**attestation, **change}
+        (evidence / "runtime-attestation.json").write_text(json.dumps(candidate), encoding="utf-8")
+        with pytest.raises(ValueError, match=r"provenance|capture status"):
+            module.verify_attestation(evidence, {"proof.txt"}, **context)
+
+    legacy = {**attestation, "schema_version": 1}
+    del legacy["workflow_identity"]
+    (evidence / "runtime-attestation.json").write_text(json.dumps(legacy), encoding="utf-8")
+    with pytest.raises(ValueError, match="schema"):
         module.verify_attestation(evidence, {"proof.txt"}, **context)
 
     (evidence / "runtime-attestation.json").write_text(json.dumps(attestation), encoding="utf-8")
@@ -1394,3 +1408,69 @@ def test_timeout_cleanup_targets_only_confirmed_container(
         runtime._run_plan([["docker", "run", "--rm", "image"]], tmp_path)
     assert calls[1:] == ([["docker", "container", "rm", "--force", identifier]] if valid else [])
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    [
+        ("GITHUB_RUN_ID", "0"),
+        ("GITHUB_RUN_ID", "+7"),
+        ("GITHUB_RUN_ID", "7\n"),
+        ("GITHUB_REPOSITORY_ID", "044"),
+        ("GITHUB_REPOSITORY_ID", "1" * 21),
+        ("GITHUB_RUN_ATTEMPT", "01"),
+        ("GITHUB_RUN_ATTEMPT", "2"),
+        ("GITHUB_EVENT_NAME", "pull_request_target"),
+        ("GITHUB_EVENT_NAME", "workflow_dispatch"),
+    ],
+)
+def test_runtime_identity_requires_complete_runner_fields(field: str, invalid: str) -> None:
+    module = load_module(VERIFY, "runtime_identity_verifier")
+    env = {
+        "GITHUB_RUN_ID": "7",
+        "GITHUB_REPOSITORY_ID": "44",
+        "GITHUB_EVENT_NAME": "pull_request",
+        "GITHUB_RUN_ATTEMPT": "1",
+    }
+    assert module.read_workflow_identity(env, 1) == {"repository_id": "44", "run_id": "7", "event_name": "pull_request"}
+    with pytest.raises(ValueError):
+        module.read_workflow_identity({**env, field: invalid}, 1)
+    del env[field]
+    with pytest.raises(ValueError):
+        module.read_workflow_identity(env, 1)
+
+
+@pytest.mark.parametrize("profile", ["baseline", "node", "powershell", "python", "critical-ml"])
+def test_profile_attestation_separates_runs_and_checks_fixed_images(tmp_path: Path, profile: str) -> None:
+    runner = load_module(RUNTIME, "attestation_runner")
+    verifier = load_module(VERIFY, "attestation_verifier")
+    identity = {"repository_id": "44", "run_id": "741", "event_name": "push"}
+    context = {
+        "profile": profile,
+        "base_sha": "a" * 40,
+        "head_sha": "b" * 40,
+        "platform_sha": "c" * 40,
+        "workflow_attempt": 1,
+        "workflow_identity": identity,
+        "policy_digest": "d" * 64,
+    }
+    fixed = {
+        "node": runner._image_digest(runner.NODE_RUNTIME_IMAGE),
+        "powershell": runner._image_digest(runner.POWERSHELL_RUNTIME_IMAGE),
+        "baseline": "sha256:" + hashlib.sha256(b"no-runtime-image\n").hexdigest(),
+    }
+    evidence = tmp_path / "output"
+    (tmp_path / "proof.txt").write_bytes(b"proof")
+    payload = {"proof.txt"}
+    image = fixed.get(profile, "sha256:" + "e" * 64)
+    runner._promote(scratch=tmp_path, evidence=evidence, payload_files=payload, image_digest=image, **context)
+    verifier.verify_attestation(evidence, payload, **context)
+    for field, value in (("run_id", "742"), ("repository_id", "45"), ("event_name", "schedule")):
+        changed = {**context, "workflow_identity": {**identity, field: value}}
+        with pytest.raises(ValueError, match="provenance"):
+            verifier.verify_attestation(evidence, payload, **changed)
+    path = evidence / "runtime-attestation.json"
+    changed_image = "sha256:" + "0" * 64 if profile in fixed else "unresolved"
+    path.write_text(json.dumps({**json.loads(path.read_bytes()), "image_digest": changed_image}), encoding="utf-8")
+    with pytest.raises(ValueError, match="image"):
+        verifier.verify_attestation(evidence, payload, **context)

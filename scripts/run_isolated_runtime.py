@@ -1442,6 +1442,7 @@ def _promote(
     head_sha: str,
     platform_sha: str,
     workflow_attempt: int,
+    workflow_identity: Mapping[str, str],
     image_digest: str,
     policy_digest: str,
 ) -> None:
@@ -1455,13 +1456,14 @@ def _promote(
         relative: hashlib.sha256((evidence / relative).read_bytes()).hexdigest() for relative in sorted(payload_files)
     }
     attestation = {
-        "schema_version": 1,
+        "schema_version": 2,
         "status": "captured-after-target-exit",
         "profile": profile,
         "base_sha": base_sha,
         "head_sha": head_sha,
         "platform_sha": platform_sha,
         "workflow_attempt": workflow_attempt,
+        "workflow_identity": workflow_identity,
         "image_digest": image_digest,
         "policy_digest": policy_digest,
         "evidence_sha256": hashes,
@@ -1499,6 +1501,7 @@ def execute(
     if target_head != head_sha or platform_head != platform_sha:
         raise ValueError("runtime checkout provenance does not match the requested target/platform SHA")
     verifier = _verifier_module()
+    identity = verifier.read_workflow_identity(os.environ, workflow_attempt)
     if profile in {"python", "critical-ml"}:
         protected_base_manifest = _stage_python_protected_base_manifest(
             target,
@@ -1529,6 +1532,7 @@ def execute(
             head_sha=head_sha,
             platform_sha=platform_sha,
             workflow_attempt=workflow_attempt,
+            workflow_identity=identity,
             image_digest=_image_digest(PYTHON_RUNTIME_IMAGE),
             policy_digest=policy_digest,
         )
@@ -1555,6 +1559,7 @@ def execute(
             head_sha=head_sha,
             platform_sha=platform_sha,
             workflow_attempt=workflow_attempt,
+            workflow_identity=identity,
             image_digest=_image_digest(NODE_RUNTIME_IMAGE),
             policy_digest=_canonical_digest(policy),
         )
@@ -1577,6 +1582,7 @@ def execute(
             head_sha=head_sha,
             platform_sha=platform_sha,
             workflow_attempt=workflow_attempt,
+            workflow_identity=identity,
             image_digest=_image_digest(POWERSHELL_RUNTIME_IMAGE),
             policy_digest=policy_digest,
         )
@@ -1594,6 +1600,7 @@ def execute(
             head_sha=head_sha,
             platform_sha=platform_sha,
             workflow_attempt=workflow_attempt,
+            workflow_identity=identity,
             image_digest="sha256:" + hashlib.sha256(b"no-runtime-image\n").hexdigest(),
             policy_digest=hashlib.sha256(b"baseline-runtime-not-applicable-v1\n").hexdigest(),
         )

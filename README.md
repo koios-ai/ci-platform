@@ -395,6 +395,16 @@ standard streams are discarded by the host. These checks detect inconsistent
 records, but the candidate still controls the scratch files. These runs remain
 diagnostic until the trusted supervisor and bounded-output blockers are closed.
 
+The capture and verification jobs independently read the repository ID,
+event name, workflow run ID and attempt from the runner. Runtime attestation
+schema 2 binds those fields for every profile. Discard earlier bundles and
+capture fresh evidence in the same run and attempt as verification. The
+verifier checks the exact pinned image digest for Node and PowerShell and
+the no-image marker for baseline. Python and critical ML build an image
+locally, so its reported image ID is checked for format only. Those builds
+still need independent provenance. A matching record alone cannot prove
+which image executed or authorize a merge.
+
 The active npm runtime admits only the supported package-lock v3 subset: every
 non-root package must use an official registry tarball and one canonical
 SHA-512 SRI, and unknown/source-bearing lock fields fail closed. The supported
@@ -555,7 +565,7 @@ An independent authority must verify the assigned profile and supported pin.
 
 Deterministic and security jobs run independently after binding. The isolated
 runtime requires both and uploads one short-lived artifact. A fresh job
-checks the matching attempt and evaluates applicable coverage. No step reads
+checks the repository, event, run and attempt before evaluating coverage. No step reads
 PR labels, contacts a review provider or publishes a required check. The
 summary reports the individual job outcomes and deliberately fails until
 supervisor integrity, hosted delivery, failure notification and recovery
