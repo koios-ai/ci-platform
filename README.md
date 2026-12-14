@@ -99,12 +99,15 @@ and zero unexpected profile workflows before release.
 `scripts/merge_gate_policy.py` validates the closed profile/path pair and
 immutable `workflow_ref`, exact base/head SHA, profile-scoped multipush
 cancellation, draft and merge-group behavior, provider states, and explicit
-required/not-applicable lanes. If the author or sender identifies Dependabot,
-the policy blocks admission and returns no provider results. Only an exact
-match for both identities can produce a diagnostic digest. The digest binds
-the event, repository ID and name on both sides, PR number, base and head
-SHAs, and the complete dependency-only path set. A maintainer-triggered
-event on a bot PR remains blocked without a digest.
+required/not-applicable lanes. If the author, sender or run
+identity indicates Dependabot, the policy blocks admission and returns no
+provider results. A diagnostic digest requires the exact bot author and
+sender, matching original and triggering actors, repository and PR ref,
+and a checkout at the PR head. A maintainer rerun gets no digest.
+The digest binds the event action, pinned workflow, run ID and attempt,
+actors, repository ID and name on both sides, PR number, base and head
+SHAs, and the complete dependency-only path set. Changes to Dependabot
+configuration or workflows are outside that set.
 The NUL-delimited Git diff
 includes deletions and both sides of renames/copies, so moving or deleting
 non-dependency code cannot disappear from that scope proof.
