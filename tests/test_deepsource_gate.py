@@ -57,6 +57,8 @@ def status(
     target_url: str | None = None,
 ) -> dict[str, Any]:
     suffix = {
+        "DeepSource: Python": "python/",
+        "DeepSource: Docker": "docker/",
         "DeepSource: Secrets": "secrets/",
         "DeepSource: requirements-core-next.txt": "sca/core/",
         "DeepSource: requirements-compat-ag.txt": "sca/compat/",
@@ -66,6 +68,7 @@ def status(
     return {
         "id": identifier,
         "context": context,
+        "url": f"https://api.github.com/repos/{REPOSITORY}/statuses/{HEAD_SHA}",
         "state": state,
         "creator": BOT if creator is None else creator,
         "target_url": (
@@ -425,3 +428,146 @@ def test_deepsource_config_parser_is_closed_and_fail_closed() -> None:
             module.parse_deepsource_policy(CONFIG.replace(b"version = 1", replacement), CONFIG_BLOB_SHA)
     with pytest.raises(ValueError):
         module.parse_deepsource_policy(CONFIG, "not-a-sha")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "changed-target",
+        "old-state",
+        "missing-url",
+        "head",
+        "repo",
+        "split",
+        "old-run",
+        "invalid-run",
+        "route",
+        "duplicate-sca",
+        "query",
+        "suffix",
+    ],
+)
+def test_deepsource_statuses_require_one_run_on_the_exact_commit(change: str) -> None:
+    module = load_publisher("publisher_deepsource_run")
+    policy = module.parse_deepsource_policy(CONFIG, CONFIG_BLOB_SHA)
+    rows = passing_statuses()
+    row = rows[0]
+    if change == "changed-target":
+        rows[-1]["target_url"] = rows[-1]["target_url"].replace("sca/core/", "sca/other/")
+    elif change == "old-state":
+        rows[-1]["state"] = "unknown"
+    elif change == "missing-url":
+        row.pop("url")
+    elif change == "head":
+        row["url"] = row["url"].replace(HEAD_SHA, "c" * 40)
+    elif change == "repo":
+        row["url"] = row["url"].replace(REPOSITORY, "other/example")
+    elif change in {"split", "old-run"}:
+        row = rows[-1] if change == "old-run" else row
+        row["target_url"] = row["target_url"].replace("000001/", "000002/")
+    elif change == "invalid-run":
+        for item in rows:
+            item["target_url"] = item["target_url"].replace("000001/", "bad/")
+    elif change == "route":
+        row["target_url"] = rows[1]["target_url"]
+    elif change == "duplicate-sca":
+        rows[4]["target_url"] = rows[3]["target_url"]
+    elif change == "query":
+        row["target_url"] += "?"
+    else:
+        row["target_url"] += "extra/"
+    result = module.evaluate_deepsource_signals(
+        policy, rows, [analysis_check()], repository=REPOSITORY, head_sha=HEAD_SHA
+    )
+    assert result.state == "failed"
+
+
+def test_repeated_delivery_in_one_run_is_order_independent() -> None:
+    module = load_publisher("publisher_deepsource_redelivery")
+    policy = module.parse_deepsource_policy(CONFIG, CONFIG_BLOB_SHA)
+    rows = passing_statuses()
+    rows.append(status("DeepSource: Secrets", "success", 301))
+
+    def evaluate() -> Any:
+        return module.evaluate_deepsource_signals(
+            policy, rows, [analysis_check()], repository=REPOSITORY, head_sha=HEAD_SHA
+        )
+
+    initial = evaluate()
+    assert initial.passing
+    rows.reverse()
+    assert evaluate().evidence_digest == initial.evidence_digest
+    rows.append(status("DeepSource: Secrets", "pending", 302))
+    assert evaluate().state == "pending"
+
+
+def test_analyzer_level_dependency_paths_require_each_native_result() -> None:
+    module = load_publisher("publisher_deepsource_paths")
+    direct = CONFIG.replace(b"  [analyzers.meta]\n", b"").replace(
+        b'[[analyzers]]\nname = "test-coverage"',
+        b'[analyzers.meta]\nruntime_version = "3.x.x"\n[[analyzers]]\nname = "test-coverage"',
+    )
+    policy = module.parse_deepsource_policy(direct, CONFIG_BLOB_SHA)
+    assert policy.dependency_contexts == module.parse_deepsource_policy(CONFIG, CONFIG_BLOB_SHA).dependency_contexts
+    for context in policy.dependency_contexts:
+        rows = [item for item in passing_statuses() if item["context"] != context]
+        for state, expected in [(None, "pending"), ("failure", "failed"), ("success", "passed")]:
+            if state is not None:
+                rows.append(status(context, state, len(rows) + 300))
+            result = module.evaluate_deepsource_signals(
+                policy, rows, [analysis_check()], repository=REPOSITORY, head_sha=HEAD_SHA
+            )
+            assert result.state == expected
+
+
+@pytest.mark.parametrize(
+    ("declaration", "contexts"),
+    [(b"[]", set()), (b'["other.txt"]', {"DeepSource: other.txt"})],
+)
+def test_single_dependency_declaration(declaration: bytes, contexts: set[str]) -> None:
+    module = load_publisher("publisher_deepsource_single_path")
+    raw = b'version = 1\n[[analyzers]]\nname = "python"\ndependency_file_paths = ' + declaration
+    assert module.parse_deepsource_policy(raw, CONFIG_BLOB_SHA).dependency_contexts == contexts
+
+
+@pytest.mark.parametrize(
+    ("invalid", "reason"),
+    [
+        (
+            CONFIG.replace(b"[analyzers.meta]", b'dependency_file_paths = ["other.txt"]\n[analyzers.meta]'),
+            "multiple declarations",
+        ),
+        (b'version = 1\n[[analyzers]]\nname = "python"\ndependency_file_paths = "other.txt"\n', "must be a list"),
+        (
+            CONFIG.replace(b"  [analyzers.meta]\n", b"").replace(b"requirements-core-next.txt", b"../other.txt"),
+            "escapes",
+        ),
+        (CONFIG + b'\ndependency_file_paths = ["other.txt"]\n', "supported analyzer"),
+    ],
+)
+def test_dependency_declarations_cannot_be_ignored(invalid: bytes, reason: str) -> None:
+    module = load_publisher("publisher_deepsource_invalid_paths")
+    with pytest.raises(ValueError, match=reason):
+        module.parse_deepsource_policy(invalid, CONFIG_BLOB_SHA)
+
+
+def test_only_provider_updates_establish_run_history() -> None:
+    module = load_publisher("publisher_deepsource_status_history")
+    policy = module.parse_deepsource_policy(CONFIG, CONFIG_BLOB_SHA)
+    rows = passing_statuses()
+    other = status("DeepSource: Python", "success", 401, creator={**BOT, "id": 1})
+    other["target_url"] = other["target_url"].replace("000001/", "000002/")
+    rows.append(other)
+
+    def evaluate() -> Any:
+        return module.evaluate_deepsource_signals(
+            policy, rows, [analysis_check()], repository=REPOSITORY, head_sha=HEAD_SHA
+        )
+
+    assert evaluate().state == "failed"
+    rows.insert(0, status("DeepSource: Python", "pending", 402))
+    assert evaluate().state == "pending"
+    rows.append(status("DeepSource: Python", "success", 403))
+    assert evaluate().passing
+    other["creator"] = BOT
+    assert evaluate().state == "failed"

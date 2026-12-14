@@ -160,12 +160,17 @@ def parse_deepsource_policy(raw: bytes, config_blob_sha: str) -> DeepSourcePolic
         if name not in DEEPSOURCE_ANALYZERS:
             raise ValueError(f"DeepSource analyzer {index} has no trusted status mapping")
         required.add(DEEPSOURCE_ANALYZERS[name])
-        if name != "python":
-            continue
         meta = analyzer.get("meta", {})
         if not isinstance(meta, Mapping):
-            raise ValueError("DeepSource Python analyzer metadata is malformed")
-        paths = meta.get("dependency_file_paths", [])
+            raise ValueError(f"DeepSource analyzer {index} metadata is malformed")
+        key = "dependency_file_paths"
+        if key in analyzer and key in meta:
+            raise ValueError("DeepSource dependency paths have multiple declarations")
+        if name != "python":
+            if key in analyzer or key in meta:
+                raise ValueError("DeepSource dependency paths require a supported analyzer")
+            continue
+        paths = analyzer.get(key, meta.get(key, []))
         if not isinstance(paths, list):
             raise ValueError("DeepSource dependency_file_paths must be a list")
         for value in paths:
@@ -267,15 +272,19 @@ def _is_deepsource_ai_review(value: Any) -> bool:
     return provider.strip().casefold() == "deepsource" and " ".join(name.casefold().split()) == "ai review"
 
 
-def _trusted_status(item: Mapping[str, Any], repository: str) -> bool:
+def _deepsource_creator(item: Mapping[str, Any]) -> bool:
     creator = item.get("creator")
-    target_url = item.get("target_url")
     return (
         isinstance(creator, Mapping)
         and type(creator.get("id")) is int
         and all(creator.get(key) == value for key, value in DEEPSOURCE_STATUS_CREATOR.items())
-        and isinstance(target_url, str)
-        and _valid_deepsource_target(repository, target_url)
+    )
+
+
+def _trusted_status(item: Mapping[str, Any], repository: str) -> bool:
+    target_url = item.get("target_url")
+    return (
+        _deepsource_creator(item) and isinstance(target_url, str) and _valid_deepsource_target(repository, target_url)
     )
 
 
@@ -320,6 +329,32 @@ def _valid_deepsource_target(repository: str, target_url: str) -> bool:
     )
 
 
+def _status_run_target(
+    item: Mapping[str, Any], repository: str, head_sha: str, policy: DeepSourcePolicy
+) -> tuple[str, str] | None:
+    if item.get("url") != f"{API_URL}/repos/{repository}/statuses/{head_sha}" or not _trusted_status(item, repository):
+        return None
+    prefix = f"https://app.deepsource.com/gh/{repository}/run/"
+    target = item["target_url"]
+    if not target.startswith(prefix):
+        return None
+    run, _, route = target[len(prefix) :].partition("/")
+    if not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", run):
+        return None
+    context = item["context"]
+    if context in policy.dependency_contexts:
+        if not re.fullmatch(r"sca/[a-z0-9]{1,64}/", route):
+            return None
+    elif route != {
+        "DeepSource: Python": "python/",
+        "DeepSource: Docker": "docker/",
+        "DeepSource: Secrets": "secrets/",
+        "DeepSource: Test coverage": "coverage/",
+    }.get(context):
+        return None
+    return run, route
+
+
 def evaluate_deepsource_signals(
     policy: DeepSourcePolicy,
     statuses: Sequence[Mapping[str, Any]],
@@ -358,6 +393,9 @@ def evaluate_deepsource_signals(
         )
 
     seen_status_ids: set[int] = set()
+    runs: set[str] = set()
+    routes: dict[str, str] = {}
+    owners: dict[str, str] = {}
     newest: dict[str, Mapping[str, Any]] = {}
     malformed_details: list[str] = []
     for item in statuses:
@@ -379,10 +417,34 @@ def evaluate_deepsource_signals(
             malformed_details.append("duplicate DeepSource status ID")
             continue
         seen_status_ids.add(identifier)
+        if _is_ignored_deepsource_status(policy, context):
+            continue
         prior = newest.get(context)
         prior_id = prior.get("id") if isinstance(prior, Mapping) else None
         if not isinstance(prior_id, int) or identifier > prior_id:
             newest[context] = item
+        # Every writer can block the latest status. Only the provider
+        # can supply run history once a newer update supersedes that row.
+        if not _deepsource_creator(item):
+            continue
+        if state.lower() not in {"error", "failure", "pending", "success"}:
+            malformed_details.append(f"{context}: invalid provider state")
+            continue
+        target = _status_run_target(item, repository, head_sha, policy)
+        if target is None:
+            malformed_details.append(f"{context}: untrusted provider identity or report target")
+            continue
+        run, route = target
+        runs.add(run)
+        if routes.setdefault(context, route) != route or owners.setdefault(route, context) != context:
+            malformed_details.append("ambiguous DeepSource report target")
+            continue
+    if any(not _deepsource_creator(item) for item in newest.values()):
+        malformed_details.append("untrusted latest DeepSource status")
+    # Status IDs order updates within a context. They cannot establish
+    # which of several asynchronous provider runs owns the whole result.
+    if len(runs) > 1:
+        malformed_details.append("multiple DeepSource runs on one commit")
     if malformed_details:
         return _deepsource_evaluation(
             "failed",
@@ -390,27 +452,7 @@ def evaluate_deepsource_signals(
             details=malformed_details,
         )
 
-    selected: list[Mapping[str, Any]] = []
-    identity_failures: list[str] = []
-    for context, item in sorted(newest.items()):
-        state = str(item.get("state") or "").lower()
-        if _is_ignored_deepsource_status(policy, context):
-            continue
-        if not _trusted_status(item, repository):
-            identity_failures.append(f"{context}: untrusted provider identity")
-            continue
-        if state not in {"error", "failure", "pending", "success"}:
-            identity_failures.append(f"{context}: invalid provider state")
-            continue
-        selected.append(item)
-    if identity_failures:
-        return _deepsource_evaluation(
-            "failed",
-            policy=policy,
-            statuses=selected,
-            details=identity_failures,
-        )
-
+    selected = [newest[key] for key in sorted(newest)]
     observed = {str(item.get("context")) for item in selected}
     missing_contexts = sorted((policy.analyzer_contexts | policy.dependency_contexts) - observed)
 
