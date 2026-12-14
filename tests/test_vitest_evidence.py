@@ -94,6 +94,28 @@ def test_vitest_closed_policy(change: dict[str, Any]) -> None:
         verify.node_payload({**policy(), **change})
 
 
+def test_node_v1_preserves_case_distinct_linux_files() -> None:
+    legacy = {
+        "version": 1,
+        "adapter": "node-test",
+        "test_files": ["tests/Tool.mjs", "tests/tool.mjs"],
+        "unexpected_skip_policy": "fail",
+    }
+    assert verify.node_payload(legacy) == set(verify.NODE_EVIDENCE_FILES)
+    with pytest.raises(ValueError):
+        verify.node_payload({**legacy, "test_files": ["tests/tool.mjs"] * 2})
+    with pytest.raises(ValueError):
+        verify.node_payload({**policy(), "test_files": legacy["test_files"]})
+
+
+def test_vitest_discovery_and_reporting_controls() -> None:
+    runner = (ROOT / "scripts" / "run_node_test_policy.mjs").read_text(encoding="utf-8")
+    assert '"--dangerouslyIgnoreUnhandledErrors=false"' in runner
+    assert "...policy.test_files.map((file) => `--exclude=${file}`)" in runner
+    assert '"--reporter=json"' in runner and "`--outputFile=${report}`" in runner
+    assert "fs.readFileSync(report)" in runner and "stat.size > 10_000_000" in runner
+
+
 def test_vitest_exact_inventory_and_mixed_tooling(tmp_path: Path) -> None:
     protected = policy()
     raw = report()
@@ -209,5 +231,13 @@ def test_vitest_runner_release_and_integrity_checked_before_planning(
         else:
             plan, selected = runtime.node_runtime_plan(**args)
             assert selected == policy()
+            assert len(plan) == 5
+            assert "--network\0none" in "\0".join(plan[-2]) and "mkdirSync('.vite-temp')" in plan[-2][-1]
+            assert all("/.vite-temp:" not in "\0".join(step) for step in plan[:-1])
+            assert (
+                "/workspace/target/node_modules/.vite-temp:rw,noexec,nosuid,nodev,size=16777216,mode=0700,uid=65532,gid=65532"
+                in plan[-1]
+            )
+            assert any(arg.endswith("dst=/workspace/target/node_modules,readonly") for arg in plan[-1])
             assert "--network\0none" in "\0".join(plan[-1])
             assert "/opt/ci-platform/scripts/run_node_test_policy.mjs" in plan[-1]

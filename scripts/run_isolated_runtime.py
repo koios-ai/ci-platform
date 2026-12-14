@@ -121,6 +121,7 @@ def container_command(
     workdir: str = "/workspace/target",
     entrypoint: str | None = None,
     environment: Mapping[str, str] | None = None,
+    vitest_scratch: bool = False,
 ) -> list[str]:
     """Build one shell-free Docker command with the fixed runtime boundary."""
     if network not in {"bridge", "none"}:
@@ -155,6 +156,20 @@ def container_command(
         "--env",
         "HOME=/tmp",
     ]
+    if vitest_scratch:
+        if (
+            network != "none"
+            or not dependencies_read_only
+            or dependencies_destination != "/workspace/target/node_modules"
+        ):
+            raise ValueError("Vitest scratch requires an offline test with read-only dependencies")
+        command.extend(
+            (
+                "--tmpfs",
+                "/workspace/target/node_modules/.vite-temp:"
+                "rw,noexec,nosuid,nodev,size=16777216,mode=0700,uid=65532,gid=65532",
+            )
+        )
     if target is not None:
         command.extend(("--mount", _mount(target, "/workspace/target", readonly=True)))
     if dependencies is not None:
@@ -1244,7 +1259,25 @@ def node_runtime_plan(
         },
     )
     node_modules = build_root / "node_modules"
+    steps = [manager_verification, dependency, audit]
+    vitest = policy.get("adapter") == "vitest"
+    if vitest:
+        # Docker cannot create a nested tmpfs mount point under a read-only bind.
+        # Prepare an empty directory in the isolated install, rejecting existing entries.
+        steps.append(
+            container_command(
+                image=NODE_RUNTIME_IMAGE,
+                target=None,
+                evidence=None,
+                dependencies=node_modules,
+                dependencies_read_only=False,
+                network="none",
+                workdir="/workspace/dependencies",
+                arguments=["node", "-e", "require('node:fs').mkdirSync('.vite-temp')"],
+            )
+        )
     test = container_command(
+        vitest_scratch=vitest,
         image=NODE_RUNTIME_IMAGE,
         target=target,
         evidence=runtime_output,
@@ -1262,7 +1295,7 @@ def node_runtime_plan(
             "/workspace/runtime-output",
         ],
     )
-    return [manager_verification, dependency, audit, test], policy
+    return [*steps, test], policy
 
 
 def powershell_runtime_plan(

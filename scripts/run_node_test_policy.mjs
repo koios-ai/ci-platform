@@ -69,7 +69,7 @@ if (
 
 const allFiles = [...files, ...policy.test_files];
 if (allFiles.length === 0 || allFiles.length > 128 ||
-    new Set(allFiles.map((p) => p.toLowerCase())).size !== allFiles.length) {
+    (vitest && new Set(allFiles.map((p) => p.toLowerCase())).size !== allFiles.length)) {
   fail("invalid protected file inventory");
 }
 const root = "/workspace/target";
@@ -93,8 +93,11 @@ if (vitest) {
   }
   // Run discovery once. The independent Python verifier compares the exact result set
   // with the protected manifest, including unexpected files and minimum assertion counts.
+  const report = path.join(fs.mkdtempSync("/tmp/vitest-"), "report.json");
   const result = spawnSync(process.execPath, [
-    entry, "run", "--reporter=json", "--configLoader=runner", "--maxWorkers=2",
+    entry, "run", "--reporter=json", "--configLoader=bundle", "--maxWorkers=2",
+    `--outputFile=${report}`, "--dangerouslyIgnoreUnhandledErrors=false",
+    ...policy.test_files.map((file) => `--exclude=${file}`),
     "--no-cache", "--no-watch", "--passWithNoTests=false", "--allowOnly=false",
   ], {
     cwd: root,
@@ -102,10 +105,14 @@ if (vitest) {
     maxBuffer: 10_000_000,
     timeout: 1_800_000,
   });
-  if (result.error || result.status !== 0 || !result.stdout?.length) {
+  if (result.error || result.status !== 0 || !fs.existsSync(report)) {
     fail("Vitest did not return a successful report");
   }
-  fs.writeFileSync(path.join(output, "vitest-report.json"), result.stdout, {mode: 0o600, flag:"wx"});
+  const stat = fs.lstatSync(report);
+  if (!stat.isFile() || !stat.size || stat.size > 10_000_000 || fs.realpathSync(report) !== report) {
+    fail("invalid Vitest report file");
+  }
+  fs.writeFileSync(path.join(output, "vitest-report.json"), fs.readFileSync(report), {mode: 0o600, flag:"wx"});
   if (policy.test_files.length === 0) process.exit(0);
 }
 const perFile = {};

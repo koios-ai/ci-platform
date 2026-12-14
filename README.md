@@ -826,8 +826,13 @@ the separate Node files in sorted order or use an empty array for Vitest
 alone. The combined maximum is 128 files. Review inventory and count changes
 against the protected base. The runner checks the locked Vitest release and
 archive integrity before installation. It runs discovery once without
-network access, with two workers at most. The verifier compares the raw
-JSON file set and per-file results against the manifest. Extra or missing
+network access, with two workers at most. The bundle loader uses a 16 MiB
+temporary filesystem at `node_modules/.vite-temp`. A separate offline step
+creates the empty mount point and rejects pre-existing entries. The test
+keeps installed dependencies and project files read-only. The runner sends
+the JSON report to a dedicated temporary file, rejects unhandled errors and
+reserves the listed Node tooling files for the separate TAP run. The verifier
+compares the raw JSON file set and per-file results against the manifest. Extra or missing
 files, duplicate full test names within a file, skips, incomplete tests,
 snapshot drift and inconsistent totals block acceptance. Node tooling
 still requires its own summary and TAP checks. The attestation covers all

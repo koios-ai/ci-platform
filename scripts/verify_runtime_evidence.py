@@ -328,7 +328,8 @@ def validate_node_policy(value: Mapping[str, Any]) -> dict[str, Any]:
         not isinstance(files, list)
         or not 1 <= len(files) + len(vitest) <= 128
         or any(not _safe_test_path(path, vitest=False) for path in files)
-        or len({p.lower() for p in [*files, *vitest]}) != len(files) + len(vitest)
+        or len(set(files)) != len(files)
+        or (version == 2 and len({p.lower() for p in [*files, *vitest]}) != len(files) + len(vitest))
         or files != sorted(files)
     ):
         raise ValueError("Node test policy requires bounded explicit sorted test files")
