@@ -137,6 +137,8 @@ def test_python_runtime_plan_separates_networked_build_from_networkless_tests(tm
     audit = next(command for command in networked if "\0pip_audit\0" in "\0".join(command))
     assert "/workspace/target/requirements.txt" in dependency
     assert "/workspace/target/requirements.txt" in audit
+    assert "--require-hashes" not in dependency
+    assert "--disable-pip" not in audit
 
     typing = next(command for command in plan if "\0mypy\0" in "\0".join(command))
     test = plan[-1]
@@ -222,6 +224,103 @@ def test_python_manifest_preflight_matches_runtime(
     with pytest.raises(ValueError, match=error):
         runtime._stage_python_manifests(target, tmp_path / "stage")
     assert not (tmp_path / "stage").exists()
+
+
+_DIGEST = "--hash=sha256:" + "a" * 64
+_WHEEL = f"example==1.0 {_DIGEST}\n"
+
+
+@pytest.mark.parametrize("line_break", ["\n", "\r\n"])
+def test_wheel_lock_is_preserved_in_both_networked_steps(tmp_path: Path, line_break: str) -> None:
+    runner = load_module(PROFILE_RUNNER, "wheel_lock_preflight")
+    runtime = load_module(RUNTIME, "wheel_lock_runtime")
+    target = tmp_path / "target"
+    target.mkdir()
+    text = _WHEEL + f"other-package==1.2.0.post1 \\\n    {_DIGEST} \\\n    --hash=sha256:{'b' * 64}\n"
+    raw = text.replace("\n", line_break).encode("ascii")
+    (target / "requirements.txt").write_bytes(raw)
+    protected = tmp_path / "base.json"
+    protected.write_text("{}\n", encoding="utf-8")
+    (target / ".github").mkdir()
+    hooks = {key: ["tests/test_hook.py"] for key in ("leakage", "lineage", "model", "parity", "schema")}
+    (target / ".github" / "ci-platform-test-policy.json").write_text(
+        json.dumps({"critical_tests": hooks}), encoding="utf-8"
+    )
+    for profile in ("python", "critical-ml"):
+        assert runner.plan(profile, target, platform_root=ROOT, base_sha="a" * 40)
+    plan = runtime.python_runtime_plan(
+        storage=tmp_path,
+        target=target,
+        platform=ROOT,
+        evidence=tmp_path / "evidence",
+        protected_base_manifest=protected,
+        profile="python",
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+    )
+    assert (tmp_path / "python-manifests" / "requirements.txt").read_bytes() == raw
+    install = next(cmd for cmd in plan if "install" in cmd)
+    audit = next(cmd for cmd in plan if "pip_audit" in cmd)
+    for command in (install, audit):
+        assert "--require-hashes" in command
+        assert command[command.index("--requirement") + 1] == "/workspace/target/requirements.txt"
+    assert "--only-binary=:all:" in install
+    assert "--ignore-installed" in install
+    assert "--no-deps" not in install
+    assert "--strict" in audit
+    assert "--disable-pip" in audit
+
+    # Read the staged input with the pinned auditor, without a network request.
+    from pip_audit._dependency_source.requirement import RequirementSource
+
+    packages = RequirementSource(
+        [tmp_path / "python-manifests" / "requirements.txt"], require_hashes=True, disable_pip=True
+    ).collect()
+    assert {(item.name, str(item.version)) for item in packages} == {
+        ("example", "1.0"),
+        ("other-package", "1.2.0.post1"),
+    }
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "other==1\n",
+        f"other>=1 {_DIGEST}\n",
+        f"other==1..2 {_DIGEST}\n",
+        f"other==1 {_DIGEST[:-1]}\n",
+        f"example==2 {_DIGEST}\n",
+        f"other==1 {_DIGEST} {_DIGEST}\n",
+        f"other==1 {_DIGEST} --no-deps\n",
+        f"other==1; python_version < '3.12' {_DIGEST}\n",
+        f"other==1 \\\n    {_DIGEST} \\\n",
+        f"other==1 \\\n    {_DIGEST} \\\n    --find-links=local\n",
+        f"other==1 \\\n\n    {_DIGEST}\n",
+        f"other==1 \\\n    # {_DIGEST}\n",
+        f"other==1 \\\n    {_DIGEST}\v\n",
+        "-r pins.txt\n",
+    ],
+)
+def test_wheel_lock_rejects_mixed_or_ambiguous_input(tmp_path: Path, extra: str) -> None:
+    runner = load_module(PROFILE_RUNNER, "invalid_wheel_preflight")
+    runtime = load_module(RUNTIME, "invalid_wheel_runtime")
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "requirements.txt").write_bytes((_WHEEL + extra).encode("ascii"))
+    (target / "pins.txt").write_bytes(_WHEEL.encode("ascii"))
+    with pytest.raises(ValueError):
+        runner.plan("python", target, platform_root=ROOT)
+    with pytest.raises(ValueError):
+        runtime._stage_python_manifests(target, tmp_path / "stage")
+    assert not (tmp_path / "stage").exists()
+
+
+def test_wheel_lock_cannot_be_hidden_in_a_plain_include(tmp_path: Path) -> None:
+    runtime = load_module(RUNTIME, "nested_wheel_runtime")
+    (tmp_path / "requirements.txt").write_bytes(b"-r pins.txt\n")
+    (tmp_path / "pins.txt").write_bytes(_WHEEL.encode("ascii"))
+    with pytest.raises(ValueError):
+        runtime.read_python_manifests(tmp_path)
 
 
 def test_python_manifest_preflight_accepts_exact_limits_and_preserves_bytes(tmp_path: Path) -> None:
