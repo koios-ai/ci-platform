@@ -27,7 +27,8 @@ def digest(raw: bytes) -> str:
 
 def sources() -> dict[str, bytes]:
     root = ROOT / "templates/consumer"
-    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    # Other tests may import the evaluator and leave untracked bytecode beside it.
+    return {name: (root / name).read_bytes() for name in upgrade.FILES}
 
 
 def test_upgrade_and_rollback_bind_all_templates() -> None:
@@ -130,3 +131,9 @@ def test_git_objects_are_independent_of_checkout(tmp_path: Path, monkeypatch: py
     git("-c", "user.name=CI", "-c", "user.email=ci@example.invalid", "tag", "-a", "fixture", "-m", "fixture")
     with pytest.raises(ValueError):
         upgrade.read_templates(tmp_path, git("rev-parse", "fixture"))
+
+    (folder / "extra").write_bytes(b"unexpected")
+    git("add", "templates/consumer/extra")
+    git("-c", "user.name=CI", "-c", "user.email=ci@example.invalid", "commit", "-qm", "extra template")
+    with pytest.raises(ValueError, match="unexpected template tree entry"):
+        upgrade.read_templates(tmp_path, git("rev-parse", "HEAD"))
