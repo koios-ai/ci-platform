@@ -59,7 +59,8 @@ def write_security_platform(platform: Path) -> None:
     (platform / "contract" / "v1.json").write_text(json.dumps(contract), encoding="utf-8")
 
 
-def test_node_plan_runs_isolated_validator_from_platform(tmp_path: Path) -> None:
+@pytest.mark.parametrize("with_vitest", [False, True])
+def test_node_plan_runs_isolated_validator_from_platform(tmp_path: Path, with_vitest: bool) -> None:
     """Run the exact planned command from a candidate checkout with an independent protected policy."""
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
 
@@ -78,9 +79,10 @@ def test_node_plan_runs_isolated_validator_from_platform(tmp_path: Path) -> None
     policy.write_text(
         json.dumps(
             {
-                "version": 1,
-                "adapter": "node-test",
+                "version": 2 if with_vitest else 1,
+                "adapter": "vitest" if with_vitest else "node-test",
                 "test_files": ["tests/sample.test.mjs"],
+                **({"vitest_files": {"tests/component.test.tsx": 1}} if with_vitest else {}),
                 "unexpected_skip_policy": "fail",
             }
         ),
@@ -89,6 +91,9 @@ def test_node_plan_runs_isolated_validator_from_platform(tmp_path: Path) -> None
     sample = tmp_path / "tests" / "sample.test.mjs"
     sample.parent.mkdir()
     sample.write_text("// fixture", encoding="utf-8")
+    if with_vitest:
+        sample = tmp_path / "tests" / "component.test.tsx"
+        sample.write_text("// component fixture", encoding="utf-8")
     (tmp_path / "package.json").write_text('{"packageManager":"npm@10.9.2"}', encoding="utf-8")
     (tmp_path / "package-lock.json").write_text('{"lockfileVersion":3,"packages":{"":{}}}', encoding="utf-8")
     git("add", ".")

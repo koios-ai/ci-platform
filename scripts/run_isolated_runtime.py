@@ -1160,6 +1160,20 @@ def _npm_manager_verification() -> list[str]:
     return ["node", "-e", script]
 
 
+VITEST_VERSION = "4.1.12"
+VITEST_INTEGRITY = "sha512-5eWdz2yb3ajxWF3C8C4TjkXl7FGm3n2E/VlazALrQHzK7nYMSGFnCZto0bbPNl77AwkOZVLk0YnBAejUu0NiWA=="
+
+
+def _check_vitest_pin(root: pathlib.Path) -> None:
+    # Called only after closed v3 validation, including exact tarball URL and package identity.
+    lock = json.loads(
+        _regular_target_file(root, "package-lock.json").read_bytes(), object_pairs_hook=_object_without_duplicates
+    )
+    package = lock["packages"].get("node_modules/vitest", {})
+    if package.get("version") != VITEST_VERSION or package.get("integrity") != VITEST_INTEGRITY:
+        raise ValueError("Vitest does not match the platform release and integrity pin")
+
+
 def node_runtime_plan(
     *,
     storage: pathlib.Path,
@@ -1180,6 +1194,8 @@ def node_runtime_plan(
     if _node_configuration(build_root) != (manager, lock):
         raise ValueError("Node staged manager does not match the selected lockfile")
     _validate_node_lock(build_root, lock)
+    if policy.get("adapter") == "vitest":
+        _check_vitest_pin(build_root)
     runtime_output = _prepare_writable(storage / "runtime-output" / "data")
     policy_root = evidence.parent / "protected-policy"
     _prepare_writable(policy_root)
@@ -1431,12 +1447,13 @@ def execute(
                 base_sha=base_sha,
             )
             _run_plan(plan, storage)
-            _extract_payload(storage / "runtime-output" / "data", scratch, verifier.NODE_EVIDENCE_FILES, verifier)
+            node_files = verifier.node_payload(policy)
+            _extract_payload(storage / "runtime-output" / "data", scratch, node_files, verifier)
         verifier.verify_node_evidence(scratch, policy)
         _promote(
             scratch=scratch,
             evidence=evidence,
-            payload_files=verifier.NODE_EVIDENCE_FILES,
+            payload_files=node_files,
             profile=profile,
             base_sha=base_sha,
             head_sha=head_sha,

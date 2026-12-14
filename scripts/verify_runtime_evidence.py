@@ -19,6 +19,7 @@ from typing import Any
 MAX_FILE_BYTES = 10_000_000
 MAX_BUNDLE_BYTES = 25_000_000
 FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
+SAFE_VITEST_PATH = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.(?:test|spec)\.[cm]?[jt]sx?$")
 SAFE_NODE_PATH = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.(?:cjs|js|mjs)$")
 PYTHON_EVIDENCE_FILES = {
     "coverage.json",
@@ -290,28 +291,56 @@ def verify_python_evidence(
     return digest
 
 
+def _safe_test_path(path: Any, *, vitest: bool) -> bool:
+    pattern = SAFE_VITEST_PATH if vitest else SAFE_NODE_PATH
+    return (
+        isinstance(path, str)
+        and len(path) <= 512
+        and bool(pattern.fullmatch(path))
+        and all(part not in {".", "..", "node_modules"} for part in path.split("/"))
+    )
+
+
 def validate_node_policy(value: Mapping[str, Any]) -> dict[str, Any]:
     expected = {"adapter", "test_files", "unexpected_skip_policy", "version"}
-    if set(value) != expected or value.get("version") != 1 or value.get("adapter") != "node-test":
+    version = value.get("version")
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError("Node test policy version is unsupported")
+    if version == 2:
+        expected.add("vitest_files")
+    if set(value) != expected or value.get("adapter") != ("vitest" if version == 2 else "node-test"):
         raise ValueError("Node test policy has an open or unsupported schema")
     if value.get("unexpected_skip_policy") != "fail":
         raise ValueError("Node test policy must fail unexpected skips")
+    vitest = value.get("vitest_files", {})
+    if (
+        not isinstance(vitest, dict)
+        or (version == 2 and not vitest)
+        or len(vitest) > 128
+        or any(
+            not _safe_test_path(path, vitest=True) or type(count) is not int or not 1 <= count <= 100_000
+            for path, count in vitest.items()
+        )
+    ):
+        raise ValueError("invalid Vitest file inventory or assertion minimum")
     files = value.get("test_files")
     if (
         not isinstance(files, list)
-        or not files
-        or len(files) > 128
-        or len(set(files)) != len(files)
+        or not 1 <= len(files) + len(vitest) <= 128
+        or any(not _safe_test_path(path, vitest=False) for path in files)
+        or len({p.lower() for p in [*files, *vitest]}) != len(files) + len(vitest)
         or files != sorted(files)
-        or any(not isinstance(path, str) or not SAFE_NODE_PATH.fullmatch(path) for path in files)
     ):
         raise ValueError("Node test policy requires bounded explicit sorted test files")
-    return {
-        "version": 1,
-        "adapter": "node-test",
-        "test_files": list(files),
-        "unexpected_skip_policy": "fail",
-    }
+    return dict(value)
+
+
+def node_payload(policy: Mapping[str, Any]) -> set[str]:
+    verified = validate_node_policy(policy)
+    files = set(NODE_EVIDENCE_FILES) if verified["test_files"] else set()
+    if verified["version"] == 2:
+        files.add("vitest-report.json")
+    return files
 
 
 def load_node_policy_from_base(root: pathlib.Path, base_sha: str) -> dict[str, Any]:
@@ -331,7 +360,7 @@ def load_node_policy_from_base(root: pathlib.Path, base_sha: str) -> dict[str, A
         raise ValueError("protected-base Node test policy root is invalid")
     policy = validate_node_policy(value)
     missing: list[str] = []
-    for relative in policy["test_files"]:
+    for relative in [*policy["test_files"], *policy.get("vitest_files", {})]:
         path = root / pathlib.PurePosixPath(relative)
         try:
             metadata = path.lstat()
@@ -339,7 +368,7 @@ def load_node_policy_from_base(root: pathlib.Path, base_sha: str) -> dict[str, A
             missing.append(relative)
             continue
         resolved = path.resolve(strict=True)
-        if path.is_symlink() or not stat.S_ISREG(metadata.st_mode) or root not in resolved.parents:
+        if path != resolved or path.is_symlink() or not stat.S_ISREG(metadata.st_mode) or root not in resolved.parents:
             missing.append(relative)
     if missing:
         raise ValueError(f"declared Node test file is absent or non-regular at the candidate head: {missing}")
@@ -364,9 +393,85 @@ def _node_counts(value: Any, label: str) -> dict[str, int]:
     return counts
 
 
+def _verify_vitest(report: Mapping[str, Any], manifest: Mapping[str, int]) -> None:
+    """Compare native JSON to the protected inventory and recompute totals from assertions."""
+    results = report.get("testResults")
+    if report.get("success") is not True or not isinstance(results, list) or len(results) != len(manifest):
+        raise ValueError("Vitest did not return every protected test file")
+    expected = {"/workspace/target/" + path: minimum for path, minimum in manifest.items()}
+    total = 0
+    for result in results:
+        if not isinstance(result, dict) or result.get("status") != "passed" or result.get("message") != "":
+            raise ValueError("Vitest file did not pass cleanly")
+        path = result.get("name")
+        if not isinstance(path, str) or path not in expected:
+            raise ValueError("unexpected or duplicate Vitest file")
+        assertions = result.get("assertionResults")
+        if not isinstance(assertions, list) or len(assertions) < expected.pop(path):
+            raise ValueError("Vitest assertion count below protected minimum")
+        identities: set[str] = set()
+        for assertion in assertions:
+            if (
+                not isinstance(assertion, dict)
+                or assertion.get("status") != "passed"
+                or assertion.get("failureMessages") != []
+                or not isinstance(assertion.get("fullName"), str)
+                or not assertion["fullName"].strip()
+                or assertion["fullName"] in identities
+            ):
+                raise ValueError("Vitest assertion was skipped, failed, duplicated or malformed")
+            identities.add(assertion["fullName"])
+        total += len(assertions)
+    suites = report.get("numTotalTestSuites")
+    if type(suites) is not int or suites < len(manifest):
+        raise ValueError("invalid Vitest suite count")
+    counts = {
+        "numPassedTestSuites": suites,
+        "numFailedTestSuites": 0,
+        "numPendingTestSuites": 0,
+        "numTotalTests": total,
+        "numPassedTests": total,
+        "numFailedTests": 0,
+        "numPendingTests": 0,
+        "numTodoTests": 0,
+    }
+    if any(type(report.get(k)) is not int or report[k] != n for k, n in counts.items()):
+        raise ValueError("Vitest totals differ from protected file results")
+    snapshot = report.get("snapshot")
+    if (
+        not isinstance(snapshot, dict)
+        or snapshot.get("failure") is not False
+        or snapshot.get("didUpdate") is not False
+        or snapshot.get("filesRemovedList") != []
+        or snapshot.get("uncheckedKeysByFile") != []
+        or type(snapshot.get("matched")) is not int
+        or type(snapshot.get("total")) is not int
+        or snapshot["matched"] < 0
+        or snapshot["matched"] != snapshot["total"]
+        or any(
+            type(snapshot.get(k)) is not int or snapshot[k] != 0
+            for k in (
+                "added",
+                "filesAdded",
+                "filesRemoved",
+                "filesUnmatched",
+                "filesUpdated",
+                "unchecked",
+                "unmatched",
+                "updated",
+            )
+        )
+    ):
+        raise ValueError("Vitest snapshot changes or omissions")
+
+
 def verify_node_evidence(evidence: pathlib.Path, policy: Mapping[str, Any]) -> None:
     policy = validate_node_policy(policy)
-    validate_bundle(evidence, NODE_EVIDENCE_FILES)
+    validate_bundle(evidence, node_payload(policy))
+    if policy["version"] == 2:
+        _verify_vitest(_json(evidence / "vitest-report.json"), policy["vitest_files"])
+        if not policy["test_files"]:
+            return
     summary = _json(evidence / "node-test-summary.json")
     expected = {"adapter", "per_file", "schema_version", "status", "test_files", "totals"}
     if (
@@ -552,7 +657,7 @@ def main() -> int:
         verify_node_evidence(args.evidence_dir, policy)
         verify_attestation(
             args.evidence_dir,
-            NODE_EVIDENCE_FILES,
+            node_payload(policy),
             profile=args.profile,
             base_sha=args.base_sha,
             head_sha=args.head_sha,
