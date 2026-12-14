@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
 import subprocess
 import sys
 import threading
@@ -169,10 +171,92 @@ def test_non_native_profiles_have_reachable_policy_valid_lanes(profile: str) -> 
         assert lanes["coverage_status"] == "required"
 
 
+def bot_context(profile: str = "node") -> dict:
+    context = pull_request_context(default_profile=profile)
+    context["checked_out_sha"] = HEAD_SHA
+    context["event"]["pull_request"]["user"] = dict(DEPENDABOT_USER)
+    context["event"]["sender"] = dict(DEPENDABOT_USER)
+    context["runtime"] = {
+        "GITHUB_ACTOR": DEPENDABOT_USER["login"],
+        "GITHUB_ACTOR_ID": str(DEPENDABOT_USER["id"]),
+        "GITHUB_TRIGGERING_ACTOR": DEPENDABOT_USER["login"],
+        "GITHUB_REPOSITORY": "koios-ai/example",
+        "GITHUB_REPOSITORY_ID": "123",
+        "GITHUB_REF": "refs/pull/17/merge",
+        "GITHUB_RUN_ID": "901",
+        "GITHUB_RUN_ATTEMPT": "1",
+    }
+    return context
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("GITHUB_ACTOR", "maintainer"),
+        ("GITHUB_ACTOR_ID", "01"),
+        ("GITHUB_TRIGGERING_ACTOR", "maintainer"),
+        ("GITHUB_REPOSITORY", "koios-ai/elsewhere"),
+        ("GITHUB_REPOSITORY_ID", "124"),
+        ("GITHUB_REF", "refs/pull/18/merge"),
+        ("GITHUB_RUN_ID", "0"),
+        ("GITHUB_RUN_ATTEMPT", "01"),
+        ("GITHUB_RUN_ATTEMPT", "2.0"),
+        ("GITHUB_RUN_ATTEMPT", 1),
+    ],
+)
+def test_bot_runtime_requires_complete_matching_fields(field: str, value: object) -> None:
+    module = load_policy()
+    context = bot_context()
+    for data in ({field: value}, {}):
+        context["runtime"].pop(field, None)
+        context["runtime"].update(data)
+        result = module.evaluate(context)
+        assert not result["admitted"] and not result["provider_results"]
+        assert result["blocker"] == "dependabot-identity-or-scope-unverified"
+        assert not result["dependabot_scope_digest"]
+
+
+@pytest.mark.parametrize("field", ["GITHUB_ACTOR", "GITHUB_ACTOR_ID", "GITHUB_TRIGGERING_ACTOR"])
+def test_bot_run_identity_cannot_fall_through_to_contributor_path(field: str) -> None:
+    context = pull_request_context()
+    context["runtime"] = {field: bot_context()["runtime"][field]}
+    result = load_policy().evaluate(context)
+    assert not result["admitted"] and not result["provider_results"]
+    assert result["blocker"] == "dependabot-identity-or-scope-unverified"
+
+
+def test_bot_digest_separates_events_attempts_and_platform_revisions() -> None:
+    module = load_policy()
+    context = bot_context()
+
+    def digest(data: dict) -> str:
+        result = module.evaluate(data)
+        assert result["blocker"] == "dependabot-no-secret-finalization"
+        assert not result["admitted"] and not result["provider_results"]
+        return result["dependabot_scope_digest"]
+
+    seen = {digest(context), digest(bot_context("python"))}
+    context["runtime"]["GITHUB_RUN_ATTEMPT"] = "2"
+    seen.add(digest(context))
+    context["runtime"]["GITHUB_RUN_ID"] = "902"
+    seen.add(digest(context))
+    context["event"]["action"] = "opened"
+    seen.add(digest(context))
+    context["workflow_sha"] = "d" * 40
+    context["workflow_ref"] = context["workflow_ref"].replace(PLATFORM_SHA, context["workflow_sha"])
+    seen.add(digest(context))
+    assert len(seen) == 6
+    context["event"]["action"] = "closed"
+    assert not module.evaluate(context)["dependabot_scope_digest"]
+    context["event"]["action"] = "synchronize"
+    context["changed_files"] = [".github/dependabot.yml"]
+    assert not module.evaluate(context)["dependabot_scope_digest"]
+
+
 def test_policy_dependabot_is_closed_without_secrets_or_synthetic_pass() -> None:
     """Catches dependency updates bypassing exact-head finalization through unavailable credentials."""
     module = load_policy()
-    context = pull_request_context()
+    context = bot_context()
     context["event"]["pull_request"]["user"] = {
         **DEPENDABOT_USER,
         "avatar_url": "https://avatars.githubusercontent.com/in/29110?v=4",
@@ -189,7 +273,7 @@ def test_policy_dependabot_is_closed_without_secrets_or_synthetic_pass() -> None
 def test_policy_dependabot_identity_and_scope_are_bound_to_exact_head() -> None:
     """Catches sender-only detection or dependency PRs carrying arbitrary source changes."""
     module = load_policy()
-    context = pull_request_context()
+    context = bot_context()
     context["event"]["pull_request"]["user"] = {**DEPENDABOT_USER, "html_url": "https://github.com/apps/dependabot"}
     context["event"]["sender"] = dict(DEPENDABOT_USER)
     context["changed_files"] = ["src/backdoor.py", "package-lock.json"]
@@ -233,6 +317,7 @@ def test_policy_dependabot_identity_and_scope_are_bound_to_exact_head() -> None:
         "base_name",
         "number",
         "missing_number",
+        "missing_checkout",
         "missing_repo",
         "repository_name",
         "alias",
@@ -244,7 +329,7 @@ def test_policy_dependabot_identity_and_scope_are_bound_to_exact_head() -> None:
 )
 def test_bot_scope_requires_consistent_event_and_paths(defect: str) -> None:
     module = load_policy()
-    context = pull_request_context()
+    context = bot_context()
     event = context["event"]
     pr = event["pull_request"]
     pr["user"] = dict(DEPENDABOT_USER)
@@ -263,6 +348,8 @@ def test_bot_scope_requires_consistent_event_and_paths(defect: str) -> None:
         pr["base"]["repo"]["full_name"] = "koios-ai/other"
     elif defect == "number":
         event["number"] += 1
+    elif defect == "missing_checkout":
+        del context["checked_out_sha"]
     elif defect == "missing_number":
         del event["number"]
     elif defect == "missing_repo":
@@ -288,7 +375,7 @@ def test_bot_scope_requires_consistent_event_and_paths(defect: str) -> None:
 
 def test_bot_digest_covers_both_revisions_repository_pull_and_paths() -> None:
     module = load_policy()
-    context = pull_request_context()
+    context = bot_context()
     event = context["event"]
     pr = event["pull_request"]
     pr["user"] = dict(DEPENDABOT_USER)
@@ -306,14 +393,16 @@ def test_bot_digest_covers_both_revisions_repository_pull_and_paths() -> None:
     assert digest() in seen
     pr["base"]["sha"] = "1" * 40
     seen.add(digest())
-    pr["head"]["sha"] = "2" * 40
+    context["checked_out_sha"] = pr["head"]["sha"] = "2" * 40
     seen.add(digest())
     event["number"] = pr["number"] = 22
+    context["runtime"]["GITHUB_REF"] = "refs/pull/22/merge"
     seen.add(digest())
     context["changed_files"].pop()
     seen.add(digest())
     for repo in [event["repository"], pr["base"]["repo"], pr["head"]["repo"]]:
         repo["id"] = 789
+    context["runtime"]["GITHUB_REPOSITORY_ID"] = "789"
     seen.add(digest())
     assert len(seen) == 6
 
@@ -532,7 +621,8 @@ def test_dependabot_changed_files_include_deletions_and_both_rename_paths(tmp_pa
         capture_output=True,
     )
     head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_path, text=True).strip()
-    context = pull_request_context()
+    context = bot_context()
+    context["checked_out_sha"] = head_sha
     pull_request = context["event"]["pull_request"]
     pull_request["base"]["sha"] = base_sha
     pull_request["head"]["sha"] = head_sha
@@ -544,8 +634,7 @@ def test_dependabot_changed_files_include_deletions_and_both_rename_paths(tmp_pa
         "src/deleted.py",
         "src/renamed.py",
     }
-    pull_request["user"] = DEPENDABOT_USER
-    context["event"]["sender"] = dict(DEPENDABOT_USER)
+    assert module.evaluate(context)["dependabot_scope_digest"]
     context["changed_files"] = changed_files
     assert module.evaluate(context)["blocker"] == "dependabot-identity-or-scope-unverified"
 
@@ -577,15 +666,15 @@ def test_dependabot_scope_includes_unchanged_source_of_a_copied_dependency_path(
         capture_output=True,
     )
     head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_path, text=True).strip()
-    context = pull_request_context()
+    context = bot_context()
+    context["checked_out_sha"] = head_sha
     pull_request = context["event"]["pull_request"]
     pull_request["base"]["sha"] = base_sha
     pull_request["head"]["sha"] = head_sha
     changed_files = module._changed_files(tmp_path, "pull_request", context["event"])
 
     assert changed_files == ["requirements.txt", "src/unchanged.py"]
-    pull_request["user"] = DEPENDABOT_USER
-    context["event"]["sender"] = dict(DEPENDABOT_USER)
+    assert module.evaluate(context)["dependabot_scope_digest"]
     context["changed_files"] = changed_files
     assert module.evaluate(context)["blocker"] == "dependabot-identity-or-scope-unverified"
 
@@ -614,3 +703,72 @@ def test_policy_rejects_main_and_schedule_events(event_name: str) -> None:
     module = load_policy()
     with pytest.raises(ValueError, match="event"):
         module.evaluate(pull_request_context(event_name=event_name))
+
+
+def test_bot_cli_binds_real_git_checkout_and_runner_identity(tmp_path: Path) -> None:
+    target = tmp_path / "target"
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.invalid", "-c", "commit.gpgsign=false", *args],
+            cwd=target,
+            text=True,
+        ).strip()
+
+    target.mkdir()
+    git("init", "-q", "--template=")
+    package = target / "package.json"
+    revisions = []
+    for version in (1, 2):
+        package.write_text(json.dumps({"version": f"{version}.0.0"}), encoding="utf-8")
+        git("add", "package.json")
+        git("commit", "-qm", "revision")
+        revisions.append(git("rev-parse", "HEAD"))
+    context = bot_context()
+    pr = context["event"]["pull_request"]
+    pr["base"]["sha"], pr["head"]["sha"] = revisions
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps(context["event"]), encoding="utf-8")
+    output = tmp_path / "output"
+
+    def run() -> dict[str, str]:
+        output.write_text("", encoding="utf-8")
+        subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(SCRIPT),
+                "--event-path",
+                str(event),
+                "--target-root",
+                str(target),
+                "--github-output",
+                str(output),
+                *[
+                    argument
+                    for field in (
+                        "event_name",
+                        "workflow_repository",
+                        "workflow_sha",
+                        "workflow_ref",
+                        "workflow_file_path",
+                        "default_profile",
+                    )
+                    for argument in ("--" + field.replace("_", "-"), context[field])
+                ],
+            ],
+            cwd=tmp_path,
+            env={**os.environ, **context["runtime"]},
+            check=True,
+            capture_output=True,
+        )
+        return dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+
+    original = run()
+    assert original["admitted"] == "false" and len(original["dependabot_scope_digest"]) == 64
+    context["runtime"]["GITHUB_TRIGGERING_ACTOR"] = "maintainer"
+    assert run()["dependabot_scope_digest"] == ""
+    context["runtime"]["GITHUB_TRIGGERING_ACTOR"] = DEPENDABOT_USER["login"]
+    git("switch", "--detach", "-q", revisions[0])
+    assert run()["dependabot_scope_digest"] == ""

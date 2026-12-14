@@ -38,7 +38,6 @@ DEPENDABOT_USER = {
 }
 DEPENDENCY_FILE = re.compile(
     r"^(?:"
-    r"\.github/dependabot\.ya?ml|"
     r"package(?:-lock)?\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|"
     r"pyproject\.toml|poetry\.lock|uv\.lock|Pipfile(?:\.lock)?|pdm\.lock|"
     r"(?:requirements|constraints)(?:[-_.][A-Za-z0-9_.-]+)?\.txt|"
@@ -118,8 +117,17 @@ def _exact_dependabot(identity: Any) -> bool:
     )
 
 
-def _dependabot_scope(event: dict[str, Any], changed_files: Any) -> str | None:
+def _bot_run(runtime: dict[str, Any]) -> bool:
+    return any(
+        isinstance(value, str) and value.casefold() == DEPENDABOT_USER["login"]
+        for value in (runtime.get("GITHUB_ACTOR"), runtime.get("GITHUB_TRIGGERING_ACTOR"))
+    ) or runtime.get("GITHUB_ACTOR_ID") == str(DEPENDABOT_USER["id"])
+
+
+def _dependabot_scope(context: dict[str, Any], runtime: dict[str, Any]) -> str | None:
     """Describe an exact dependency change for diagnostics only. Never grant admission."""
+    event = context["event"]
+    changed_files = context.get("changed_files")
     pull = event["pull_request"]
     repository = event["repository"]
     name = repository.get("full_name")
@@ -133,6 +141,22 @@ def _dependabot_scope(event: dict[str, Any], changed_files: Any) -> str | None:
         or name.split("/")[1] in {".", ".."}
     ):
         return None
+    if (
+        event.get("action") not in ("opened", "synchronize", "reopened")
+        or pull.get("draft") is not False
+        or context.get("checked_out_sha") != pull["head"]["sha"]
+        or runtime.get("GITHUB_ACTOR") != DEPENDABOT_USER["login"]
+        or runtime.get("GITHUB_ACTOR_ID") != str(DEPENDABOT_USER["id"])
+        or runtime.get("GITHUB_TRIGGERING_ACTOR") != DEPENDABOT_USER["login"]
+        or runtime.get("GITHUB_REPOSITORY") != name
+        or runtime.get("GITHUB_REPOSITORY_ID") != str(repository["id"])
+        or runtime.get("GITHUB_REF") != f"refs/pull/{pull['number']}/merge"
+    ):
+        return None
+    for field in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"):
+        value = runtime.get(field)
+        if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", value):
+            return None
     for side in ("base", "head"):
         repo = pull[side].get("repo")
         if (
@@ -157,6 +181,13 @@ def _dependabot_scope(event: dict[str, Any], changed_files: Any) -> str | None:
     payload = json.dumps(
         {
             "event_name": "pull_request",
+            "action": event["action"],
+            "workflow_ref": context["workflow_ref"],
+            "run_id": runtime["GITHUB_RUN_ID"],
+            "run_attempt": runtime["GITHUB_RUN_ATTEMPT"],
+            "actor": runtime["GITHUB_ACTOR"],
+            "actor_id": runtime["GITHUB_ACTOR_ID"],
+            "triggering_actor": runtime["GITHUB_TRIGGERING_ACTOR"],
             "author": DEPENDABOT_USER,
             "sender": DEPENDABOT_USER,
             "repository_id": repository["id"],
@@ -245,8 +276,9 @@ def evaluate(context: dict[str, Any]) -> dict[str, Any]:
         result["blocker"] = "draft-to-ready-hosted-rerun-canary"
         return result
 
-    if _mentions_dependabot(pull_request.get("user")) or _mentions_dependabot(event.get("sender")):
-        digest = _dependabot_scope(event, context.get("changed_files"))
+    runtime = _mapping(context.get("runtime", {}), "runtime")
+    if _mentions_dependabot(pull_request.get("user")) or _mentions_dependabot(event.get("sender")) or _bot_run(runtime):
+        digest = _dependabot_scope(context, runtime)
         if digest is None:
             result["blocker"] = "dependabot-identity-or-scope-unverified"
             return result
@@ -444,6 +476,19 @@ def main() -> int:
     event = json.loads(args.event_path.read_text(encoding="utf-8"))
     context = {
         "event_name": args.event_name,
+        "runtime": {
+            name: os.environ.get(name)
+            for name in (
+                "GITHUB_ACTOR",
+                "GITHUB_ACTOR_ID",
+                "GITHUB_TRIGGERING_ACTOR",
+                "GITHUB_REPOSITORY",
+                "GITHUB_REPOSITORY_ID",
+                "GITHUB_REF",
+                "GITHUB_RUN_ID",
+                "GITHUB_RUN_ATTEMPT",
+            )
+        },
         "event": event,
         "workflow_repository": args.workflow_repository,
         "workflow_sha": args.workflow_sha,
@@ -453,6 +498,16 @@ def main() -> int:
     }
     if args.target_root is not None:
         context["changed_files"] = _changed_files(args.target_root, args.event_name, event)
+        if args.event_name == "pull_request":
+            # The target checkout is the PR head, not GitHub's temporary merge ref.
+            checkout = _bounded_git(
+                ["git", "--no-replace-objects", "-c", "core.fsmonitor=false", "rev-parse", "--verify", "HEAD^{commit}"],
+                cwd=args.target_root,
+                timeout=10,
+                stdout_limit=128,
+            )
+            if not checkout.returncode and not checkout.stderr and re.fullmatch(rb"[0-9a-f]{40}\r?\n", checkout.stdout):
+                context["checked_out_sha"] = checkout.stdout[:40].decode("ascii")
     result = evaluate(context)
     keys = (
         "head_sha",
