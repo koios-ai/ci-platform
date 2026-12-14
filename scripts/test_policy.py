@@ -143,6 +143,20 @@ def _is_reparse_point(metadata: object) -> bool:
     return bool(attributes & reparse_flag)
 
 
+def python_source_root(root: pathlib.Path) -> pathlib.Path | None:
+    """Recognize an ordinary src layout without flattening a package named src."""
+    source = root / "src"
+    try:
+        metadata = source.lstat()
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(metadata.st_mode) or _is_reparse_point(metadata):
+        raise ValueError("Python source directory must not be a link")
+    if not stat.S_ISDIR(metadata.st_mode) or (source / "__init__.py").exists():
+        return None
+    return source
+
+
 def trusted_pytest_temp_root() -> pathlib.Path:
     """Resolve the exact OS temporary root only when it is a real directory."""
     candidate = pathlib.Path(tempfile.gettempdir())

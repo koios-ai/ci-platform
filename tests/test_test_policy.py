@@ -800,6 +800,43 @@ def test_isolated_pytest_ignores_target_sitecustomize_pth_and_entrypoint_plugins
     assert sentinel.read_text(encoding="utf-8") == "immutable\n"
 
 
+def test_isolated_pytest_prefers_src_to_wheels_but_keeps_trusted_tools(tmp_path: Path) -> None:
+    module = load_module(POLICY_SCRIPT, "test_policy_src_layout")
+    root, site = tmp_path / "target", tmp_path / "packages"
+    for folder in (root / "src", root / "tests", site):
+        folder.mkdir(parents=True)
+    (root / "src" / "sample.py").write_text("VALUE = 42\n", encoding="utf-8")
+    (site / "sample.py").write_text("VALUE = 0\n", encoding="utf-8")
+    (root / "src" / "pytest.py").write_text("raise RuntimeError('wrong tool')\n", encoding="utf-8")
+    (root / "tests" / "test_sample.py").write_text(
+        "from pathlib import Path\nimport pytest\nfrom sample import VALUE\n"
+        "def test_sample():\n    assert VALUE == 42\n"
+        f"    assert Path(pytest.__file__).resolve().is_relative_to(Path({str(TRUSTED_SITE)!r}))\n",
+        encoding="utf-8",
+    )
+    command = module.build_fast_pytest_command(
+        {"marker_exclusions": [], "disabled_plugins": [], "test_roots": ["tests"]},
+        selected_tests=["tests/test_sample.py"],
+        junit_path=tmp_path / "src.xml",
+        trusted_site=TRUSTED_SITE,
+        target_root=root,
+        target_site=site,
+    )
+    result = subprocess.run(
+        command, cwd=tmp_path, capture_output=True, text=True, env=module.pytest_subprocess_environment()
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "1 passed" in result.stdout
+
+
+def test_python_source_root_rejects_reparse_points(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module(POLICY_SCRIPT, "test_policy_src_link")
+    (tmp_path / "src").mkdir()
+    monkeypatch.setattr(module, "_is_reparse_point", lambda _: True)
+    with pytest.raises(ValueError, match="must not be a link"):
+        module.python_source_root(tmp_path)
+
+
 def test_critical_collection_rejects_an_entirely_deselected_file() -> None:
     module = load_module(RUNNER_SCRIPT, "run_policy_deselected_critical")
     output = b"tests/test_other.py::test_ok\n\n1 test collected\n"

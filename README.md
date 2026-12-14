@@ -133,6 +133,11 @@ audit, type, and test work is staged into constrained OCI containers:
   validates the graph again before staging only those files for the networked
   dependency container. Networkless containers then run strict mypy 1.19.1
   and the protected-base pytest policy against separately installed dependencies.
+  A directory named `src` without `__init__.py` is an additional import root.
+  The pinned mypy search-path probe reports installed wheels as third-party
+  packages under PEP 561. It never runs code from the target environment.
+  Pytest loads its trusted tools first, then appends the checkout, optional
+  source directory and installed dependencies without processing startup hooks.
 - critical-ML additionally requires protected leakage, lineage, model, parity,
   and schema hooks;
 - Node requires one lockfile, an exact `packageManager`, a protected-base

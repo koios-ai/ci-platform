@@ -94,6 +94,9 @@ def main() -> int:
         raise ValueError("pytest-cov did not resolve from the trusted platform site")
 
     sys.path.append(str(target_root))
+    source = _POLICY_MODULE.python_source_root(target_root)
+    if source is not None:
+        sys.path.append(str(source))
     if args.target_site is not None:
         target_site = args.target_site.resolve()
         if not target_site.is_dir():

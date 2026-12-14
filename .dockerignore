@@ -7,6 +7,7 @@
 !contract/mypy-v1.ini
 !contract/pytest-v1.ini
 !scripts/
+!scripts/mypy_target_site.py
 !scripts/run_module_isolated.py
 !scripts/run_platform_script.py
 !scripts/run_pytest_isolated.py

@@ -105,7 +105,8 @@ def test_host_target_readers_reject_relative_and_absolute_tracked_symlinks(
         profile._reject_nonregular_tracked_entries(tmp_path)
 
 
-def test_python_runtime_plan_separates_networked_build_from_networkless_tests(tmp_path: Path) -> None:
+@pytest.mark.parametrize("layout", ["flat", "src", "package"])
+def test_python_runtime_plan_separates_networked_build_from_networkless_tests(tmp_path: Path, layout: str) -> None:
     """Catches target dependency hooks sharing the evidence or trusted test container."""
     module = load_module(RUNTIME, "runtime_python_plan")
     target = tmp_path / "target"
@@ -117,6 +118,10 @@ def test_python_runtime_plan_separates_networked_build_from_networkless_tests(tm
     protected_manifest = tmp_path / "protected-python-base.json"
     protected_manifest.write_text("{}\n", encoding="utf-8")
 
+    if layout != "flat":
+        (target / "src").mkdir()
+        if layout == "package":
+            (target / "src" / "__init__.py").touch()
     plan = module.python_runtime_plan(
         storage=tmp_path,
         target=target,
@@ -144,7 +149,10 @@ def test_python_runtime_plan_separates_networked_build_from_networkless_tests(tm
     test = plan[-1]
     assert "--network\0none" in "\0".join(typing)
     assert "--network\0none" in "\0".join(test)
-    assert "MYPYPATH=/workspace/target-site" in typing
+    assert [a for a in typing if a.startswith("MYPYPATH=")] == (
+        ["MYPYPATH=/workspace/target/src"] if layout == "src" else []
+    )
+    assert typing[typing.index("--python-executable") + 1] == "/opt/ci-platform/scripts/mypy_target_site.py"
     assert "/opt/ci-platform/contract/mypy-v1.ini" in typing
     assert "--cache-dir\0/tmp/mypy-cache" in "\0".join(typing)
     assert f"src={target.resolve()},dst=/workspace/target,readonly" in "\0".join(typing)
@@ -953,6 +961,7 @@ def test_docker_context_is_an_exact_runtime_input_allowlist() -> None:
         "!contract/mypy-v1.ini",
         "!contract/pytest-v1.ini",
         "!scripts/",
+        "!scripts/mypy_target_site.py",
         "!scripts/run_module_isolated.py",
         "!scripts/run_platform_script.py",
         "!scripts/run_pytest_isolated.py",
@@ -968,11 +977,13 @@ def test_docker_context_is_an_exact_runtime_input_allowlist() -> None:
         "--only-binary=:all: --require-hashes --force-reinstall --requirement /tmp/ci-platform-requirements.lock"
         in dockerfile
     )
+    assert "COPY --chmod=0555 scripts/mypy_target_site.py /opt/ci-platform/scripts/" in dockerfile
     assert "COPY contract /" not in dockerfile
     assert "COPY scripts /" not in dockerfile
     for relative in ("coverage-v1.ini", "mypy-v1.ini", "pytest-v1.ini"):
         assert f"contract/{relative}" in dockerfile
     for relative in (
+        "mypy_target_site.py",
         "run_module_isolated.py",
         "run_platform_script.py",
         "run_pytest_isolated.py",
@@ -980,6 +991,93 @@ def test_docker_context_is_an_exact_runtime_input_allowlist() -> None:
         "test_policy.py",
     ):
         assert f"scripts/{relative}" in dockerfile
+
+
+def test_mypy_search_probe_isolated_protocol(tmp_path: Path) -> None:
+    """The executable is a path probe, never a general purpose interpreter."""
+    probe = tmp_path / "probe.py"
+    source = (ROOT / "scripts" / "mypy_target_site.py").read_text(encoding="utf-8")
+    assert source.startswith("#!/usr/local/bin/python3 -IS\n")
+    site = tmp_path / "site"
+    site.mkdir()
+    probe.write_text(source.replace('"/workspace/target-site"', repr(str(site))), encoding="utf-8")
+    sentinel = tmp_path / "ran"
+    supplied = tmp_path / "pyinfo.py"
+    supplied.write_text(f"from pathlib import Path\nPath({str(sentinel)!r}).touch()\n", encoding="utf-8")
+    command = [sys.executable, "-IS", str(probe), str(supplied), "getsearchdirs"]
+    valid = subprocess.run(command, capture_output=True, text=True)
+    assert valid.returncode == 0, valid.stderr
+    assert valid.stdout.strip() == repr(([], [str(site)]))
+    assert not sentinel.exists()
+    for rejected in [
+        command[:-1],
+        [*command[:-1], "unknown"],
+        [*command, "extra"],
+        [sys.executable, "-I", *command[2:]],
+    ]:
+        assert subprocess.run(rejected, capture_output=True).returncode != 0
+    site.rmdir()
+    assert subprocess.run(command, capture_output=True).returncode != 0
+
+
+def test_mypy_preserves_pep561_and_src_priority(tmp_path: Path) -> None:
+    import os
+
+    target = tmp_path / "project"
+    src = target / "src"
+    src.mkdir(parents=True)
+    site = tmp_path / "target-site"
+    dep = site / "dep"
+    dep.mkdir(parents=True)
+    (site / "mypy_extensions.py").write_text("raise RuntimeError('wrong tool')\n", encoding="utf-8")
+    (site / "sample.py").write_text("value: str = 'wrong'\n", encoding="utf-8")
+    (src / "sample.py").write_text("value: int = 1\n", encoding="utf-8")
+    (target / "consumer.py").write_text(
+        "from sample import value\nfrom dep import field\nresult: int = value + field\n", encoding="utf-8"
+    )
+    (dep / "__init__.py").write_text("field: int = 2\n", encoding="utf-8")
+    marker = dep / "py.typed"
+    marker.touch()
+    probe = tmp_path / "probe"
+    source = (ROOT / "scripts" / "mypy_target_site.py").read_text(encoding="utf-8")
+    probe.write_text(
+        source.replace('"/workspace/target-site"', repr(str(site))),
+        encoding="utf-8",
+    )
+    # Temporary directories can be noexec. Dispatch just the probe through
+    # isolated Python while leaving mypy's query and response parsing intact.
+    driver = """
+import runpy, subprocess, sys
+probe = sys.argv.pop(1)
+real = subprocess.check_output
+def dispatch(cmd, *args, **kwargs):
+    if cmd[0] == probe:
+        cmd = [sys.executable, "-IS", *cmd]
+    return real(cmd, *args, **kwargs)
+subprocess.check_output = dispatch
+runpy.run_module("mypy", run_name="__main__")
+"""
+    command = [
+        sys.executable,
+        "-I",
+        "-c",
+        driver,
+        str(probe),
+        "--config-file",
+        str(ROOT / "contract" / "mypy-v1.ini"),
+        "--python-executable",
+        str(probe),
+        "--cache-dir",
+        str(tmp_path / "cache"),
+        ".",
+    ]
+    env = {**os.environ, "MYPYPATH": str(src)}
+    ok = subprocess.run(command, cwd=target, env=env, capture_output=True, text=True)
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    marker.unlink()
+    command[-2] = str(tmp_path / "fresh-cache")
+    rejected = subprocess.run(command, cwd=target, env=env, capture_output=True, text=True)
+    assert rejected.returncode == 1 and "[import-untyped]" in rejected.stdout, rejected.stdout + rejected.stderr
 
 
 def test_fresh_verifier_rejects_zero_skipped_or_unallowlisted_python_evidence(tmp_path: Path) -> None:

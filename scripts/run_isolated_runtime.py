@@ -498,6 +498,7 @@ def python_runtime_plan(
             "PIP_NO_INPUT": "1",
         },
     )
+    source = _test_policy_module().python_source_root(target)
     typing = container_command(
         image=PYTHON_RUNTIME_IMAGE,
         target=target,
@@ -515,12 +516,14 @@ def python_runtime_plan(
             "--",
             "--config-file",
             "/opt/ci-platform/contract/mypy-v1.ini",
+            "--python-executable",
+            "/opt/ci-platform/scripts/mypy_target_site.py",
             "--cache-dir",
             "/tmp/mypy-cache",
             ".",
         ],
         dependencies_destination="/workspace/target-site",
-        environment={"MYPYPATH": "/workspace/target-site"},
+        environment={"MYPYPATH": "/workspace/target/src"} if source is not None else {},
     )
     test = container_command(
         image=PYTHON_RUNTIME_IMAGE,
