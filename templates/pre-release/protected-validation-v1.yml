@@ -148,6 +148,11 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Record runtime start before checkout
+        id: runtime_clock
+        shell: bash
+        run: |
+          python3 -I -S -c 'import time; print("started_ns=" + str(time.monotonic_ns()))' >> "$GITHUB_OUTPUT"
       - name: Check out immutable platform source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -174,6 +179,7 @@ jobs:
       - name: Run target only inside constrained digest-pinned containers
         shell: bash
         env:
+          RUNTIME_STARTED_NS: ${{ steps.runtime_clock.outputs.started_ns }}
           CI_PROFILE: __CI_PLATFORM_PROFILE__
           BASE_SHA: ${{ needs.bind.outputs.base_sha }}
           HEAD_SHA: ${{ github.sha }}
@@ -181,6 +187,7 @@ jobs:
           WORKFLOW_ATTEMPT: ${{ github.run_attempt }}
         run: >-
           python -I -B platform/scripts/run_isolated_runtime.py
+          --started-ns "$RUNTIME_STARTED_NS"
           --target target --platform platform
           --evidence-dir "$RUNNER_TEMP/ci-platform-runtime-evidence"
           --profile "$CI_PROFILE" --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA"

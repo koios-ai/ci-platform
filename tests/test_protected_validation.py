@@ -9,6 +9,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from string import Template
 
@@ -159,6 +160,10 @@ def test_protected_caller_end_to_end(sample: tuple[Path, dict[str, str]], tmp_pa
     env["BASE_SHA"] = expected
     execute("deterministic")
     execute("security")
+    env["RUNTIME_STARTED_NS"] = "0"
+    execute("runtime", ok=False)
+    assert not (tmp_path / "ci-platform-runtime-evidence").exists()
+    env["RUNTIME_STARTED_NS"] = str(time.monotonic_ns())
     execute("runtime")
     workspace = tmp_path / "fresh"
     shutil.copytree(original, workspace)
@@ -267,7 +272,11 @@ def test_fixed_profile_and_read_only_jobs(profile: str) -> None:
             assert job["if"] == "always()" and job["steps"][0]["run"].strip().endswith("exit 1")
             assert set(job["needs"]) == set(jobs) - {"report"}
             continue
-        platform, target = job["steps"][:2]
+        steps = job["steps"]
+        if name == "runtime":
+            assert steps[0]["id"] == "runtime_clock"
+            steps = steps[1:]
+        platform, target = steps[:2]
         assert platform["with"]["repository"] == gate.SOURCE and platform["with"]["ref"] == pin
         assert target["with"]["ref"] == "${{ github.sha }}" and target["with"]["fetch-depth"] == 0
         assert platform["with"]["persist-credentials"] is target["with"]["persist-credentials"] is False

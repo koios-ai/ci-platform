@@ -10,6 +10,7 @@ from types import ModuleType
 from typing import Any
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / "scripts" / "run_isolated_runtime.py"
@@ -1405,7 +1406,9 @@ def test_timeout_cleanup_targets_only_confirmed_container(
     monkeypatch.setattr(runtime, "_run", invoke)
     valid = identifier == "a" * 64
     with pytest.raises(subprocess.TimeoutExpired if valid else ValueError):
-        runtime._run_plan([["docker", "run", "--rm", "image"]], tmp_path)
+        runtime._run_plan(
+            [["docker", "run", "--rm", "image"]], tmp_path, deadline_ns=runtime.monotonic_ns() + 60 * 10**9
+        )
     assert calls[1:] == ([["docker", "container", "rm", "--force", identifier]] if valid else [])
     assert not list(tmp_path.iterdir())
 
@@ -1455,15 +1458,24 @@ def test_profile_attestation_separates_runs_and_checks_fixed_images(tmp_path: Pa
         "policy_digest": "d" * 64,
     }
     fixed = {
-        "node": runner._image_digest(runner.NODE_RUNTIME_IMAGE),
-        "powershell": runner._image_digest(runner.POWERSHELL_RUNTIME_IMAGE),
+        "node": runner._image_digest(runner.NODE_RUNTIME_IMAGE, deadline_ns=runner.monotonic_ns() + 60 * 10**9),
+        "powershell": runner._image_digest(
+            runner.POWERSHELL_RUNTIME_IMAGE, deadline_ns=runner.monotonic_ns() + 60 * 10**9
+        ),
         "baseline": "sha256:" + hashlib.sha256(b"no-runtime-image\n").hexdigest(),
     }
     evidence = tmp_path / "output"
     (tmp_path / "proof.txt").write_bytes(b"proof")
     payload = {"proof.txt"}
     image = fixed.get(profile, "sha256:" + "e" * 64)
-    runner._promote(scratch=tmp_path, evidence=evidence, payload_files=payload, image_digest=image, **context)
+    runner._promote(
+        deadline_ns=runner.monotonic_ns() + 60 * 10**9,
+        scratch=tmp_path,
+        evidence=evidence,
+        payload_files=payload,
+        image_digest=image,
+        **context,
+    )
     verifier.verify_attestation(evidence, payload, **context)
     for field, value in (("run_id", "742"), ("repository_id", "45"), ("event_name", "schedule")):
         changed = {**context, "workflow_identity": {**identity, field: value}}
@@ -1500,8 +1512,10 @@ def test_promotion_budgets_the_complete_attested_bundle(
         "policy_digest": "d" * 64,
     }
     image = {
-        "node": runner._image_digest(runner.NODE_RUNTIME_IMAGE),
-        "powershell": runner._image_digest(runner.POWERSHELL_RUNTIME_IMAGE),
+        "node": runner._image_digest(runner.NODE_RUNTIME_IMAGE, deadline_ns=runner.monotonic_ns() + 60 * 10**9),
+        "powershell": runner._image_digest(
+            runner.POWERSHELL_RUNTIME_IMAGE, deadline_ns=runner.monotonic_ns() + 60 * 10**9
+        ),
         "baseline": "sha256:" + hashlib.sha256(b"no-runtime-image\n").hexdigest(),
     }.get(profile, "sha256:" + "e" * 64)
     source = tmp_path / "source"
@@ -1509,8 +1523,20 @@ def test_promotion_budgets_the_complete_attested_bundle(
     for name in payload:
         (source / name).write_bytes(b"fixture")
 
-    def promote(target: Path) -> None:
-        runner._promote(scratch=source, evidence=target, payload_files=payload, image_digest=image, **context)
+    def promote(target: Path, seconds: int = 60) -> None:
+        runner._promote(
+            deadline_ns=runner.monotonic_ns() + seconds * 10**9,
+            scratch=source,
+            evidence=target,
+            payload_files=payload,
+            image_digest=image,
+            **context,
+        )
+
+    expired = tmp_path / "expired"
+    with pytest.raises(TimeoutError, match="deadline"):
+        promote(expired, seconds=0)
+    assert not list(expired.iterdir())
 
     sample = tmp_path / "sample"
     promote(sample)
@@ -1536,3 +1562,105 @@ def test_promotion_budgets_the_complete_attested_bundle(
     with pytest.raises(ValueError, match="oversized"):
         promote(overflow)
     assert not overflow.exists() or not list(overflow.iterdir())
+
+
+@pytest.mark.parametrize("stamp", ["", "0", "-1", "01", "5.0", "1_000", " 15", "15\n", "2000000001", "9" * 100])
+def test_runtime_clock_rejects_bad_start(stamp: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    runner = load_module(RUNTIME, "runtime_bad_clock")
+    monkeypatch.setattr(runner, "monotonic_ns", lambda: 2_000_000_000)
+    with pytest.raises(ValueError, match="start"):
+        runner._runtime_deadline(stamp)
+
+
+def test_runtime_plan_charges_setup_and_build_before_container_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = load_module(RUNTIME, "runtime_budget")
+    start = 100
+    elapsed = 4 * 60
+    monkeypatch.setattr(runner, "monotonic_ns", lambda: (start + elapsed) * 10**9)
+    deadline = runner._runtime_deadline(str(start * 10**9))
+    calls = []
+    cid = "b" * 64
+
+    def invoke(command: list[str], *, timeout: int = 3600) -> None:
+        nonlocal elapsed
+        calls.append((command[1], timeout))
+        if command[1] == "build":
+            elapsed += 59 * 60
+        elif command[1] == "run":
+            (tmp_path / "step-1.cid").write_text(cid, encoding="ascii")
+            elapsed += timeout
+            raise subprocess.TimeoutExpired(command, timeout)
+        else:
+            assert command == ["docker", "container", "rm", "--force", cid]
+
+    monkeypatch.setattr(runner, "_run", invoke)
+    plan = [["docker", "build"], *[["docker", "run", "--rm", "image"]] * 4]
+    with pytest.raises(subprocess.TimeoutExpired):
+        runner._run_plan(plan, tmp_path, deadline_ns=deadline)
+    assert calls == [("build", 3600), ("run", 17 * 60), ("container", 30)]
+    assert elapsed == 80 * 60
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("left", [0, -1, 999_999_999, 1_000_000_000])
+def test_runtime_deadline_rejects_expired_or_late_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, left: int
+) -> None:
+    runner = load_module(RUNTIME, "runtime_expiry")
+    now = 5_000_000_000
+    monkeypatch.setattr(runner, "monotonic_ns", lambda: now)
+    calls = []
+
+    def invoke(command: list[str], *, timeout: int = 3600) -> None:
+        nonlocal now
+        calls.append(timeout)
+        now += 1_000_000_000
+
+    monkeypatch.setattr(runner, "_run", invoke)
+    with pytest.raises(TimeoutError, match="deadline"):
+        runner._run_plan([["docker", "run", "--rm", "image"]], tmp_path, deadline_ns=now + left)
+    assert calls == ([1] if left == 1_000_000_000 else [])
+
+
+def test_runtime_clock_precedes_setup_and_upload_requires_success() -> None:
+    workflows = sorted((ROOT / ".github/workflows").glob("merge-gate-*.yml"))
+    assert len(workflows) == 5
+    for path in [*workflows, ROOT / "templates/pre-release/protected-validation-v1.yml"]:
+        jobs = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]
+        job = jobs["runtime-evidence" if path in workflows else "runtime"]
+        assert job["timeout-minutes"] == 90
+        clock, *_, run, upload = job["steps"]
+        assert clock["id"] == "runtime_clock"
+        assert "time.monotonic_ns()" in clock["run"] and '"$GITHUB_OUTPUT"' in clock["run"]
+        assert run["env"]["RUNTIME_STARTED_NS"] == "${{ steps.runtime_clock.outputs.started_ns }}"
+        assert '--started-ns "$RUNTIME_STARTED_NS"' in run["run"]
+        assert upload["uses"].startswith("actions/upload-artifact@")
+        assert "if" not in upload and "continue-on-error" not in run
+
+
+@pytest.mark.parametrize(("seconds", "expected"), [(1, 1), (60, 60), (300, 60), (0, None)])
+def test_image_inspection_respects_remaining_runtime(
+    seconds: int, expected: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = load_module(RUNTIME, "inspection_budget")
+    monkeypatch.setattr(runner, "monotonic_ns", lambda: 10**9)
+    deadline = (1 + seconds) * 10**9
+    calls = []
+    digest = "sha256:" + "c" * 64
+
+    def inspect(command: list[str], *, timeout: int, capture_output: bool) -> subprocess.CompletedProcess[str]:
+        assert capture_output and command[:3] == ["docker", "image", "inspect"]
+        calls.append(timeout)
+        return subprocess.CompletedProcess(command, 0, stdout=digest)
+
+    monkeypatch.setattr(runner, "_run", inspect)
+    if expected is None:
+        with pytest.raises(TimeoutError, match="deadline"):
+            runner._image_digest(runner.PYTHON_RUNTIME_IMAGE, deadline_ns=deadline)
+        assert not calls
+    else:
+        assert runner._image_digest(runner.PYTHON_RUNTIME_IMAGE, deadline_ns=deadline) == digest
+        assert calls == [expected]

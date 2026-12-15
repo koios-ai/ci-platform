@@ -549,6 +549,7 @@ def _exercise_fresh_verifier(workspace: Path, base_sha: str, digest: str) -> Non
         "GITHUB_RUN_ATTEMPT": "1",
     }
     runtime._promote(
+        deadline_ns=runtime.monotonic_ns() + 60 * 10**9,
         workflow_identity=verifier.read_workflow_identity(env, 1),
         scratch=workspace.parent / "evidence",
         evidence=workspace / "runtime-evidence",

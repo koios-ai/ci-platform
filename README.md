@@ -171,6 +171,15 @@ Verification and promotion follow successful unmounts. On a Docker client
 timeout the supervisor uses only the container ID recorded outside the
 mounts for cleanup. Timeout always fails the job.
 
+The first runtime step records a monotonic timestamp before checkout.
+Checkout, tool setup, Docker builds and container runs share an 80-minute
+window. Each Docker command in the plan gets at most 60 minutes and no more
+than the remaining whole seconds. A missing, invalid or expired clock stops
+execution. A late return fails the step and prevents artifact upload.
+The 90-minute job limit leaves a nominal ten minutes for teardown, upload
+and runner overhead. Time before the first step, runner cancellation and
+daemon-side build cleanup still need independent hosted verification.
+
 Candidate code can still forge internally consistent output. Every generated
 workflow retains its unconditional supervisor-canary stop. Release requires
 independent observation of test completion, fresh reconstruction and hosted
