@@ -319,8 +319,9 @@ complete review-thread pagination, zero unresolved provider threads, and no
 failure, quota, or outage marker. Duplicate IDs, malformed timestamps, stale
 heads, wrong Apps, skipped reviews, and incomplete pagination fail closed.
 The latest CodeRabbit review must contain text. Both readers also check
-every CodeRabbit review of that commit for architecture headings or row
-markers. Those findings live outside inline threads. A later comment on the
+every CodeRabbit review of that commit for architecture findings and comments
+outside the diff, including quoted sections and collapsed badges. These findings
+have no inline thread to resolve. A later comment on the
 same commit cannot clear them. Review the fix on a new commit, with fresh
 provider evidence. Unresolved inline threads still block across commits.
 
