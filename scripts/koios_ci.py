@@ -3075,7 +3075,7 @@ def _has_body_findings(body: str) -> bool:
         if re.search(r"""\b(?:src|srcset) *= *["'][^"']*/outside-diff(?:-dark)?\.svg\b""", line):
             return True
         label = line.removeprefix("<summary>").lstrip(" *\u26a0\ufe0f")
-        if label.startswith(("outside diff comments:", "outside diff range comments")):
+        if re.match(r"outside diff (?:range )?comments *(?:$|[:(\[0-9*]|</summary>)", label):
             return True
     return False
 

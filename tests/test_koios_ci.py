@@ -1065,6 +1065,11 @@ def test_malformed_unresolved_provider_thread_fails_closed(
         ("### Outside the diff (1)", NEW_HEAD, "Review complete", True),
         ("The changes outside the diff have been reviewed.", HEAD, None, True),
         ("There were no outside diff comments.", HEAD, None, True),
+        ("Outside diff range comments are not present.", HEAD, None, True),
+        ("Outside diff range comments:", HEAD, "Review complete", False),
+        ("Outside diff range comments", HEAD, None, False),
+        ("<summary>Outside diff range comments</summary>", HEAD, None, False),
+        ("Outside diff comments (1)", HEAD, None, False),
         ("See the file named outside-diff.svg in the repository.", HEAD, None, True),
     ],
 )
