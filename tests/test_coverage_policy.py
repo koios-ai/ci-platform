@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -66,6 +69,28 @@ def test_changed_python_file_missing_from_coverage_is_not_treated_as_100() -> No
         )
 
 
+def measured(report: dict[str, Any]) -> dict[str, Any]:
+    """Complete line-only examples with the counters emitted by branch mode."""
+    report["meta"] = {"branch_coverage": True}
+    totals: dict[str, int] = {}
+    for entry in report["files"].values():
+        entry.update(executed_branches=[], missing_branches=[])
+        summary = entry["summary"]
+        summary.update(
+            num_branches=0,
+            covered_branches=0,
+            missing_branches=0,
+            missing_lines=len(entry["missing_lines"]),
+            excluded_lines=len(entry["excluded_lines"]),
+        )
+        for k, v in summary.items():
+            if k != "percent_covered":
+                totals[k] = totals.get(k, 0) + v
+        summary["percent_covered"] = 100 * summary["covered_lines"] / summary["num_statements"]
+    report["totals"] = {**totals, "percent_covered": 100 * totals["covered_lines"] / totals["num_statements"]}
+    return report
+
+
 def test_diff_critical_and_path_group_floors_are_semantic() -> None:
     module = load_module()
     report: dict[str, Any] = {
@@ -94,7 +119,7 @@ def test_diff_critical_and_path_group_floors_are_semantic() -> None:
     )
     with pytest.raises(ValueError, match="critical patch"):
         module.evaluate_report(
-            report,
+            measured(report),
             changed_lines={"src/training/model.py": {1, 4}},
             existing_python_paths={"src/training/model.py"},
             policy=policy,
@@ -107,7 +132,7 @@ def test_diff_critical_and_path_group_floors_are_semantic() -> None:
         "num_statements": 4,
     }
     summary = module.evaluate_report(
-        report,
+        measured(report),
         changed_lines={"src/training/model.py": {1, 4}},
         existing_python_paths={"src/training/model.py"},
         policy=policy,
@@ -132,7 +157,7 @@ def test_changed_excluded_executable_line_is_never_treated_as_covered() -> None:
     }
     with pytest.raises(ValueError, match="excluded changed lines"):
         module.evaluate_report(
-            report,
+            measured(report),
             changed_lines={"src/training/model.py": {2}},
             existing_python_paths={"src/training/model.py"},
             policy=module.load_policy(None),
@@ -153,7 +178,7 @@ def test_changed_non_statement_line_does_not_inflate_patch_denominator() -> None
         },
     }
     summary = module.evaluate_report(
-        report,
+        measured(report),
         changed_lines={"src/widget.py": {2}},
         existing_python_paths={"src/widget.py"},
         policy=module.load_policy(None),
@@ -203,9 +228,291 @@ def test_summary_is_json_serializable() -> None:
         },
     }
     summary = module.evaluate_report(
-        report,
+        measured(report),
         changed_lines={"src/widget.py": {1}},
         existing_python_paths={"src/widget.py"},
         policy=module.load_policy(None),
     )
     assert json.loads(json.dumps(summary))["status"] == "passed"
+
+
+def branch_report() -> dict[str, Any]:
+    counts = dict(
+        covered_lines=3,
+        num_statements=4,
+        missing_lines=1,
+        excluded_lines=0,
+        num_branches=2,
+        covered_branches=1,
+        missing_branches=1,
+        percent_covered=100 * 4 / 6,
+    )
+    return {
+        "meta": {"branch_coverage": True},
+        "totals": counts.copy(),
+        "files": {
+            "src/a.py": {
+                "executed_lines": [1, 2, 3],
+                "missing_lines": [4],
+                "excluded_lines": [],
+                "executed_branches": [[2, 3]],
+                "missing_branches": [[2, 4]],
+                "summary": counts.copy(),
+            }
+        },
+    }
+
+
+def scheduled_result(report: dict[str, Any]) -> dict[str, Any]:
+    module = load_module()
+    return module.evaluate_report(
+        report, changed_lines={}, existing_python_paths=set(), policy=module.load_policy(None)
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "empty",
+        "percentage",
+        "count",
+        "branch",
+        "bool",
+        "repeated",
+        "overlap",
+        "disabled",
+        "negative",
+        "missing",
+        "unchanged",
+        "zero",
+    ],
+)
+def test_full_report_checked_even_without_a_patch(change: str) -> None:
+    report = branch_report()
+    assert scheduled_result(report)["global_coverage"] == pytest.approx(100 * 4 / 6)
+    row = report["files"]["src/a.py"]
+    if change == "empty":
+        report["files"].clear()
+        report["totals"]["percent_covered"] = 100
+    elif change == "percentage":
+        report["totals"]["percent_covered"] = 100
+    elif change == "count":
+        report["totals"]["num_statements"] = 3
+    elif change == "branch":
+        row["summary"]["covered_branches"] = 2
+    elif change == "bool":
+        row["summary"]["missing_lines"] = True
+    elif change == "repeated":
+        row["executed_branches"] = [[2, 3], [2, 3]]
+    elif change == "overlap":
+        row["executed_branches"] = [[2, 4]]
+    elif change == "disabled":
+        report["meta"]["branch_coverage"] = False
+    elif change == "negative":
+        row["missing_branches"] = [[-2, 4]]
+    elif change == "missing":
+        del row["missing_branches"]
+    elif change == "unchanged":
+        row["missing_lines"] = [1]
+    else:
+        for key in ("executed_lines", "missing_lines", "executed_branches", "missing_branches"):
+            row[key] = []
+        for counts in (row["summary"], report["totals"]):
+            counts.update(dict.fromkeys(counts, 0))
+            counts["percent_covered"] = 100
+    with pytest.raises(ValueError):
+        scheduled_result(report)
+
+
+def test_branch_exit_uses_signed_destination() -> None:
+    report = branch_report()
+    report["files"]["src/a.py"]["missing_branches"] = [[2, -1]]
+    assert scheduled_result(report)["global_coverage"] == pytest.approx(100 * 4 / 6)
+
+
+def fixture_environment() -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith(("GIT_", "COVERAGE_"))}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    return env
+
+
+def git(*args: str) -> str:
+    return subprocess.check_output(["git", *args], text=True, env=fixture_environment()).strip()
+
+
+def measure(source: str, filename: str, env: dict[str, str]) -> dict[str, Any]:
+    config = str(ROOT / "contract/coverage-v1.ini")
+    for args in (
+        ["run", "--rcfile", config, "--source", source, filename],
+        ["json", "--rcfile", config],
+        ["xml", "--rcfile", config],
+    ):
+        subprocess.run([sys.executable, "-I", "-B", "-m", "coverage", *args], check=True, timeout=30, env=env)
+    return json.loads(Path("coverage.json").read_bytes())
+
+
+def test_static_inventory_matches_measured_branch_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import copy
+
+    module = load_module()
+    monkeypatch.chdir(tmp_path)
+    env = fixture_environment()
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "__init__.py").write_text("", encoding="utf-8")
+    (src / "example.py").write_text("def f(x):\n    if x:\n        return 2\n    return 3\nf(True)\n", encoding="utf-8")
+    (src / "silent.py").write_text("raise RuntimeError('must never import')\n", encoding="utf-8")
+
+    git("init", "-q")
+    Path("tests").mkdir()
+    Path("tests/test_unit.py").write_text("def test_example(): pass\n", encoding="utf-8")
+    Path(".github").mkdir()
+    Path(".github/ci-platform-test-policy.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "test_roots": ["tests"],
+                "marker_exclusions": [],
+                "registered_markers": [],
+                "disabled_plugins": [],
+                "protected_support_files": [],
+                "coverage_sources": ["src"],
+                "critical_tests": {name: [] for name in ("schema", "parity", "model", "leakage", "lineage")},
+                "unexpected_skip_policy": "fail",
+            }
+        ),
+        encoding="utf-8",
+    )
+    git("add", "tests", ".github", "src/__init__.py")
+    git("-c", "user.name=CI", "-c", "user.email=ci@example.invalid", "commit", "-qm", "base")
+    before = git("rev-parse", "HEAD")
+    git("add", "src")
+    git("-c", "user.name=CI", "-c", "user.email=ci@example.invalid", "commit", "-qm", "fixture")
+    head = git("rev-parse", "HEAD")
+    report = measure("src", "src/example.py", env)
+    assert scheduled_result(report)["global_coverage"] == pytest.approx(100 * 5 / 8)
+
+    def check(value: dict[str, Any]) -> None:
+        module._check_source_inventory(value, head, ["src"])
+
+    check(report)
+    omitted = copy.deepcopy(report)
+    del omitted["files"][str(Path("src/silent.py"))]
+    with pytest.raises(ValueError, match="inventory"):
+        check(omitted)
+    with pytest.raises(ValueError, match="no tracked"):
+        module._check_source_inventory(report, head, ["src", "elsewhere"])
+    for key, value in (("missing_lines", [42]), ("missing_branches", [[2, 42]]), ("excluded_lines", [43])):
+        changed = copy.deepcopy(report)
+        changed["files"][str(Path("src/example.py"))][key] = value
+        with pytest.raises(ValueError, match="tracked source"):
+            check(changed)
+    with pytest.raises(ValueError, match="ambiguous"):
+        json.loads('{"files":{},"files":{}}', object_pairs_hook=module._unique_items)
+
+    # A schedule has no patch. Dropping an unimported file and recomputing
+    # every total still cannot make it a complete source inventory.
+    def invoke(base: str, data: dict[str, Any], error: str = "") -> None:
+        Path("candidate.json").write_text(json.dumps(data), encoding="utf-8")
+        out = Path("result.json")
+        out.unlink(missing_ok=True)
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(SCRIPT),
+                "--profile",
+                "python",
+                "--base-sha",
+                base,
+                "--head-sha",
+                head,
+                "--coverage-json",
+                "candidate.json",
+                "--output",
+                str(out),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if error:
+            assert result.returncode != 0 and error in result.stderr, result.stderr
+            assert not out.exists()
+        else:
+            assert result.returncode == 0, result.stderr
+            assert json.loads(out.read_bytes())["global_coverage"] == pytest.approx(62.5)
+
+    invoke(head, report)
+    xml = Path("coverage.xml")
+    reference = xml.read_bytes()
+    for before_xml, after_xml in (
+        (b'missing-branches="4"', b'missing-branches="5"'),
+        (b"50% (1/2)", b"100% (2/2)"),
+        (b'branch="true"', b'branch="false"'),
+        (b'hits="1"', b'hits="0"'),
+        (b'number="2"', b'number="1"'),
+        (b'lines-valid="6"', b'lines-valid="5"'),
+        (b'branches-covered="1"', b'branches-covered="2"'),
+        (b'filename="src/example.py"', b'filename="src/other.py"'),
+        (b"<source>", b"<source>unknown/"),
+        (b"<coverage ", b"<!DOCTYPE coverage><coverage "),
+    ):
+        altered = reference.replace(before_xml, after_xml, 1)
+        assert reference != altered
+        with pytest.raises(ValueError, match="XML"):
+            module._check_xml(report, altered, ["src"])
+    xml.write_bytes(reference.replace(b'hits="1"', b'hits="0"', 1))
+    invoke(head, report, "XML")
+    xml.write_bytes(reference)
+    invoke(before, report, "diff coverage")
+    adjusted = copy.deepcopy(omitted)
+    adjusted["totals"] = adjusted["files"][str(Path("src/example.py"))]["summary"].copy()
+    assert scheduled_result(adjusted)["global_coverage"] > 62.5
+    invoke(head, adjusted, "inventory")
+    # Candidate checkout edits must not change the independently parsed source.
+    (src / "silent.py").write_text("", encoding="utf-8")
+    check(report)
+
+
+@pytest.mark.parametrize("case", ["sibling", "no-branch", "namespace"])
+def test_inventory_against_producer_discovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    module = load_module()
+    monkeypatch.chdir(tmp_path)
+    env = fixture_environment()
+    Path("app").mkdir()
+    Path("app/__init__.py").write_bytes(b"")
+    Path("app/run.py").write_bytes(
+        b"def f(x):\n    if x:  # pragma: no branch\n        return 2\n    return 3\nf(True)\n"
+    )
+    if case == "sibling":
+        Path("app.py").write_bytes(b"raise RuntimeError('sibling')\n")
+        Path("other.py").write_bytes(b"VALUE=1\n")
+    if case == "namespace":
+        Path("app/ns").mkdir()
+        Path("app/ns/unused.py").write_bytes(b"raise RuntimeError('unimported')\n")
+    git("init", "-q")
+    git("add", ".")
+    git("-c", "user.name=CI", "-c", "user.email=ci@example.invalid", "commit", "-qm", "fixture")
+    head = git("rev-parse", "HEAD")
+    report = measure("app", "app/run.py", env)
+    if case == "namespace":
+        assert str(Path("app/ns/unused.py")) not in report["files"]
+        with pytest.raises(ValueError, match="inventory"):
+            module._check_source_inventory(report, head, ["app"])
+        return
+    if case == "sibling":
+        assert set(module._tracked_sources(head, ["other"])) == {"other.py"}
+        assert "app.py" not in report["files"]
+    module._check_source_inventory(report, head, ["app"])
+    module._check_xml(report, Path("coverage.xml").read_bytes(), ["app"])
+    if case == "no-branch":
+        record = report["files"][str(Path("app/run.py"))]
+        assert record["missing_branches"] == [] and record["executed_branches"] == [[2, 3]]
+        record["executed_branches"] = [[2, 99]]
+        scheduled_result(report)
+        module._check_xml(report, Path("coverage.xml").read_bytes(), ["app"])
+        with pytest.raises(ValueError, match="tracked source"):
+            module._check_source_inventory(report, head, ["app"])
