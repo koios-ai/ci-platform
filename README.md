@@ -162,10 +162,14 @@ containers. A missing limit or mount failure stops the job.
 
 After a successful exit, the host copies only the expected regular files
 into a new directory outside the mounts. The existing 10,000,000-byte file
-and 25,000,000-byte bundle limits still apply. Verification and promotion
-follow successful unmounts. On a Docker client timeout the supervisor uses
-only the container ID recorded outside the mounts for cleanup. Timeout
-always fails the job.
+and 25,000,000-byte bundle limits include the serialized attestation.
+The supervisor verifies the complete staged bundle before moving the payload
+into place and publishes the attestation last. The separate verification
+job still checks the downloaded bundle independently. The critical JUnit
+report stays on the evidence filesystem even when coverage goes elsewhere.
+Verification and promotion follow successful unmounts. On a Docker client
+timeout the supervisor uses only the container ID recorded outside the
+mounts for cleanup. Timeout always fails the job.
 
 Candidate code can still forge internally consistent output. Every generated
 workflow retains its unconditional supervisor-canary stop. Release requires
