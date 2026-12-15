@@ -186,3 +186,159 @@ def test_cli_reads_only_committed_blobs(tmp_path: Path, monkeypatch: pytest.Monk
     git("commit", "-qm", "nonregular entry")
     with pytest.raises(ValueError, match="tree entry"):
         workspace.snapshot(tmp_path, git("rev-parse", "HEAD"))
+
+
+PATCH_PATH = "patches/widget-1.2.3.patch"
+PATCH_CHECKSUM = "3cwl34p72uba35a3xjp7sh7vra"
+
+
+def patched() -> dict[str, bytes]:
+    files = sources()
+    root = json.loads(files["package.json"])
+    root["packageManager"] = "pnpm@9.12.0"
+    root["pnpm"] = {"patchedDependencies": {"widget@1.2.3": PATCH_PATH}}
+    files["package.json"] = json.dumps(root).encode()
+    files[PATCH_PATH] = b"diagnostic patch\n"
+    files["pnpm-lock.yaml"] += f"""
+patchedDependencies:
+  widget@1.2.3:
+    hash: {PATCH_CHECKSUM}
+    path: {PATCH_PATH}
+packages:
+  widget@1.2.3:
+    resolution: {{integrity: sha512-{"A" * 86}==}}
+snapshots:
+  widget@1.2.3(patch_hash={PATCH_CHECKSUM}): {{}}
+  external@1.2.3:
+    dependencies:
+      widget: 1.2.3(patch_hash={PATCH_CHECKSUM})
+""".encode()
+    return files
+
+
+def test_patch_inventory_uses_exact_bytes_in_addition_to_legacy_checksum() -> None:
+    base = patched()
+    assert workspace.compare_patches(base, patched()) == 1
+    assert workspace.compare_patches(sources(), sources()) == 0
+    crlf = {**base, PATCH_PATH: b"diagnostic patch\r\n"}
+    assert workspace.compare_patches(crlf, crlf) == 1
+    with pytest.raises(ValueError, match="drift"):
+        workspace.compare_patches(base, crlf)
+    changed = {**base, PATCH_PATH: b"changed patch\n"}
+    assert workspace.compare(changed) == workspace.compare(base)
+    with pytest.raises(ValueError, match="checksum"):
+        workspace.compare_patches(base, changed)
+    changed["pnpm-lock.yaml"] = changed["pnpm-lock.yaml"].replace(
+        PATCH_CHECKSUM.encode(), b"qt65bs4x5e2gvi2yf6cersmv7u"
+    )
+    assert workspace.compare_patches(changed, changed) == 1
+    with pytest.raises(ValueError, match="drift"):
+        workspace.compare_patches(base, changed)
+    for old, new in ((base, sources()), (sources(), base)):
+        with pytest.raises(ValueError, match="drift"):
+            workspace.compare_patches(old, new)
+
+
+@pytest.mark.parametrize(
+    ("path", "before", "after"),
+    [
+        ("package.json", "pnpm@9.12.0", "pnpm@10.4.1"),
+        ("package.json", '"patchedDependencies"', '"allowNonAppliedPatches": true, "patchedDependencies"'),
+        ("pnpm-lock.yaml", "sha512-", "sha256-"),
+        ("pnpm-lock.yaml", "sha512-A", "sha512-"),
+        ("pnpm-lock.yaml", "integrity: sha512-", "tarball: alternate, integrity: sha512-"),
+        ("pnpm-lock.yaml", "      widget:", "      alias: widget@1.2.3\n      widget:"),
+        ("pnpm-lock.yaml", "      widget:", "      alias: 1.0.0(patch_hash=abc)\n      widget:"),
+        ("pnpm-lock.yaml", "      widget:", "      other:"),
+        ("pnpm-lock.yaml", "external@1.2.3:", "widget@1.2.3(peer@1.0.0):"),
+        ("package.json", PATCH_PATH, "patches/other.patch"),
+        ("package.json", "widget@1.2.3", "widget@*"),
+        ("package.json", "patchedDependencies", "other"),
+        ("tools/package.json", '"tools"', '"tools", "pnpm":{"patchedDependencies":{}}'),
+        ("pnpm-workspace.yaml", "packages:", "patchedDependencies: {}\npackages:"),
+        ("pnpm-lock.yaml", PATCH_PATH, "patches/undeclared.patch"),
+        ("pnpm-lock.yaml", "    path: ", "    extra: value\n    path: "),
+        ("pnpm-lock.yaml", "    hash: ", "    hash: 0"),
+        ("pnpm-lock.yaml", "  widget@1.2.3:", "  other@1.2.3:"),
+        ("pnpm-lock.yaml", "widget@1.2.3(patch_hash", "widget@1.2.4(patch_hash"),
+        ("pnpm-lock.yaml", "widget@1.2.3(patch_hash", "widget@1.2.3: {}\n  widget@1.2.3(patch_hash"),
+        ("pnpm-lock.yaml", "widget: 1.2.3(patch_hash", "other: 1.2.3(patch_hash"),
+        ("pnpm-lock.yaml", "widget: 1.2.3(patch_hash", "widget: 1.2.3(patch_hash=x"),
+        ("pnpm-lock.yaml", "widget: 1.2.3(patch_hash", "widget: 1.2.4(patch_hash"),
+        ("pnpm-lock.yaml", "packages:\n  widget", "packages:\n  other"),
+        ("pnpm-lock.yaml", "      widget:", "      widget: 1.2.3\n      extra:"),
+    ],
+)
+def test_patch_comparison_rejects_inconsistent_declarations_even_on_base(path: str, before: str, after: str) -> None:
+    files = patched()
+    assert before.encode() in files[path]
+    files[path] = files[path].replace(before.encode(), after.encode(), 1)
+    with pytest.raises(ValueError):
+        workspace.compare_patches(files, files)
+
+
+@pytest.mark.parametrize(
+    "invalid", ["other.patch", "patches/../other.patch", "Patches/other.patch", "patches/x\\y.patch"]
+)
+def test_patch_paths_must_be_canonical_even_when_both_declarations_match(invalid: str) -> None:
+    files = patched()
+    files[invalid] = files.pop(PATCH_PATH)
+    for path in ("package.json", "pnpm-lock.yaml"):
+        files[path] = files[path].replace(PATCH_PATH.encode(), invalid.encode())
+    with pytest.raises(ValueError):
+        workspace.compare_patches(files, files)
+
+
+def test_patches_are_limited_to_committed_regular_files(tmp_path: Path) -> None:
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.invalid", "-c", "core.autocrlf=false", *args],
+            cwd=tmp_path,
+            env=env,
+            text=True,
+            timeout=30,
+        ).strip()
+
+    git("init", "--template=", "-q")
+    for name, body in patched().items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body)
+    git("add", ".")
+    git("commit", "-qm", "base")
+    base = git("rev-parse", "HEAD")
+    git("commit", "--allow-empty", "-qm", "unchanged")
+    head = git("rev-parse", "HEAD")
+    patch = tmp_path / PATCH_PATH
+    patch.write_bytes(b"edited")
+    command = [sys.executable, "-I", "-B", str(ROOT / "scripts/verify_pnpm_workspace.py"), str(tmp_path)]
+
+    def check(revision: str, ancestor: str) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run([*command, revision, "--patch-base", ancestor], capture_output=True, timeout=30, env=env)
+
+    result = check(head, base)
+    assert result.returncode == 0 and json.loads(result.stdout)["unchanged_patches"] == 1
+    assert b"widget" not in result.stdout and json.loads(result.stdout)["patch_base"] == base
+    for new, old in ((head, head), (base, head), (head, "HEAD")):
+        assert check(new, old).returncode != 0
+    git("commit", "-qam", "changed patch")
+    assert check(git("rev-parse", "HEAD"), base).returncode != 0
+    patch.unlink()
+    git("commit", "-qam", "removed patch")
+    assert check(git("rev-parse", "HEAD"), base).returncode != 0
+
+
+def test_patch_inventory_binds_integrity_and_requires_a_reference() -> None:
+    base = patched()
+    lock = base["pnpm-lock.yaml"]
+    changed = {**base, "pnpm-lock.yaml": lock.replace(b"sha512-A", b"sha512-B")}
+    assert workspace.compare_patches(changed, changed) == 1
+    with pytest.raises(ValueError, match="drift"):
+        workspace.compare_patches(base, changed)
+    missing = {**base, "pnpm-lock.yaml": lock.split(b"  external@1.2.3:")[0]}
+    with pytest.raises(ValueError, match="reference"):
+        workspace.compare_patches(missing, missing)
+    extra = {**base, "patches/unused.patch": b"unused"}
+    assert workspace.compare_patches(base, extra) == 1

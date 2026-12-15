@@ -909,9 +909,25 @@ canonical relative path of that name's member in the same dependency group.
 The comparison also checks the used default catalog, override inventory and
 direct importer keys. Output contains the commit and counts only.
 
-A match only describes the committed graph. It does not authenticate
-registry sources, prove override range applicability, validate patch contents,
-interpret every package manager setting or establish installation safety.
+To check active patches as well, choose an independently reviewed, distinct
+ancestor. Never derive the trusted baseline from the candidate's declarations.
+
+```bash
+python -I -B scripts/verify_pnpm_workspace.py "$LOCAL_REPOSITORY" "$COMMIT_SHA" --patch-base "$BASE_SHA"
+```
+
+Both commits must pass the workspace comparison. For pnpm 9.12.0, this mode
+checks exact root `pnpm.patchedDependencies` selectors, regular blobs in
+`patches/*.patch`, lock checksums, snapshot keys and direct dependency
+references. It compares paths, exact SHA-256 content digests and recorded
+SHA-512 target integrity against the baseline. The legacy checksum only
+checks lock compatibility. Even line-ending changes count as drift. Unused
+patch files do not count as active patches. Other managers are supported
+only with no patches. Neither mode applies patches or runs an install.
+
+A match describes committed inputs only. It does not authenticate registry
+sources, prove graph reachability or override range applicability, review
+patch behavior, interpret every setting or establish installation safety.
 Keep manager provisioning, frozen installation, runtime and rollout blocked
 until their separate requirements are met.
 
