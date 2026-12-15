@@ -819,6 +819,40 @@ pair but fails AI admission closed behind
 hosted mapping proves the associated queued PR evidence. PR-head AI success must never be copied or relabeled
 onto a merge group.
 
+### Offline queue history audit
+
+For an existing queue that uses two-parent merge commits, compare the
+recorded revisions after integration. Work from a trusted complete local
+clone and independent records from the same repository and target branch.
+Keep those records private. Run this from the platform checkout:
+
+```bash
+python scripts/audit_merge_group.py --repo "$clone" --main "$main_tip" \
+  --base "$queue_base" --group "$tested_group" \
+  --member "1:${tested_a}:${observed_a}:${merge_a}" \
+  --member "2:${tested_b}:${observed_b}:${merge_b}"
+```
+
+Supply full commit IDs. Use the base immediately before the first queue
+member, the successful merge-group run's head and the destination tip read
+after merge. Repeat `--member` in recorded queue order, replacing the example
+PR numbers. Each entry contains the PR number, independently recorded
+successful PR run head, observed final PR head and recorded merge commit.
+Use the run's PR head, not the temporary checkout of a merge preview.
+Do not derive missing tested heads from the parents being audited.
+
+The command compares up to 100 members against the last 4,096 first-parent
+commits. A later PR may bring in a follow-up that the intended merge missed.
+Simple ancestry or equal trees cannot identify the original revision.
+On a mismatch preserve both revisions, review the actual diff with the owner
+and retest outstanding changes in a new PR. Never assume a later edit was lost
+or restore it automatically. Treat missing evidence and unsupported histories
+(including squash, rebase or a shared merge ID) as unconfirmed.
+
+This comparison cannot authenticate inputs, link a PR number to a commit,
+prove workflow results, establish live membership or authorize a merge.
+Verify those separately. No workflow runs this diagnostic.
+
 ## Updating the validation toolchain
 
 Keep direct tool versions in `requirements-dev.txt` for local development.
