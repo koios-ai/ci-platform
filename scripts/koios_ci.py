@@ -318,6 +318,30 @@ class FinalizerAPI(Protocol):
     ) -> dict[str, Any]: ...
 
 
+def _dispatch_creation(dispatch: dict[str, Any], attempt: dict[str, Any], previous: dict[str, Any] | None) -> str:
+    """Check attempt-local clocks before projecting onto the dispatch timeline."""
+    origin = dispatch.get("created_at")
+    created = attempt.get("created_at")
+    updated = attempt.get("updated_at")
+    if (
+        not isinstance(origin, str)
+        or not isinstance(created, str)
+        or not isinstance(updated, str)
+        or not all(_valid_api_timestamp(value) for value in (origin, created, updated))
+    ):
+        raise GitHubAPIError("workflow attempt timestamp is malformed")
+    if created != origin:
+        # The list reports dispatch creation even on the latest retry. The
+        # individual attempt endpoint can report when that retry was created.
+        if previous is None or attempt["run_attempt"] >= dispatch["run_attempt"]:
+            raise GitHubAPIError("workflow attempt does not corroborate dispatch creation")
+        retry_at = datetime.fromisoformat(created.replace("Z", "+00:00"))
+        previous_end = datetime.fromisoformat(previous["updated_at"].replace("Z", "+00:00"))
+        if not previous_end < retry_at <= datetime.fromisoformat(updated.replace("Z", "+00:00")):
+            raise GitHubAPIError("workflow retry timing is ambiguous")
+    return origin
+
+
 class GitHubRestAPI:
     """Small stdlib GitHub REST adapter with bounded pagination and timeouts."""
 
@@ -642,6 +666,16 @@ class GitHubRestAPI:
             matches.append(row)
         for row in matches:
             run_id, run_attempt = row["id"], row["run_attempt"]
+            if (
+                not isinstance(row.get("head_sha"), str)
+                or not SHA_RE.fullmatch(row["head_sha"])
+                or not isinstance(row.get("head_branch"), str)
+                or not row["head_branch"].strip()
+                or not isinstance(row.get("path"), str)
+                or not row["path"].strip()
+            ):
+                raise GitHubAPIError("workflow dispatch source is malformed")
+            previous = None
             for attempt in range(1, run_attempt + 1):
                 attempt_row = (
                     row
@@ -662,8 +696,11 @@ class GitHubRestAPI:
                     or attempt_row["workflow_id"] != workflow_id
                     or attempt_row.get("event") != "workflow_dispatch"
                     or attempt_row.get("display_title") != expected_title
+                    or any(attempt_row.get(field) != row[field] for field in ("path", "head_sha", "head_branch"))
                 ):
                     raise GitHubAPIError("workflow attempt identity does not match the requested dispatch")
+                dispatch_created = _dispatch_creation(row, attempt_row, previous)
+                previous = attempt_row
                 jobs_payload = self.list_run_jobs(repository, run_id, attempt)
                 attempts.append(
                     {
@@ -673,7 +710,7 @@ class GitHubRestAPI:
                         "display_title": attempt_row.get("display_title"),
                         "status": attempt_row.get("status"),
                         "conclusion": attempt_row.get("conclusion"),
-                        "created_at": attempt_row.get("created_at"),
+                        "created_at": dispatch_created,
                         "updated_at": attempt_row.get("updated_at"),
                         "total_jobs": jobs_payload.get("total_count"),
                     }
