@@ -763,7 +763,7 @@ def api_request(
         if method == "GET" and error.code == 404:
             raise ApiNotFoundError(f"GitHub API object not found: {path}") from error
         raise RuntimeError(f"GitHub API {method} {path} failed with HTTP {error.code}") from error
-    except (TimeoutError, urllib.error.URLError) as error:
+    except (OSError, http.client.HTTPException) as error:
         if ambiguous_write and method in {"POST", "PATCH"}:
             raise AmbiguousWriteError("GitHub check write result is ambiguous") from error
         raise RuntimeError(f"GitHub API {method} request failed") from error

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import importlib.util
 import json
 import urllib.error
@@ -973,6 +974,53 @@ def _set_promoter_environment(
         monkeypatch.setenv(name, value)
 
 
+def _ready_event() -> dict[str, Any]:
+    return {
+        "id": 1,
+        "event": "labeled",
+        "actor": {"login": "github-actions[bot]", "type": "Bot", "id": 41898282},
+        "label": {"name": "ai-review-ready"},
+    }
+
+
+def test_ready_history_tracks_event_identity_across_pages(monkeypatch: pytest.MonkeyPatch) -> None:
+    promoter = load_module("promote-ai-review/promote_ai_review.py", "ready_history")
+    first = [{"id": n, "event": "assigned"} for n in range(10, 108)]
+    first.extend([_ready_event(), {**_ready_event(), "id": 2, "event": "unlabeled"}])
+    second: list[Any] = []
+
+    def request(method: str, path: str, *, token: str) -> Any:
+        assert method == "GET" and token == "redacted"
+        prefix = "/repos/koios-ai/example/issues/42/events?per_page=100&page="
+        assert path in {prefix + "1", prefix + "2"}
+        return first if path.endswith("=1") else second
+
+    monkeypatch.setattr(promoter, "api_request", request)
+    before = promoter._ready_history("koios-ai/example", 42, token="redacted")
+    assert before == [(1, "labeled", True), (2, "unlabeled", True)]
+    second.append({**_ready_event(), "id": 3})
+    promoter._confirm_ready_write("koios-ai/example", 42, token="redacted", before=before)
+    second.extend([{**_ready_event(), "id": 4, "event": "unlabeled"}, {**_ready_event(), "id": 5}])
+    with pytest.raises(RuntimeError, match="ownership"):
+        promoter._confirm_ready_write("koios-ai/example", 42, token="redacted", before=before)
+    for malformed in (None, _ready_event(), {**_ready_event(), "id": True}, {"id": 6, "event": "labeled"}):
+        second[:] = [malformed]
+        with pytest.raises(RuntimeError):
+            promoter._ready_history("koios-ai/example", 42, token="redacted")
+
+
+def test_interrupted_history_request_is_a_failed_verification(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module("publish-final-contexts/publish_final_contexts.py", "publisher_history_read")
+
+    class Interrupted:
+        def open(self, request: Any, timeout: int) -> None:
+            raise http.client.IncompleteRead(b"")
+
+    monkeypatch.setattr(module, "_opener", Interrupted)
+    with pytest.raises(RuntimeError, match="request failed"):
+        module.paginated_workflow_runs("koios-ai/example", 123, token="redacted")
+
+
 def test_ai_review_promoter_rechecks_newest_attempt_around_label_write(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1000,6 +1048,8 @@ def test_ai_review_promoter_rechecks_newest_attempt_around_label_write(
         ambiguous_write: bool = False,
     ) -> Any:
         del token, ambiguous_write
+        if path.endswith("/issues/42/events?per_page=100&page=1"):
+            return [_ready_event()] if {"name": "ai-review-ready"} in pull["labels"] else []
         if path.endswith("/pulls/42"):
             return json.loads(json.dumps(pull))
         if path.endswith("/actions/runs/456"):
@@ -1025,7 +1075,7 @@ def test_ai_review_promoter_rechecks_newest_attempt_around_label_write(
     assert output_path.read_text(encoding="utf-8") == "promoted=true\n"
 
 
-@pytest.mark.parametrize("change", ["run", "base"])
+@pytest.mark.parametrize("change", ["run", "base", "history", "replacement", "unconfirmed", "foreign"])
 def test_ai_review_promoter_rolls_back_when_post_write_run_validation_fails(
     change: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -1045,7 +1095,9 @@ def test_ai_review_promoter_rolls_back_when_post_write_run_validation_fails(
     def newest(*args: Any, **kwargs: Any) -> None:
         del args, kwargs
         newest_checks.append(len(newest_checks) + 1)
-        if label_written and change == "base":
+        if label_written and change == "history":
+            raise http.client.IncompleteRead(b"")
+        if label_written and change in {"base", "replacement", "unconfirmed", "foreign"}:
             raise ValueError("live base changed")
 
     def fake_api_request(
@@ -1058,6 +1110,13 @@ def test_ai_review_promoter_rolls_back_when_post_write_run_validation_fails(
     ) -> Any:
         nonlocal label_written
         del token, ambiguous_write
+        if path.endswith("/issues/42/events?per_page=100&page=1"):
+            if not label_written or change == "unconfirmed":
+                return []
+            other = {**_ready_event(), "id": 3, "actor": {"login": "maintainer", "type": "User", "id": 123}}
+            if change == "replacement":
+                return [_ready_event(), {**other, "event": "unlabeled", "id": 2}, other]
+            return [other] if change == "foreign" else [_ready_event()]
         if path.endswith("/pulls/42"):
             return json.loads(json.dumps(pull))
         if path.endswith("/actions/runs/456"):
@@ -1084,11 +1143,14 @@ def test_ai_review_promoter_rolls_back_when_post_write_run_validation_fails(
     )
     monkeypatch.setattr(module.CORE, "assert_newest_prt_attempt", newest)
 
-    with pytest.raises(ValueError, match=r"run identity|live base"):
+    preserve = change in {"replacement", "unconfirmed", "foreign"}
+    with pytest.raises((ValueError, RuntimeError, http.client.IncompleteRead)) as error:
         module.main()
 
     assert newest_checks == ([1, 2] if change == "run" else [1, 2, 3])
-    assert {"name": "ai-review-ready"} not in pull["labels"]
+    if preserve:
+        assert "ownership" in str(error.value)
+    assert ({"name": "ai-review-ready"} in pull["labels"]) == preserve
     assert not output_path.exists()
 
 
