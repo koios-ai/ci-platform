@@ -3,6 +3,8 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -328,23 +330,38 @@ def test_branch_exit_uses_signed_destination() -> None:
     assert scheduled_result(report)["global_coverage"] == pytest.approx(100 * 4 / 6)
 
 
+def fixture_environment() -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith(("GIT_", "COVERAGE_"))}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    return env
+
+
+def git(*args: str) -> str:
+    return subprocess.check_output(["git", *args], text=True, env=fixture_environment()).strip()
+
+
+def measure(source: str, filename: str, env: dict[str, str]) -> dict[str, Any]:
+    config = str(ROOT / "contract/coverage-v1.ini")
+    for args in (
+        ["run", "--rcfile", config, "--source", source, filename],
+        ["json", "--rcfile", config],
+        ["xml", "--rcfile", config],
+    ):
+        subprocess.run([sys.executable, "-I", "-B", "-m", "coverage", *args], check=True, timeout=30, env=env)
+    return json.loads(Path("coverage.json").read_bytes())
+
+
 def test_static_inventory_matches_measured_branch_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import copy
-    import subprocess
-    import sys
 
     module = load_module()
     monkeypatch.chdir(tmp_path)
-    env = {key: value for key, value in os.environ.items() if not key.upper().startswith(("GIT_", "COVERAGE_"))}
-    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    env = fixture_environment()
     src = tmp_path / "src"
     src.mkdir()
     (src / "__init__.py").write_text("", encoding="utf-8")
     (src / "example.py").write_text("def f(x):\n    if x:\n        return 2\n    return 3\nf(True)\n", encoding="utf-8")
     (src / "silent.py").write_text("raise RuntimeError('must never import')\n", encoding="utf-8")
-
-    def git(*args: str) -> str:
-        return subprocess.check_output(["git", *args], text=True, env=env).strip()
 
     git("init", "-q")
     Path("tests").mkdir()
@@ -372,14 +389,7 @@ def test_static_inventory_matches_measured_branch_data(tmp_path: Path, monkeypat
     git("add", "src")
     git("-c", "user.name=CI", "-c", "user.email=ci@example.invalid", "commit", "-qm", "fixture")
     head = git("rev-parse", "HEAD")
-    config = str(ROOT / "contract/coverage-v1.ini")
-    for args in (
-        ["run", "--rcfile", config, "--source", "src", "src/example.py"],
-        ["json", "--rcfile", config],
-        ["xml", "--rcfile", config],
-    ):
-        subprocess.run([sys.executable, "-I", "-B", "-m", "coverage", *args], check=True, timeout=30, env=env)
-    report = json.loads(Path("coverage.json").read_bytes())
+    report = measure("src", "src/example.py", env)
     assert scheduled_result(report)["global_coverage"] == pytest.approx(100 * 5 / 8)
 
     def check(value: dict[str, Any]) -> None:
@@ -465,3 +475,44 @@ def test_static_inventory_matches_measured_branch_data(tmp_path: Path, monkeypat
     # Candidate checkout edits must not change the independently parsed source.
     (src / "silent.py").write_text("", encoding="utf-8")
     check(report)
+
+
+@pytest.mark.parametrize("case", ["sibling", "no-branch", "namespace"])
+def test_inventory_against_producer_discovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    module = load_module()
+    monkeypatch.chdir(tmp_path)
+    env = fixture_environment()
+    Path("app").mkdir()
+    Path("app/__init__.py").write_bytes(b"")
+    Path("app/run.py").write_bytes(
+        b"def f(x):\n    if x:  # pragma: no branch\n        return 2\n    return 3\nf(True)\n"
+    )
+    if case == "sibling":
+        Path("app.py").write_bytes(b"raise RuntimeError('sibling')\n")
+        Path("other.py").write_bytes(b"VALUE=1\n")
+    if case == "namespace":
+        Path("app/ns").mkdir()
+        Path("app/ns/unused.py").write_bytes(b"raise RuntimeError('unimported')\n")
+    git("init", "-q")
+    git("add", ".")
+    git("-c", "user.name=CI", "-c", "user.email=ci@example.invalid", "commit", "-qm", "fixture")
+    head = git("rev-parse", "HEAD")
+    report = measure("app", "app/run.py", env)
+    if case == "namespace":
+        assert str(Path("app/ns/unused.py")) not in report["files"]
+        with pytest.raises(ValueError, match="inventory"):
+            module._check_source_inventory(report, head, ["app"])
+        return
+    if case == "sibling":
+        assert set(module._tracked_sources(head, ["other"])) == {"other.py"}
+        assert "app.py" not in report["files"]
+    module._check_source_inventory(report, head, ["app"])
+    module._check_xml(report, Path("coverage.xml").read_bytes(), ["app"])
+    if case == "no-branch":
+        record = report["files"][str(Path("app/run.py"))]
+        assert record["missing_branches"] == [] and record["executed_branches"] == [[2, 3]]
+        record["executed_branches"] = [[2, 99]]
+        scheduled_result(report)
+        module._check_xml(report, Path("coverage.xml").read_bytes(), ["app"])
+        with pytest.raises(ValueError, match="tracked source"):
+            module._check_source_inventory(report, head, ["app"])

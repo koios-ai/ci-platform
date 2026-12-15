@@ -428,19 +428,26 @@ def _source_git(*args: str, objects: bytes = b"") -> bytes:
 
 
 def _tracked_sources(head: str, sources: list[str]) -> dict[str, tuple[str, int]]:
-    raw = _source_git("ls-tree", "-rzl", "--full-tree", head)
+    raw = _source_git("ls-tree", "-rzlt", "--full-tree", head)
+    records = [line.split(b"\t", 1) for line in raw.split(b"\0") if line]
+    # A directory selector takes precedence over a same-named sibling module.
+    exact = {name.decode("utf-8") for _, name in records}
+    fallbacks = set(sources) - exact
     files: dict[str, tuple[str, int]] = {}
     found: set[str] = set()
     size = 0
-    for line in raw.split(b"\0"):
-        if not line:
+    for header, name in records:
+        mode, kind, oid, raw_size = header.split()
+        if kind == b"tree":
             continue
-        header, name = line.split(b"\t", 1)
         path = name.decode("utf-8")
-        matching = {src for src in sources if path in {src, src + ".py"} or path.startswith(src + "/")}
+        matching = {
+            src
+            for src in sources
+            if path == src or path.startswith(src + "/") or (src in fallbacks and path == src + ".py")
+        }
         if not matching:
             continue
-        mode, kind, oid, raw_size = header.split()
         if kind != b"blob" or mode not in {b"100644", b"100755"} or "\\" in path:
             raise ValueError("coverage sources require ordinary tracked files")
         if not path.endswith(".py"):
@@ -481,25 +488,41 @@ def _check_source_inventory(report: Mapping[str, Any], head: str, sources: list[
                 pending.clear()
 
 
-def _check_batch(paths: dict[str, str], rows: Mapping[str, Any], output: pathlib.Path) -> None:
+def _reference_files(paths: dict[str, str], output: pathlib.Path, *, all_exits: bool = False) -> dict[str, Any]:
     reference = coverage.Coverage(data_file=None, config_file=False, branch=True)
+    if all_exits:
+        # Keep the protected measurement unchanged. Discover destinations
+        # suppressed by partial-branch annotations only in this static pass.
+        reference.set_option("report:partial_branches", ["(?!)"])
+        reference.set_option("report:partial_branches_always", ["(?!)"])
     reference.get_data().add_arcs({name: [] for name in paths})
     reference.json_report(morfs=list(paths), outfile=str(output))
     entries = json.loads(output.read_bytes(), object_pairs_hook=_unique_items)["files"]
     if len(entries) != len(paths):
         raise ValueError("incomplete coverage reference")
+    return dict(entries)
+
+
+def _check_batch(paths: dict[str, str], rows: Mapping[str, Any], output: pathlib.Path) -> None:
+    entries = _reference_files(paths, output)
+    expanded = None
     for name, expected in entries.items():
         path = paths[str(pathlib.Path(name).resolve())]
         entry = rows[path]
         executed, missing, excluded = _entry_lines(entry, path)
         known = _arcs(expected["missing_branches"])
+        possible = known
+        if len(known) != expected["summary"]["num_branches"]:
+            if expanded is None:
+                expanded = _reference_files(paths, output, all_exits=True)
+            possible = _arcs(expanded[name]["missing_branches"])
         hits = _arcs(entry["executed_branches"])
         misses = _arcs(entry["missing_branches"])
         if (
             executed | missing != set(expected["missing_lines"])
             or excluded != set(expected["excluded_lines"])
             or entry["summary"]["num_branches"] != expected["summary"]["num_branches"]
-            or not misses <= known <= hits | misses
+            or not misses <= known <= hits | misses <= possible
         ):
             raise ValueError(f"coverage differs from tracked source: {path}")
 

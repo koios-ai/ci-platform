@@ -607,7 +607,12 @@ report must account for the same files, statements, exclusions, branch
 counts and expected branch destinations. Source roots must each include
 tracked Python. Limit the inventory to 10,000 files, 2 MB per file and
 25 MB of source in total. Check compatibility locally before any trial,
-especially for unimported modules and namespace packages.
+especially for unimported modules and namespace packages. If the producer
+omits a file in a directory without an `__init__.py`, verification stops.
+Keep the native workflow until a separate producer review proves parity.
+A directory selector takes precedence over a sibling module of the same
+name. A second static pass checks possible branch destinations even when
+a partial-branch annotation suppresses reporting of missing exits.
 
 The accompanying `coverage.xml` must match the JSON file inventory,
 line hits and overall line and branch counts. Ambiguous source paths
