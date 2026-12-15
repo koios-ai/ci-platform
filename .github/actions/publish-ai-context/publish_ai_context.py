@@ -479,6 +479,7 @@ def main() -> None:
     CORE.assert_newest_prt_attempt(
         run,
         pull=pull,
+        workflow_sha=runtime["workflow_sha"],
         repository=repository,
         token=token,
     )
@@ -522,10 +523,11 @@ def main() -> None:
     CORE.assert_newest_prt_attempt(
         run,
         pull=pull,
+        workflow_sha=runtime["workflow_sha"],
         repository=repository,
         token=token,
     )
-    check_id = CORE._upsert_check(repository, payload, token=token)
+    check_id = CORE._upsert_check(repository, payload, workflow_sha=runtime["workflow_sha"], token=token)
     try:
         pull = _fetch_pull(
             repository,
@@ -537,6 +539,7 @@ def main() -> None:
         CORE.assert_newest_prt_attempt(
             run,
             pull=pull,
+            workflow_sha=runtime["workflow_sha"],
             repository=repository,
             token=token,
         )
@@ -567,6 +570,7 @@ def main() -> None:
         CORE.assert_newest_prt_attempt(
             run,
             pull=pull,
+            workflow_sha=runtime["workflow_sha"],
             repository=repository,
             token=token,
         )

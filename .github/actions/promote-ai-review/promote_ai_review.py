@@ -434,6 +434,7 @@ def main() -> None:
     CORE.assert_newest_prt_attempt(
         run,
         pull=pull,
+        workflow_sha=runtime["workflow_sha"],
         repository=repository,
         token=token,
     )
@@ -470,6 +471,7 @@ def main() -> None:
     CORE.assert_newest_prt_attempt(
         run,
         pull=pull,
+        workflow_sha=runtime["workflow_sha"],
         repository=repository,
         token=token,
     )
@@ -505,6 +507,13 @@ def main() -> None:
             pull=promoted,
             repository=repository,
             number=number,
+        )
+        CORE.assert_newest_prt_attempt(
+            run,
+            pull=promoted,
+            workflow_sha=runtime["workflow_sha"],
+            repository=repository,
+            token=token,
         )
     except (ValueError, RuntimeError):
         if write_started:

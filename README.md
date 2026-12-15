@@ -496,6 +496,16 @@ repository identities to match the target repository, and the workflow source
 to be exactly `refs/heads/main`. A PR targeting a release or feature branch
 cannot invoke a privileged controller from that branch's altered workflow.
 
+The check publishers and AI review promoter also read the exact
+[main branch reference](https://docs.github.com/en/rest/git/refs#get-a-reference)
+with their existing read access. The PR base and the live commit must both
+match the protected workflow SHA. Publishers repeat the read after listing
+prior checks, immediately before writing. If a later freshness check fails,
+they attempt cancellation and verify the result. The promoter rechecks the
+run and branch after adding the label and rolls back on failure. These reads
+cannot make publication atomic or guarantee that the branch stays current
+until merge. Keep the merge-time checks and rollout blockers in place.
+
 The label invalidator is now implemented as a consumer template and an
 installed platform canary workflow. The canary checks out the immutable
 workflow revision and compares the checkout commit with the trusted event
