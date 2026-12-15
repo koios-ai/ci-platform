@@ -3062,7 +3062,25 @@ def _provider_failure(provider: ProviderIdentity, evidence: list[str]) -> tuple[
     return code, f"{provider.name} reported {marker!r}"
 
 
-def _clear_architecture_review(review: Mapping[str, Any], head_sha: str) -> bool:
+def _has_body_findings(body: str) -> bool:
+    if "actionable-architecture-row" in body.casefold():
+        return True
+    # Provider sections can be quoted, collapsed, or represented only by
+    # a badge. Do not treat a mention in ordinary prose as a section.
+    for raw in body.splitlines():
+        line = " ".join(raw.split()).lstrip("> ")
+        if re.match(r"(?:#{1,6} |<h[1-6]> *)(?:architecture review|outside the diff)\b", line, re.IGNORECASE):
+            return True
+        line = line.casefold()
+        if re.search(r"""\b(?:src|srcset) *= *["'][^"']*/outside-diff(?:-dark)?\.svg\b""", line):
+            return True
+        label = line.removeprefix("<summary>").lstrip(" *\u26a0\ufe0f")
+        if re.match(r"outside diff (?:range )?comments *(?:$|[:(\[0-9*]|</summary>)", label):
+            return True
+    return False
+
+
+def _clear_body_review(review: Mapping[str, Any], head_sha: str) -> bool:
     # Body-only findings have no thread resolution. A later review of the
     # same commit cannot establish that the finding was addressed.
     commit = review.get("commit_id")
@@ -3071,12 +3089,7 @@ def _clear_architecture_review(review: Mapping[str, Any], head_sha: str) -> bool
     if commit != head_sha:
         return True
     body = review.get("body")
-    return (
-        isinstance(body, str)
-        and len(body) <= MAX_EXTERNAL_STRING_CHARS
-        and "actionable-architecture-row" not in body.casefold()
-        and not re.search(r"^[ \t]*#{1,6}[ \t]+architecture[ \t]+review\b", body, re.IGNORECASE | re.MULTILINE)
-    )
+    return isinstance(body, str) and len(body) <= MAX_EXTERNAL_STRING_CHARS and not _has_body_findings(body)
 
 
 def _evaluate_provider_snapshot(
@@ -3389,10 +3402,10 @@ def _evaluate_provider_snapshot(
             blockers.append(failure)
             continue
         if provider.name == "coderabbit" and (
-            not review_body.strip() or not all(_clear_architecture_review(row, head_sha) for row in provider_reviews)
+            not review_body.strip() or not all(_clear_body_review(row, head_sha) for row in provider_reviews)
         ):
             blockers.append(
-                ("coderabbit-evidence-invalid", "CodeRabbit review is empty or architecture findings are not cleared")
+                ("coderabbit-evidence-invalid", "CodeRabbit review is empty or contains unresolved body findings")
             )
             continue
         app = latest_delivery.get("performed_via_github_app")

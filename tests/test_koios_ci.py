@@ -1051,6 +1051,26 @@ def test_malformed_unresolved_provider_thread_fails_closed(
         ("\t \n", HEAD, None, False),
         ("### Architecture review (2)", NEW_HEAD, "Review complete", True),
         ("The architecture review is complete.", HEAD, None, True),
+        ("### ARCH\u0130TECTURE REVIEW (1)", HEAD, None, False),
+        ("### Outside the diff (1)", HEAD, None, False),
+        ("Feedback\r\n > ### OUTSIDE\tTHE DIFF (2)", HEAD, "Review complete", False),
+        ("<h3>Outside the diff (1)</h3>", HEAD, None, False),
+        ("<summary>Outside diff range comments (1)</summary>", HEAD, None, False),
+        ("> **\u26a0\ufe0f Outside diff range comments (2)**", HEAD, None, False),
+        ("> <summary>\u26a0\ufe0f Outside diff range comments (3)</summary><blockquote>", HEAD, None, False),
+        ('<summary><img src="/icons/outside-diff.svg"> 1</summary>', HEAD, "Review complete", False),
+        ('<source srcset="/icons/outside-diff-dark.svg">', HEAD, None, False),
+        ("Outside diff comments:\nReview finding", HEAD, None, False),
+        ("Feedback\nOutside diff comments:", HEAD, "Review complete", False),
+        ("### Outside the diff (1)", NEW_HEAD, "Review complete", True),
+        ("The changes outside the diff have been reviewed.", HEAD, None, True),
+        ("There were no outside diff comments.", HEAD, None, True),
+        ("Outside diff range comments are not present.", HEAD, None, True),
+        ("Outside diff range comments:", HEAD, "Review complete", False),
+        ("Outside diff range comments", HEAD, None, False),
+        ("<summary>Outside diff range comments</summary>", HEAD, None, False),
+        ("Outside diff comments (1)", HEAD, None, False),
+        ("See the file named outside-diff.svg in the repository.", HEAD, None, True),
     ],
 )
 def test_coderabbit_formal_findings_in_both_evaluators(
@@ -1070,7 +1090,9 @@ def test_coderabbit_formal_findings_in_both_evaluators(
         snapshot["reviews"].append(
             dict(copy.deepcopy(first), id=51, submitted_at="2026-07-27T10:03:00Z", body=followup, commit_id=HEAD)
         )
-    snapshot["reviews"].append(dict(first, id=52, user={"login": "other"}, body="### Architecture review (1)"))
+    snapshot["reviews"].append(
+        dict(first, id=52, user={"login": "other"}, body="### Architecture review (1)\n> ### Outside the diff (1)")
+    )
     statuses, blockers, pending = platform._evaluate_provider_snapshot(snapshot, HEAD, platform.DEFAULT_PROVIDERS)
     passed, _, _ = consumer.evaluate_provider(
         "coderabbit",
