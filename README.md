@@ -597,6 +597,41 @@ summary reports the individual job outcomes and deliberately fails until
 supervisor integrity, hosted delivery, failure notification and recovery
 have been independently verified. Existing deployment controls are unchanged.
 
+### Check schedule delivery from outside the workflow
+
+A scheduled workflow cannot report its own silence. From a trusted local
+checkout with a signed-in GitHub CLI and read access to the repository and
+Actions, check each expected job separately. For example, to look for one
+daily job within the previous 28 hours:
+
+```bash
+python -I -B scripts/audit_schedule.py --repo "$owner/$repo" \
+  --workflow scheduled.yml --job 'Daily validation' --max-age-minutes 1680
+```
+
+This command sends only GET requests to GitHub.com. It schedules nothing.
+Use the exact repository spelling, workflow filename and displayed job name.
+Allow for runner delays. The window uses the original run creation time,
+so retrying an old run cannot reset the clock. The diagnostic reads the
+current default branch and workflow state, then checks the scheduled runs
+in that window, newest first. It reads jobs from the indicated attempt.
+Skipped instances of the named job in a successful workflow do not count.
+This matters when several schedules share one file.
+
+- Exit 0 reports a successful execution in the window, including the run ID,
+  attempt and creation time. It does not prove that every tick fired, the
+  current commit passed, the workflow still declares the schedule or an
+  external report arrived.
+- Exit 1 reports an inactive workflow, no execution, work still in progress
+  or a non-successful result. An unfinished or failed newer run stops the
+  search, even if a different job caused it. Inspect the run before acting.
+- Exit 2 means invalid input or inconclusive evidence. Use a window of
+  1 to 44,640 minutes. More than 100 runs in a window or 100 jobs in an
+  inspected attempt, incomplete data and ambiguous job names stop the check.
+
+This is a point-in-time observation. Repeat it after a change or an unfinished
+run. Never use it to authorize a merge, deployment or platform rollout.
+
 ## Heavy final evidence
 
 `reusable-final.yml` runs from an immutable full platform SHA with read-only
