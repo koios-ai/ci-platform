@@ -318,6 +318,12 @@ that review, its successful exact-head `CodeRabbit` check from the same App,
 complete review-thread pagination, zero unresolved provider threads, and no
 failure, quota, or outage marker. Duplicate IDs, malformed timestamps, stale
 heads, wrong Apps, skipped reviews, and incomplete pagination fail closed.
+The latest CodeRabbit review must contain text. Both readers also check
+every CodeRabbit review of that commit for architecture headings or row
+markers. Those findings live outside inline threads. A later comment on the
+same commit cannot clear them. Review the fix on a new commit, with fresh
+provider evidence. Unresolved inline threads still block across commits.
+
 Codex has no assumed native check and remains disabled unless a protected
 hosted-canary flag proves the exact native review/App-delivery shapes. Even
 with that flag, only a current-head native Codex review whose complete trimmed

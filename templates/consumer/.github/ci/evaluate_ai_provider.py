@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -335,6 +336,23 @@ def _login(value: Mapping[str, Any]) -> str:
     return str(user.get("login", "")) if isinstance(user, Mapping) else ""
 
 
+def _clear_architecture_review(review: Mapping[str, Any], head_sha: str) -> bool:
+    # Body-only findings have no thread resolution. A later review of the
+    # same commit cannot establish that the finding was addressed.
+    commit = review.get("commit_id")
+    if not isinstance(commit, str) or not re.fullmatch(r"[a-f0-9]{40}", commit):
+        return False
+    if commit != head_sha:
+        return True
+    body = review.get("body")
+    return (
+        isinstance(body, str)
+        and len(body) <= 200_000
+        and "actionable-architecture-row" not in body.casefold()
+        and not re.search(r"^[ \t]*#{1,6}[ \t]+architecture[ \t]+review\b", body, re.IGNORECASE | re.MULTILINE)
+    )
+
+
 def failure_markers(*texts: Any) -> list[str]:
     combined = "\n".join(str(text or "").lower() for text in texts)
     return sorted({marker for marker in FAILURE_MARKERS if marker in combined})
@@ -452,6 +470,10 @@ def evaluate_provider(
         and latest.get("state") in {"APPROVED", "COMMENTED"}
         and isinstance(review_body, str)
         and len(review_body) <= 200_000
+        and (
+            provider != "coderabbit"
+            or (bool(review_body.strip()) and all(_clear_architecture_review(row, head_sha) for row in bot_reviews))
+        )
     )
     delivery_valid = (
         bool(delivery)

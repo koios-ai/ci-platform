@@ -1039,6 +1039,55 @@ def test_malformed_unresolved_provider_thread_fails_closed(
     assert "provider-evidence-malformed" in blocker_codes(result)
 
 
+@pytest.mark.parametrize(
+    ("body", "commit_id", "followup", "expected"),
+    [
+        ("<!-- actionable-architecture-row:start -->", HEAD, None, False),
+        ("<!-- actionable-architecture-row:end -->", HEAD, "Review complete", False),
+        ("  ### ARCHITECTURE review (1)\r\nAn observation", HEAD, None, False),
+        ("### Architecture review", HEAD, "   ", False),
+        ("### Architecture review (2)", None, "Review complete", False),
+        ("### Architecture review (1)", NEW_HEAD, "", False),
+        ("\t \n", HEAD, None, False),
+        ("### Architecture review (2)", NEW_HEAD, "Review complete", True),
+        ("The architecture review is complete.", HEAD, None, True),
+    ],
+)
+def test_coderabbit_formal_findings_in_both_evaluators(
+    body: str, commit_id: str | None, followup: str | None, expected: bool
+) -> None:
+    platform = load_module("koios_ci_review_body")
+    evaluator = ROOT / "templates/consumer/.github/ci/evaluate_ai_provider.py"
+    spec = importlib.util.spec_from_file_location("consumer_review_body", evaluator)
+    assert spec and spec.loader
+    consumer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(consumer)
+
+    snapshot = provider_snapshot()
+    first = snapshot["reviews"][0]
+    first.update(body=body, commit_id=commit_id)
+    if followup is not None:
+        snapshot["reviews"].append(
+            dict(copy.deepcopy(first), id=51, submitted_at="2026-07-27T10:03:00Z", body=followup, commit_id=HEAD)
+        )
+    snapshot["reviews"].append(dict(first, id=52, user={"login": "other"}, body="### Architecture review (1)"))
+    statuses, blockers, pending = platform._evaluate_provider_snapshot(snapshot, HEAD, platform.DEFAULT_PROVIDERS)
+    passed, _, _ = consumer.evaluate_provider(
+        "coderabbit",
+        head_sha=HEAD,
+        reviews=snapshot["reviews"],
+        issue_comments=snapshot["issue_comments"],
+        review_comments=snapshot["review_comments"],
+        checks=snapshot["checks"],
+        threads=[],
+    )
+    assert (statuses["coderabbit"] == "passed", passed) == (expected, expected)
+    assert statuses["codex"] == "passed"
+    assert not pending
+    if not expected:
+        assert [code for code, _ in blockers] == ["coderabbit-evidence-invalid"]
+
+
 def test_newer_stale_provider_review_never_mints_pass(tmp_path: Path) -> None:
     module = load_module("koios_ci_provider_newer_stale_head")
     snapshot = provider_snapshot()
