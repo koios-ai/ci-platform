@@ -1,4 +1,4 @@
-"""Compare pnpm workspace membership and local links at one commit. No install or runtime approval."""
+"""Compare pnpm workspace links, patch inputs and registry graphs offline. No install or runtime approval."""
 
 from __future__ import annotations
 
@@ -368,13 +368,7 @@ def _patch_inventory(files: dict[str, bytes]) -> dict[str, tuple[str, str, str]]
         checksum = base64.b32encode(legacy).rstrip(b"=").lower().decode("ascii")
         if locked[selector] != {"hash": checksum, "path": path}:
             raise ValueError("patch path or checksum mismatch")
-        resolution = _mapping(_mapping(packages.get(selector)).get("resolution"))
-        integrity = resolution.get("integrity")
-        if resolution.keys() != {"integrity"} or not isinstance(integrity, str) or not integrity.startswith("sha512-"):
-            raise ValueError("unsupported patch target")
-        digest = base64.b64decode(integrity[7:], validate=True)
-        if len(digest) != 64 or base64.b64encode(digest).decode("ascii") != integrity[7:]:
-            raise ValueError("invalid patch target integrity")
+        integrity = _package_integrity(packages.get(selector))
         inventory[selector] = (path, hashlib.sha256(raw).hexdigest(), integrity)
         checksums[selector] = checksum
     _check_references(lock, checksums)
@@ -389,14 +383,109 @@ def compare_patches(base: dict[str, bytes], candidate: dict[str, bytes]) -> int:
     return len(original)
 
 
+def _package_integrity(package: Any) -> str:
+    resolution = _mapping(_mapping(package).get("resolution"))
+    integrity = resolution.get("integrity")
+    if resolution.keys() != {"integrity"} or not isinstance(integrity, str) or not integrity.startswith("sha512-"):
+        raise ValueError("unsupported package resolution")
+    digest = base64.b64decode(integrity[7:], validate=True)
+    if len(digest) != 64 or base64.b64encode(digest).decode("ascii") != integrity[7:]:
+        raise ValueError("invalid package integrity")
+    return integrity
+
+
+def _snapshot_target(name: str, value: Any, overrides: dict[str, Any]) -> str:
+    if not PACKAGE.fullmatch(name) or not isinstance(value, str):
+        raise ValueError("malformed dependency edge")
+    # Only an explicit, unqualified registry override can rename an edge.
+    override = overrides.get(name)
+    if isinstance(override, str) and override.startswith("npm:"):
+        name = override[4:].rpartition("@")[0]
+        if not PACKAGE.fullmatch(name) or not value.startswith(name + "@"):
+            raise ValueError("alias target differs from override")
+        value = value[len(name) + 1 :]
+    _release(value)
+    return name + "@" + value
+
+
+def dependency_graph(lock: dict[str, Any]) -> dict[str, int]:
+    """Check registry records after workspace comparison. Links are already bound to importers."""
+    if lock.keys() - {
+        "lockfileVersion",
+        "settings",
+        "catalogs",
+        "overrides",
+        "patchedDependencies",
+        "importers",
+        "packages",
+        "snapshots",
+    }:
+        raise ValueError("unsupported graph section")
+    packages = _mapping(lock.get("packages"))
+    snapshots = _mapping(lock.get("snapshots"))
+    overrides = _mapping(lock.get("overrides", {}))
+    pending: list[str] = []
+    for importer in _mapping(lock.get("importers")).values():
+        for group in GROUPS:
+            for name, entry in _mapping(_mapping(importer).get(group, {})).items():
+                version = _mapping(entry).get("version")
+                if isinstance(version, str) and version.startswith("link:"):
+                    continue
+                pending.append(_snapshot_target(name, version, overrides))
+    roots = len(pending)
+    seen: set[str] = set()
+    releases: set[str] = set()
+    edges = 0
+    while pending:
+        key = pending.pop()
+        if key in seen:
+            continue
+        seen.add(key)
+        # Peer and patch suffixes identify distinct graph nodes, even when
+        # several nodes share the same package and integrity record.
+        selector = key.partition("(")[0]
+        if selector not in releases:
+            package = _mapping(packages.get(selector))
+            if package.keys() - {
+                "resolution",
+                "engines",
+                "cpu",
+                "os",
+                "libc",
+                "hasBin",
+                "deprecated",
+                "peerDependencies",
+                "peerDependenciesMeta",
+                "bundledDependencies",
+            }:
+                raise ValueError("unsupported package section")
+            _package_integrity(package)
+            releases.add(selector)
+        record = _mapping(snapshots.get(key))
+        if record.keys() - {"dependencies", "optionalDependencies", "optional", "transitivePeerDependencies"}:
+            raise ValueError("unsupported snapshot section")
+        required = _mapping(record.get("dependencies", {}))
+        optional = _mapping(record.get("optionalDependencies", {}))
+        if required.keys() & optional.keys():
+            raise ValueError("ambiguous dependency edge")
+        for group_edges in (required, optional):
+            for name, target in group_edges.items():
+                pending.append(_snapshot_target(name, target, overrides))
+                edges += 1
+    if not roots or seen != snapshots.keys() or releases != packages.keys():
+        raise ValueError("empty or unreachable registry inventory")
+    return {"packages": len(releases), "snapshots": len(seen), "registry_roots": roots, "snapshot_edges": edges}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repo", type=Path)
     parser.add_argument("commit")
     parser.add_argument("--patch-base", help="compare active patch inputs against a reviewed ancestor commit")
+    parser.add_argument("--check-graph", action="store_true", help="trace registry references from every importer")
     args = parser.parse_args()
     try:
-        candidate = snapshot(args.repo, args.commit, include_patches=args.patch_base is not None)
+        candidate = snapshot(args.repo, args.commit, include_patches=args.patch_base is not None or args.check_graph)
         report: dict[str, Any] = {
             "commit": args.commit,
             "comparison": "workspace membership and importer links only",
@@ -413,6 +502,11 @@ def main() -> None:
                 patch_base=args.patch_base,
                 unchanged_patches=compare_patches(base, candidate),
             )
+        if args.check_graph:
+            if args.patch_base is None and _patch_inventory(candidate):
+                raise ValueError("provide a reviewed patch base")
+            report["registry_graph"] = dependency_graph(_yaml(candidate["pnpm-lock.yaml"]))
+            report["comparison"] = report["comparison"].removesuffix(" only") + " and registry graph"
     except (OSError, ValueError, RecursionError, yaml.YAMLError, subprocess.SubprocessError):
         parser.error("workspace comparison failed")
     print(json.dumps(report))

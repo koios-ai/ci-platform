@@ -941,11 +941,28 @@ checks lock compatibility. Even line-ending changes count as drift. Unused
 patch files do not count as active patches. Other managers are supported
 only with no patches. Neither mode applies patches or runs an install.
 
-A match describes committed inputs only. It does not authenticate registry
-sources, prove graph reachability or override range applicability, review
-patch behavior, interpret every setting or establish installation safety.
-Keep manager provisioning, frozen installation, runtime and rollout blocked
-until their separate requirements are met.
+Add `--check-graph` to trace the candidate's registry dependencies from all
+workspace importers. For a patched workspace also supply `--patch-base` as
+above. The graph check applies to the candidate only.
+
+```bash
+python -I -B scripts/verify_pnpm_workspace.py "$LOCAL_REPOSITORY" "$COMMIT_SHA" --check-graph
+```
+
+This mode counts direct registry references and follows both required and
+optional edges, including cycles. It keeps the full peer and patch suffixes
+when identifying snapshots. Multiple snapshots may share one package
+record. Each reached package must have a single canonical SHA-512 integrity
+value. Missing and unreachable records fail the check. Only explicit
+package-name overrides can redirect a transitive edge to an npm alias.
+Workspace links resolve through the checked importers. Peer declarations
+and bundled dependency metadata do not add graph edges.
+
+These checks describe committed inputs only. They do not download or
+authenticate tarballs, verify version ranges or peer compatibility, inspect
+bundled files or prove that package installation is safe. Run an isolated
+frozen install and verify the resulting inventory separately. Keep manager
+provisioning, runtime and rollout blocked until their own requirements are met.
 
 ## Local verification
 
