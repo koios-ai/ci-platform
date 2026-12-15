@@ -7,6 +7,7 @@ import binascii
 import contextlib
 import datetime as dt
 import hashlib
+import http.client
 import json
 import os
 import pathlib
@@ -762,7 +763,7 @@ def api_request(
         if method == "GET" and error.code == 404:
             raise ApiNotFoundError(f"GitHub API object not found: {path}") from error
         raise RuntimeError(f"GitHub API {method} {path} failed with HTTP {error.code}") from error
-    except (TimeoutError, urllib.error.URLError) as error:
+    except (OSError, http.client.HTTPException) as error:
         if ambiguous_write and method in {"POST", "PATCH"}:
             raise AmbiguousWriteError("GitHub check write result is ambiguous") from error
         raise RuntimeError(f"GitHub API {method} request failed") from error
@@ -1252,13 +1253,37 @@ def _is_effective_prt_candidate(run: Mapping[str, Any]) -> bool:
     return True
 
 
+def _assert_live_base(repository: str, workflow_sha: str, *, token: str) -> None:
+    """The protected workflow must still be running from the actual branch tip."""
+    if not isinstance(workflow_sha, str) or not FULL_SHA.fullmatch(workflow_sha) or workflow_sha == "0" * 40:
+        raise ValueError("live base requires a nonzero workflow commit")
+    try:
+        ref = api_request("GET", f"/repos/{repository}/git/ref/heads/{DEFAULT_BRANCH}", token=token)
+    except (OSError, http.client.HTTPException) as exc:
+        # A truncated response must enter the post-write cancellation path.
+        raise RuntimeError("live base read interrupted") from exc
+    target = ref.get("object") if isinstance(ref, Mapping) else None
+    if (
+        not isinstance(ref, Mapping)
+        or ref.get("ref") != f"refs/heads/{DEFAULT_BRANCH}"
+        or not isinstance(target, Mapping)
+        or target.get("type") != "commit"
+        or target.get("sha") != workflow_sha
+    ):
+        raise ValueError("live base does not match the protected workflow commit")
+
+
 def assert_newest_prt_attempt(
     current: Mapping[str, Any],
     *,
     pull: Mapping[str, Any],
+    workflow_sha: str,
     repository: str,
     token: str,
 ) -> None:
+    base = pull.get("base")
+    if not isinstance(base, Mapping) or base.get("ref") != DEFAULT_BRANCH or base.get("sha") != workflow_sha:
+        raise ValueError("pull request base changed from the protected workflow commit")
     workflow_id = current.get("workflow_id")
     if isinstance(workflow_id, bool) or not isinstance(workflow_id, int):
         raise ValueError("publisher workflow ID is malformed")
@@ -1282,12 +1307,14 @@ def assert_newest_prt_attempt(
     newest = max(candidates, key=_candidate_run_key)
     if _candidate_run_key(newest) != _candidate_run_key(current):
         raise ValueError("publisher run is superseded by a newer run or attempt")
+    _assert_live_base(repository, workflow_sha, token=token)
 
 
 def _upsert_check(
     repository: str,
     payload: Mapping[str, Any],
     *,
+    workflow_sha: str,
     token: str,
 ) -> int:
     checks = paginated_check_runs(
@@ -1311,6 +1338,8 @@ def _upsert_check(
         method = "PATCH"
         path = f"/repos/{repository}/check-runs/{prior['id']}"
         update_payload.pop("head_sha", None)
+    # Listing prior checks can span multiple pages. Refresh after that work.
+    _assert_live_base(repository, workflow_sha, token=token)
     try:
         response = api_request(
             method,
@@ -1349,7 +1378,7 @@ def _cancel_written_check(
     expected["conclusion"] = "cancelled"
     expected["output"] = {
         "title": f"{payload['name']}: cancelled",
-        "summary": "The pull-request head changed during publication.",
+        "summary": "Publication could no longer be verified.",
     }
     update = dict(expected)
     update.pop("head_sha", None)
@@ -1427,6 +1456,7 @@ def main() -> None:
     assert_newest_prt_attempt(
         run,
         pull=pull,
+        workflow_sha=runtime["workflow_sha"],
         repository=repository,
         token=token,
     )
@@ -1482,15 +1512,17 @@ def main() -> None:
     assert_newest_prt_attempt(
         run,
         pull=pull,
+        workflow_sha=runtime["workflow_sha"],
         repository=repository,
         token=token,
     )
-    check_id = _upsert_check(repository, payload, token=token)
+    check_id = _upsert_check(repository, payload, workflow_sha=runtime["workflow_sha"], token=token)
     try:
         pull = _fetch_pull(repository, number, head_sha, token=token)
         assert_newest_prt_attempt(
             run,
             pull=pull,
+            workflow_sha=runtime["workflow_sha"],
             repository=repository,
             token=token,
         )
@@ -1515,6 +1547,7 @@ def main() -> None:
         assert_newest_prt_attempt(
             run,
             pull=pull,
+            workflow_sha=runtime["workflow_sha"],
             repository=repository,
             token=token,
         )

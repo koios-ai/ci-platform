@@ -496,6 +496,16 @@ repository identities to match the target repository, and the workflow source
 to be exactly `refs/heads/main`. A PR targeting a release or feature branch
 cannot invoke a privileged controller from that branch's altered workflow.
 
+The check publishers and AI review promoter also read the exact
+[main branch reference](https://docs.github.com/en/rest/git/refs#get-a-reference)
+with their existing read access. The PR base and the live commit must both
+match the protected workflow SHA. Publishers repeat the read after listing
+prior checks, immediately before writing. If a later freshness check fails,
+they attempt cancellation and verify the result. The promoter rechecks the
+run and branch after adding the label and checks ownership before rollback. These reads
+cannot make publication atomic or guarantee that the branch stays current
+until merge. Keep the merge-time checks and rollout blockers in place.
+
 The label invalidator is now implemented as a consumer template and an
 installed platform canary workflow. The canary checks out the immutable
 workflow revision and compares the checkout commit with the trusted event
@@ -557,8 +567,16 @@ read back successful, same-run, platform-owned checks, the metadata-only
 `promote-ai-review` job revalidates the PR, current protected workflow source,
 immutable platform source, current Actions run, complete workflow history, and
 both checks. It then adds `ai-review-ready`, reads the label back, repeats the
-current-head/run validation, and rolls the label back on any post-write
-failure. Newest-attempt validation happens immediately before the label write.
+current-head/run validation and checks the [issue event history](https://docs.github.com/en/rest/issues/events#list-issue-events).
+Newest-attempt validation happens immediately before the label write.
+Success and rollback both require exactly one new ready-label transition by
+the GitHub Actions bot compared with the pre-write history. Interrupted
+verification enters rollback. If the event is missing or another writer has
+replaced the label, promotion fails and cleanup stops for reconciliation.
+Inspect the label and events before retrying. Events identify the bot. Multiple
+workflows can share that identity. GitHub removes a label by name and a concurrent edit
+after the last read can still race deletion. Require a single coordinated
+writer before relying on this path.
 The label can notify provider Apps, but GitHub suppresses ordinary
 workflow-triggering events created with `GITHUB_TOKEN`. Consequently the three
 current `pull_request_target:labeled` evaluator workflows do **not** start from

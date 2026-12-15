@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import http.client
 import importlib.util
 import json
 import os
@@ -360,7 +361,56 @@ def _labels_present(pull: Mapping[str, Any]) -> bool:
     return READY_LABEL in _labels(pull)
 
 
-def _rollback_label(repository: str, number: int, *, token: str) -> None:
+def _ready_history(repository: str, number: int, *, token: str) -> list[tuple[int, str, bool]]:
+    """Read the exact label transitions, preserving event identity across pages."""
+    history: list[tuple[int, str, bool]] = []
+    seen: set[int] = set()
+    for page in range(1, 101):
+        rows = api_request(
+            "GET",
+            f"/repos/{repository}/issues/{number}/events?per_page=100&page={page}",
+            token=token,
+        )
+        if not isinstance(rows, list) or len(rows) > 100:
+            raise RuntimeError("malformed label event page")
+        for row in rows:
+            if not isinstance(row, Mapping) or not isinstance(row.get("event"), str):
+                raise RuntimeError("malformed label event")
+            event_id = row.get("id")
+            if type(event_id) is not int or event_id <= 0 or event_id in seen:
+                raise RuntimeError("malformed or repeated event identity")
+            seen.add(event_id)
+            event = row["event"]
+            if event not in {"labeled", "unlabeled"}:
+                continue
+            label = row.get("label")
+            if not isinstance(label, Mapping) or not isinstance(label.get("name"), str):
+                raise RuntimeError("missing label name in issue history")
+            if label["name"].casefold() != READY_LABEL:
+                continue
+            actor = row.get("actor")
+            actions = (
+                isinstance(actor, Mapping)
+                and actor.get("login") == "github-actions[bot]"
+                and actor.get("type") == "Bot"
+                and type(actor.get("id")) is int
+                and actor["id"] == 41898282
+            )
+            history.append((event_id, event, actions))
+        if len(rows) < 100:
+            return history
+    raise RuntimeError("incomplete label event history")
+
+
+def _confirm_ready_write(repository: str, number: int, *, token: str, before: list[tuple[int, str, bool]]) -> None:
+    after = _ready_history(repository, number, token=token)
+    if len(after) != len(before) + 1 or after[:-1] != before or after[-1][1:] != ("labeled", True):
+        raise RuntimeError("ai-review-ready ownership unconfirmed, reconcile before retrying")
+
+
+def _rollback_label(repository: str, number: int, *, token: str, before: list[tuple[int, str, bool]]) -> None:
+    # Never delete by name alone after another actor may have replaced the label.
+    _confirm_ready_write(repository, number, token=token, before=before)
     encoded = urllib.parse.quote(READY_LABEL, safe="")
     with contextlib.suppress(AmbiguousWriteError, ApiNotFoundError):
         api_request(
@@ -434,6 +484,7 @@ def main() -> None:
     CORE.assert_newest_prt_attempt(
         run,
         pull=pull,
+        workflow_sha=runtime["workflow_sha"],
         repository=repository,
         token=token,
     )
@@ -446,6 +497,9 @@ def main() -> None:
         workflow_sha=runtime["workflow_sha"],
         action_ref=runtime["action_ref"],
     )
+    before = _ready_history(repository, number, token=token)
+    if before and before[-1][1] != "unlabeled":
+        raise RuntimeError("ready label history does not confirm absence")
     pull = _fetch_pull(
         repository,
         number,
@@ -470,6 +524,7 @@ def main() -> None:
     CORE.assert_newest_prt_attempt(
         run,
         pull=pull,
+        workflow_sha=runtime["workflow_sha"],
         repository=repository,
         token=token,
     )
@@ -506,9 +561,17 @@ def main() -> None:
             repository=repository,
             number=number,
         )
-    except (ValueError, RuntimeError):
+        CORE.assert_newest_prt_attempt(
+            run,
+            pull=promoted,
+            workflow_sha=runtime["workflow_sha"],
+            repository=repository,
+            token=token,
+        )
+        _confirm_ready_write(repository, number, token=token, before=before)
+    except (ValueError, RuntimeError, OSError, http.client.HTTPException):
         if write_started:
-            _rollback_label(repository, number, token=token)
+            _rollback_label(repository, number, token=token, before=before)
         raise
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         output.write("promoted=true\n")
