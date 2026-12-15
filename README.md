@@ -609,7 +609,21 @@ python -I -B scripts/audit_schedule.py --repo "$owner/$repo" \
   --workflow scheduled.yml --job 'Daily validation' --max-age-minutes 1680
 ```
 
-This command sends only GET requests to GitHub.com. It schedules nothing.
+For weekly GitHub CodeQL default setup, this mode also requires read access
+to the setup. Check each expected language separately.
+
+```bash
+python -I -B scripts/audit_schedule.py --repo "$owner/$repo" \
+  --managed-codeql --job 'Analyze (python)' --max-age-minutes 11520
+```
+
+This mode checks the weekly setting and looks for the managed workflow
+among at most 100 workflows. GitHub also uses the dynamic event for pushes.
+Only runs whose name and display title both say `Scheduled` count. The
+100-run limit includes other dynamic events in the window. Verify analysis
+uploads and findings separately.
+
+Both commands send only GET requests to GitHub.com and schedule nothing.
 Use the exact repository spelling, workflow filename and displayed job name.
 Allow for runner delays. The window uses the original run creation time,
 so retrying an old run cannot reset the clock. The diagnostic reads the

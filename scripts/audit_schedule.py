@@ -46,11 +46,13 @@ def _utc(value: str) -> datetime:
     return datetime.fromisoformat(value)
 
 
-def audit(repo: str, workflow: str, job: str, minutes: int, *, now: datetime, read: Reader = _get) -> dict[str, Any]:
+def audit(
+    repo: str, workflow: str | None, job: str, minutes: int, *, now: datetime, read: Reader = _get
+) -> dict[str, Any]:
     if (
         not re.fullmatch(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9_.-]{1,100}", repo)
         or repo.split("/")[1] in (".", "..")
-        or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,125}\.ya?ml", workflow)
+        or (workflow is not None and not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,125}\.ya?ml", workflow))
         or now.tzinfo != UTC
         or not job.strip()
         or not 1 <= minutes <= 31 * 24 * 60
@@ -61,17 +63,25 @@ def audit(repo: str, workflow: str, job: str, minutes: int, *, now: datetime, re
     branch = project["default_branch"]
     if project["full_name"] != repo or not branch or project["archived"] is not False:
         raise ValueError("unexpected project")
-    source = f"{root}/actions/workflows/{workflow}"
-    policy = read(source)
-    if policy["path"] != f".github/workflows/{workflow}":
-        raise ValueError("wrong workflow")
+    event = "schedule"
+    if workflow is None:
+        setup = read(f"{root}/code-scanning/default-setup")
+        if setup["state"] != "configured" or setup.get("schedule") != "weekly":
+            return {"status": "inactive"}
+        event = "dynamic"
+        workflows = _page(read(f"{root}/actions/workflows?per_page=100"), "workflows")
+        (policy,) = [item for item in workflows if item["path"] == "dynamic/github-code-scanning/codeql"]
+    else:
+        policy = read(f"{root}/actions/workflows/{workflow}")
+        if policy["path"] != f".github/workflows/{workflow}":
+            raise ValueError("wrong workflow")
     if policy["state"] != "active":
         return {"status": "inactive"}
     workflow_id = _id(policy["id"])
     since = now - timedelta(minutes=minutes)
     query = urlencode(
         {
-            "event": "schedule",
+            "event": event,
             "branch": branch,
             "created": f"{since:%Y-%m-%dT%H:%M:%SZ}..{now:%Y-%m-%dT%H:%M:%SZ}",
             "per_page": 100,
@@ -81,7 +91,7 @@ def audit(repo: str, workflow: str, job: str, minutes: int, *, now: datetime, re
     runs = _page(read(history), "workflow_runs")
     for run in runs:
         if (
-            run["event"] != "schedule"
+            run["event"] != event
             or run["path"] != policy["path"]
             or _id(run["workflow_id"]) != workflow_id
             or run["repository"]["full_name"] != repo
@@ -92,6 +102,10 @@ def audit(repo: str, workflow: str, job: str, minutes: int, *, now: datetime, re
             or not since <= _utc(run["created_at"]) <= now
         ):
             raise ValueError("inconsistent schedule history")
+        if workflow is None and (run["name"] == "Scheduled") != (run["display_title"] == "Scheduled"):
+            raise ValueError("ambiguous trigger")
+    if workflow is None:
+        runs = [run for run in runs if run["name"] == "Scheduled"]
     # Order by original dispatch, not retry time or completion time.
     for run in sorted(runs, key=lambda x: (x["created_at"], x["id"]), reverse=True):
         rid = run["id"]
@@ -128,7 +142,9 @@ def audit(repo: str, workflow: str, job: str, minutes: int, *, now: datetime, re
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True)
-    parser.add_argument("--workflow", required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--workflow")
+    source.add_argument("--managed-codeql", action="store_true", help="inspect weekly GitHub default setup")
     parser.add_argument("--job", required=True)
     parser.add_argument("--max-age-minutes", required=True, type=int)
     args = parser.parse_args()

@@ -195,3 +195,44 @@ def test_job_finished_after_the_snapshot_cannot_prove_success() -> None:
     data = history(2)
     data[jobs(1)]["jobs"][0]["completed_at"] = "2026-01-13T03:00:01Z"
     assert inspect(data)["status"] == "in-progress"
+
+
+def test_managed_weekly_scan_distinguishes_pushes_and_retired_configuration() -> None:
+    data = history(2)
+    workflow = {"id": 80, "state": "active", "path": "dynamic/github-code-scanning/codeql"}
+    setup = {"state": "configured", "schedule": "weekly"}
+    root = f"repos/{REPO}"
+    data[root + "/code-scanning/default-setup"] = setup
+    data[root + "/actions/workflows?per_page=100"] = dict(total_count=1, workflows=[workflow])
+    older, newer = data["runs"]["workflow_runs"]
+    for row in (older, newer):
+        row.update(event="dynamic", path=workflow["path"], name="Push on main", display_title="Push on main")
+
+    def read(path: str) -> dict[str, Any]:
+        if path.startswith(root + "/actions/workflows/80/runs?"):
+            assert "event=dynamic&branch=main" in path
+            return data["runs"]
+        return data[path]
+
+    def check() -> dict[str, Any]:
+        return audit.audit(REPO, None, JOB, 4300, now=NOW, read=read)
+
+    assert check() == {"status": "no-execution", "scheduled_runs": 0}
+    older.update(name="Scheduled", display_title="Scheduled")
+    assert check()["run_id"] == 2
+    newer.update(name="Scheduled")
+    with pytest.raises(ValueError):
+        check()
+    newer.update(display_title="Scheduled", conclusion="failure")
+    assert check()["status"] == "run-not-successful"
+    workflow["state"] = "disabled_manually"
+    assert check()["status"] == "inactive"
+    workflow["state"] = "active"
+    setup["schedule"] = None
+    assert check()["status"] == "inactive"
+    setup.update(state="not-configured", schedule="weekly")
+    assert check()["status"] == "inactive"
+    setup["state"] = "configured"
+    data[root + "/actions/workflows?per_page=100"] = dict(total_count=2, workflows=[workflow, {**workflow, "id": 81}])
+    with pytest.raises(ValueError):
+        check()
