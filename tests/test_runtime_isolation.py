@@ -10,6 +10,7 @@ from types import ModuleType
 from typing import Any
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / "scripts" / "run_isolated_runtime.py"
@@ -1405,7 +1406,9 @@ def test_timeout_cleanup_targets_only_confirmed_container(
     monkeypatch.setattr(runtime, "_run", invoke)
     valid = identifier == "a" * 64
     with pytest.raises(subprocess.TimeoutExpired if valid else ValueError):
-        runtime._run_plan([["docker", "run", "--rm", "image"]], tmp_path)
+        runtime._run_plan(
+            [["docker", "run", "--rm", "image"]], tmp_path, deadline_ns=runtime.monotonic_ns() + 60 * 10**9
+        )
     assert calls[1:] == ([["docker", "container", "rm", "--force", identifier]] if valid else [])
     assert not list(tmp_path.iterdir())
 
@@ -1536,3 +1539,80 @@ def test_promotion_budgets_the_complete_attested_bundle(
     with pytest.raises(ValueError, match="oversized"):
         promote(overflow)
     assert not overflow.exists() or not list(overflow.iterdir())
+
+
+@pytest.mark.parametrize("stamp", ["", "0", "-1", "01", "5.0", "1_000", " 15", "15\n", "2000000001", "9" * 100])
+def test_runtime_clock_rejects_bad_start(stamp: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    runner = load_module(RUNTIME, "runtime_bad_clock")
+    monkeypatch.setattr(runner, "monotonic_ns", lambda: 2_000_000_000)
+    with pytest.raises(ValueError, match="start"):
+        runner._runtime_deadline(stamp)
+
+
+def test_runtime_plan_charges_setup_and_build_before_container_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = load_module(RUNTIME, "runtime_budget")
+    start = 100
+    elapsed = 4 * 60
+    monkeypatch.setattr(runner, "monotonic_ns", lambda: (start + elapsed) * 10**9)
+    deadline = runner._runtime_deadline(str(start * 10**9))
+    calls = []
+    cid = "b" * 64
+
+    def invoke(command: list[str], *, timeout: int = 3600) -> None:
+        nonlocal elapsed
+        calls.append((command[1], timeout))
+        if command[1] == "build":
+            elapsed += 59 * 60
+        elif command[1] == "run":
+            (tmp_path / "step-1.cid").write_text(cid, encoding="ascii")
+            elapsed += timeout
+            raise subprocess.TimeoutExpired(command, timeout)
+        else:
+            assert command == ["docker", "container", "rm", "--force", cid]
+
+    monkeypatch.setattr(runner, "_run", invoke)
+    plan = [["docker", "build"], *[["docker", "run", "--rm", "image"]] * 4]
+    with pytest.raises(subprocess.TimeoutExpired):
+        runner._run_plan(plan, tmp_path, deadline_ns=deadline)
+    assert calls == [("build", 3600), ("run", 17 * 60), ("container", 30)]
+    assert elapsed == 80 * 60
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("left", [0, -1, 999_999_999, 1_000_000_000])
+def test_runtime_deadline_rejects_expired_or_late_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, left: int
+) -> None:
+    runner = load_module(RUNTIME, "runtime_expiry")
+    now = 5_000_000_000
+    monkeypatch.setattr(runner, "monotonic_ns", lambda: now)
+    calls = []
+
+    def invoke(command: list[str], *, timeout: int = 3600) -> None:
+        nonlocal now
+        calls.append(timeout)
+        now += 1_000_000_000
+
+    monkeypatch.setattr(runner, "_run", invoke)
+    with pytest.raises(TimeoutError, match="deadline"):
+        runner._run_plan([["docker", "run", "--rm", "image"]], tmp_path, deadline_ns=now + left)
+    assert calls == ([1] if left == 1_000_000_000 else [])
+
+
+def test_runtime_clock_precedes_setup_and_upload_requires_success() -> None:
+    workflows = sorted((ROOT / ".github/workflows").glob("merge-gate-*.yml"))
+    assert len(workflows) == 5
+    for path in [*workflows, ROOT / "templates/pre-release/protected-validation-v1.yml"]:
+        jobs = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]
+        job = jobs["runtime-evidence" if path in workflows else "runtime"]
+        assert job["timeout-minutes"] == 90
+        clock, *_, run, upload = job["steps"]
+        assert clock["id"] == "runtime_clock"
+        assert "time.monotonic_ns()" in clock["run"] and '"$GITHUB_OUTPUT"' in clock["run"]
+        assert run["env"]["RUNTIME_STARTED_NS"] == "${{ steps.runtime_clock.outputs.started_ns }}"
+        assert '--started-ns "$RUNTIME_STARTED_NS"' in run["run"]
+        assert upload["uses"].startswith("actions/upload-artifact@")
+        assert "if" not in upload and "continue-on-error" not in run

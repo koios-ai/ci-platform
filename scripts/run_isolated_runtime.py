@@ -21,6 +21,7 @@ import urllib.parse
 import zipfile
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from time import monotonic_ns
 from types import ModuleType
 from typing import Any
 
@@ -1391,17 +1392,36 @@ def _run(
     )
 
 
-def _run_plan(plan: Sequence[Sequence[str]], storage: pathlib.Path) -> None:
+# Measure from the first step, including both checkouts and toolchain setup.
+# Leave ten minutes of the 90-minute job for teardown, upload and runner overhead.
+RUNTIME_WINDOW_NS = 80 * 60 * 1_000_000_000
+
+
+def _runtime_deadline(started_ns: str) -> int:
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", started_ns) or int(started_ns) > monotonic_ns():
+        raise ValueError("invalid runtime start timestamp")
+    return int(started_ns) + RUNTIME_WINDOW_NS
+
+
+def _remaining_seconds(deadline_ns: int) -> int:
+    remaining = (deadline_ns - monotonic_ns()) // 1_000_000_000
+    if remaining < 1:
+        raise TimeoutError("runtime deadline exhausted")
+    return min(3600, remaining)
+
+
+def _run_plan(plan: Sequence[Sequence[str]], storage: pathlib.Path, *, deadline_ns: int) -> None:
     for index, command in enumerate(plan):
         if list(command[:2]) == ["docker", "build"]:
-            _run(command)
+            _run(command, timeout=_remaining_seconds(deadline_ns))
             continue
         if list(command[:3]) != ["docker", "run", "--rm"]:
             raise ValueError("unexpected runtime plan step")
         # This path is in the host-only parent, outside both writable mounts.
         cidfile = storage / f"step-{index}.cid"
+        timeout = _remaining_seconds(deadline_ns)
         try:
-            _run([*command[:3], "--cidfile", str(cidfile), *command[3:]])
+            _run([*command[:3], "--cidfile", str(cidfile), *command[3:]], timeout=timeout)
         except subprocess.TimeoutExpired:
             # Killing the client does not guarantee that the daemon stopped
             # its container. Never guess its ID or stop unrelated containers.
@@ -1414,6 +1434,7 @@ def _run_plan(plan: Sequence[Sequence[str]], storage: pathlib.Path) -> None:
             raise
         finally:
             cidfile.unlink(missing_ok=True)
+    _remaining_seconds(deadline_ns)
 
 
 def _image_digest(image: str) -> str:
@@ -1487,6 +1508,7 @@ def _promote(
 
 def execute(
     *,
+    started_ns: str,
     target: pathlib.Path,
     platform: pathlib.Path,
     evidence: pathlib.Path,
@@ -1497,6 +1519,8 @@ def execute(
     workflow_attempt: int,
     pester_package: pathlib.Path | None = None,
 ) -> None:
+    deadline_ns = _runtime_deadline(started_ns)
+    _remaining_seconds(deadline_ns)
     if pester_package is not None and profile != "powershell":
         raise ValueError("Pester package is only valid for PowerShell")
     if any(not FULL_SHA.fullmatch(value) for value in (base_sha, head_sha, platform_sha)):
@@ -1531,7 +1555,7 @@ def execute(
                 base_sha=base_sha,
                 head_sha=head_sha,
             )
-            _run_plan(plan, storage)
+            _run_plan(plan, storage, deadline_ns=deadline_ns)
             _extract_payload(storage / "runtime-output" / "data", scratch, verifier.python_payload(profile), verifier)
         policy_digest = verifier.verify_python_evidence(scratch, root=target, profile=profile, base_sha=base_sha)
         _promote(
@@ -1557,7 +1581,7 @@ def execute(
                 evidence=evidence,
                 base_sha=base_sha,
             )
-            _run_plan(plan, storage)
+            _run_plan(plan, storage, deadline_ns=deadline_ns)
             node_files = verifier.node_payload(policy)
             _extract_payload(storage / "runtime-output" / "data", scratch, node_files, verifier)
         verifier.verify_node_evidence(scratch, policy)
@@ -1581,7 +1605,7 @@ def execute(
         scratch = evidence.parent / "extracted-runtime"
         with _bounded_workspace(profile) as storage:
             plan = powershell_runtime_plan(target=target, platform=platform, storage=storage, package=pester_package)
-            _run_plan(plan, storage)
+            _run_plan(plan, storage, deadline_ns=deadline_ns)
             _extract_payload(storage / "runtime-output" / "data", scratch, verifier.POWERSHELL_EVIDENCE_FILES, verifier)
         policy_digest = verifier.verify_powershell_evidence(scratch, inventory=inventory)
         _promote(
@@ -1617,10 +1641,13 @@ def execute(
         )
     else:
         raise ValueError("unsupported runtime profile")
+    # The upload step runs only after a timely successful return.
+    _remaining_seconds(deadline_ns)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--started-ns", required=True)
     parser.add_argument("--target", type=pathlib.Path, required=True)
     parser.add_argument("--platform", type=pathlib.Path, required=True)
     parser.add_argument("--evidence-dir", type=pathlib.Path, required=True)
@@ -1632,6 +1659,7 @@ def main() -> int:
     parser.add_argument("--pester-package", type=pathlib.Path)
     args = parser.parse_args()
     execute(
+        started_ns=args.started_ns,
         target=args.target,
         platform=args.platform,
         evidence=args.evidence_dir,
