@@ -172,6 +172,7 @@ def test_pester_binds_exact_files_package_and_image(tmp_path: Path) -> None:
         policy_digest=digest,
     )
     runtime._promote(
+        deadline_ns=runtime.monotonic_ns() + 60 * 10**9,
         scratch=scratch,
         evidence=evidence,
         payload_files=verify.POWERSHELL_EVIDENCE_FILES,

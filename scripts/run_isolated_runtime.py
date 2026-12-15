@@ -1437,10 +1437,14 @@ def _run_plan(plan: Sequence[Sequence[str]], storage: pathlib.Path, *, deadline_
     _remaining_seconds(deadline_ns)
 
 
-def _image_digest(image: str) -> str:
+def _image_digest(image: str, *, deadline_ns: int) -> str:
     if "@sha256:" in image:
         return image.split("@", 1)[1]
-    result = _run(["docker", "image", "inspect", "--format={{.Id}}", image], timeout=60, capture_output=True)
+    result = _run(
+        ["docker", "image", "inspect", "--format={{.Id}}", image],
+        timeout=min(60, _remaining_seconds(deadline_ns)),
+        capture_output=True,
+    )
     digest = result.stdout.strip()
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
         raise ValueError("built runtime image has no immutable image ID")
@@ -1455,6 +1459,7 @@ def _canonical_digest(value: Any) -> str:
 
 def _promote(
     *,
+    deadline_ns: int,
     scratch: pathlib.Path,
     evidence: pathlib.Path,
     payload_files: set[str],
@@ -1503,6 +1508,7 @@ def _promote(
         )
         _verifier_module().verify_attestation(staged, payload_files, **provenance)
         for relative in [*sorted(payload_files), receipt]:
+            _remaining_seconds(deadline_ns)
             (staged / relative).replace(evidence / relative)
 
 
@@ -1559,6 +1565,7 @@ def execute(
             _extract_payload(storage / "runtime-output" / "data", scratch, verifier.python_payload(profile), verifier)
         policy_digest = verifier.verify_python_evidence(scratch, root=target, profile=profile, base_sha=base_sha)
         _promote(
+            deadline_ns=deadline_ns,
             scratch=scratch,
             evidence=evidence,
             payload_files=verifier.python_payload(profile),
@@ -1568,7 +1575,7 @@ def execute(
             platform_sha=platform_sha,
             workflow_attempt=workflow_attempt,
             workflow_identity=identity,
-            image_digest=_image_digest(PYTHON_RUNTIME_IMAGE),
+            image_digest=_image_digest(PYTHON_RUNTIME_IMAGE, deadline_ns=deadline_ns),
             policy_digest=policy_digest,
         )
     elif profile == "node":
@@ -1586,6 +1593,7 @@ def execute(
             _extract_payload(storage / "runtime-output" / "data", scratch, node_files, verifier)
         verifier.verify_node_evidence(scratch, policy)
         _promote(
+            deadline_ns=deadline_ns,
             scratch=scratch,
             evidence=evidence,
             payload_files=node_files,
@@ -1595,7 +1603,7 @@ def execute(
             platform_sha=platform_sha,
             workflow_attempt=workflow_attempt,
             workflow_identity=identity,
-            image_digest=_image_digest(NODE_RUNTIME_IMAGE),
+            image_digest=_image_digest(NODE_RUNTIME_IMAGE, deadline_ns=deadline_ns),
             policy_digest=_canonical_digest(policy),
         )
     elif profile == "powershell":
@@ -1609,6 +1617,7 @@ def execute(
             _extract_payload(storage / "runtime-output" / "data", scratch, verifier.POWERSHELL_EVIDENCE_FILES, verifier)
         policy_digest = verifier.verify_powershell_evidence(scratch, inventory=inventory)
         _promote(
+            deadline_ns=deadline_ns,
             scratch=scratch,
             evidence=evidence,
             payload_files=verifier.POWERSHELL_EVIDENCE_FILES,
@@ -1618,7 +1627,7 @@ def execute(
             platform_sha=platform_sha,
             workflow_attempt=workflow_attempt,
             workflow_identity=identity,
-            image_digest=_image_digest(POWERSHELL_RUNTIME_IMAGE),
+            image_digest=_image_digest(POWERSHELL_RUNTIME_IMAGE, deadline_ns=deadline_ns),
             policy_digest=policy_digest,
         )
     elif profile == "baseline":
@@ -1627,6 +1636,7 @@ def execute(
         (scratch / "runtime-not-applicable.json").write_text(json.dumps(value, sort_keys=True) + "\n", encoding="utf-8")
         verifier.verify_baseline_evidence(scratch)
         _promote(
+            deadline_ns=deadline_ns,
             scratch=scratch,
             evidence=evidence,
             payload_files=verifier.BASELINE_EVIDENCE_FILES,

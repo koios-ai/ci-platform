@@ -1458,15 +1458,24 @@ def test_profile_attestation_separates_runs_and_checks_fixed_images(tmp_path: Pa
         "policy_digest": "d" * 64,
     }
     fixed = {
-        "node": runner._image_digest(runner.NODE_RUNTIME_IMAGE),
-        "powershell": runner._image_digest(runner.POWERSHELL_RUNTIME_IMAGE),
+        "node": runner._image_digest(runner.NODE_RUNTIME_IMAGE, deadline_ns=runner.monotonic_ns() + 60 * 10**9),
+        "powershell": runner._image_digest(
+            runner.POWERSHELL_RUNTIME_IMAGE, deadline_ns=runner.monotonic_ns() + 60 * 10**9
+        ),
         "baseline": "sha256:" + hashlib.sha256(b"no-runtime-image\n").hexdigest(),
     }
     evidence = tmp_path / "output"
     (tmp_path / "proof.txt").write_bytes(b"proof")
     payload = {"proof.txt"}
     image = fixed.get(profile, "sha256:" + "e" * 64)
-    runner._promote(scratch=tmp_path, evidence=evidence, payload_files=payload, image_digest=image, **context)
+    runner._promote(
+        deadline_ns=runner.monotonic_ns() + 60 * 10**9,
+        scratch=tmp_path,
+        evidence=evidence,
+        payload_files=payload,
+        image_digest=image,
+        **context,
+    )
     verifier.verify_attestation(evidence, payload, **context)
     for field, value in (("run_id", "742"), ("repository_id", "45"), ("event_name", "schedule")):
         changed = {**context, "workflow_identity": {**identity, field: value}}
@@ -1503,8 +1512,10 @@ def test_promotion_budgets_the_complete_attested_bundle(
         "policy_digest": "d" * 64,
     }
     image = {
-        "node": runner._image_digest(runner.NODE_RUNTIME_IMAGE),
-        "powershell": runner._image_digest(runner.POWERSHELL_RUNTIME_IMAGE),
+        "node": runner._image_digest(runner.NODE_RUNTIME_IMAGE, deadline_ns=runner.monotonic_ns() + 60 * 10**9),
+        "powershell": runner._image_digest(
+            runner.POWERSHELL_RUNTIME_IMAGE, deadline_ns=runner.monotonic_ns() + 60 * 10**9
+        ),
         "baseline": "sha256:" + hashlib.sha256(b"no-runtime-image\n").hexdigest(),
     }.get(profile, "sha256:" + "e" * 64)
     source = tmp_path / "source"
@@ -1512,8 +1523,20 @@ def test_promotion_budgets_the_complete_attested_bundle(
     for name in payload:
         (source / name).write_bytes(b"fixture")
 
-    def promote(target: Path) -> None:
-        runner._promote(scratch=source, evidence=target, payload_files=payload, image_digest=image, **context)
+    def promote(target: Path, seconds: int = 60) -> None:
+        runner._promote(
+            deadline_ns=runner.monotonic_ns() + seconds * 10**9,
+            scratch=source,
+            evidence=target,
+            payload_files=payload,
+            image_digest=image,
+            **context,
+        )
+
+    expired = tmp_path / "expired"
+    with pytest.raises(TimeoutError, match="deadline"):
+        promote(expired, seconds=0)
+    assert not list(expired.iterdir())
 
     sample = tmp_path / "sample"
     promote(sample)
@@ -1616,3 +1639,28 @@ def test_runtime_clock_precedes_setup_and_upload_requires_success() -> None:
         assert '--started-ns "$RUNTIME_STARTED_NS"' in run["run"]
         assert upload["uses"].startswith("actions/upload-artifact@")
         assert "if" not in upload and "continue-on-error" not in run
+
+
+@pytest.mark.parametrize(("seconds", "expected"), [(1, 1), (60, 60), (300, 60), (0, None)])
+def test_image_inspection_respects_remaining_runtime(
+    seconds: int, expected: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = load_module(RUNTIME, "inspection_budget")
+    monkeypatch.setattr(runner, "monotonic_ns", lambda: 10**9)
+    deadline = (1 + seconds) * 10**9
+    calls = []
+    digest = "sha256:" + "c" * 64
+
+    def inspect(command: list[str], *, timeout: int, capture_output: bool) -> subprocess.CompletedProcess[str]:
+        assert capture_output and command[:3] == ["docker", "image", "inspect"]
+        calls.append(timeout)
+        return subprocess.CompletedProcess(command, 0, stdout=digest)
+
+    monkeypatch.setattr(runner, "_run", inspect)
+    if expected is None:
+        with pytest.raises(TimeoutError, match="deadline"):
+            runner._image_digest(runner.PYTHON_RUNTIME_IMAGE, deadline_ns=deadline)
+        assert not calls
+    else:
+        assert runner._image_digest(runner.PYTHON_RUNTIME_IMAGE, deadline_ns=deadline) == digest
+        assert calls == [expected]
