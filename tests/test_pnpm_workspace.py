@@ -302,7 +302,13 @@ def test_patches_are_limited_to_committed_regular_files(tmp_path: Path) -> None:
         ).strip()
 
     git("init", "--template=", "-q")
-    for name, body in patched().items():
+    files = patched()
+    lock = files["pnpm-lock.yaml"].replace(b"1.2.3(one@2.0.0(@sample/peer@1.2.0))(two@3.0.0)", b"1.2.3")
+    files["pnpm-lock.yaml"] = lock.replace(
+        b"\npackages:\n",
+        b"\npackages:\n  external@1.2.3:\n    resolution: {integrity: sha512-" + b"A" * 86 + b"==}\n",
+    )
+    for name, body in files.items():
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(body)
@@ -321,6 +327,10 @@ def test_patches_are_limited_to_committed_regular_files(tmp_path: Path) -> None:
     result = check(head, base)
     assert result.returncode == 0 and json.loads(result.stdout)["unchanged_patches"] == 1
     assert b"widget" not in result.stdout and json.loads(result.stdout)["patch_base"] == base
+    graph = [*command, head, "--check-graph"]
+    assert subprocess.run(graph, capture_output=True, timeout=30, env=env).returncode != 0
+    output = subprocess.check_output([*graph, "--patch-base", base], timeout=30, env=env)
+    assert b"widget" not in output and json.loads(output)["registry_graph"]["packages"] == 2
     for new, old in ((head, head), (base, head), (head, "HEAD")):
         assert check(new, old).returncode != 0
     git("commit", "-qam", "changed patch")
@@ -342,3 +352,82 @@ def test_patch_inventory_binds_integrity_and_requires_a_reference() -> None:
         workspace.compare_patches(missing, missing)
     extra = {**base, "patches/unused.patch": b"unused"}
     assert workspace.compare_patches(base, extra) == 1
+
+
+def registry_graph() -> dict[str, bytes]:
+    files = sources()
+    files["pnpm-workspace.yaml"] += b"overrides: {alias: 'npm:@sample/child@^3'}\n"
+    files["pnpm-lock.yaml"] = files["pnpm-lock.yaml"].replace(
+        b"1.2.3(one@2.0.0(@sample/peer@1.2.0))(two@3.0.0)", b"1.2.3(peer@2.0.0)"
+    )
+    integrity = "sha512-" + "A" * 86 + "=="
+    files["pnpm-lock.yaml"] += f"""
+overrides: {{alias: 'npm:@sample/child@^3'}}
+packages:
+  external@1.2.3:
+    resolution: {{integrity: {integrity}}}
+  '@sample/child@3.0.0':
+    resolution: {{integrity: {integrity}}}
+  peer@2.0.0:
+    resolution: {{integrity: {integrity}}}
+  peer@1.0.0:
+    resolution: {{integrity: {integrity}}}
+snapshots:
+  external@1.2.3(peer@2.0.0):
+    dependencies: {{peer: 2.0.0}}
+    optionalDependencies: {{alias: '@sample/child@3.0.0'}}
+  external@1.2.3(peer@1.0.0):
+    dependencies: {{peer: 1.0.0}}
+  '@sample/child@3.0.0':
+    optional: true
+    dependencies: {{external: 1.2.3(peer@1.0.0)}}
+  peer@1.0.0: {{}}
+  peer@2.0.0: {{}}
+""".encode()
+    return files
+
+
+def test_graph_keeps_both_peer_variants_and_traverses_optional_aliases() -> None:
+    files = registry_graph()
+    assert workspace.compare(files)["links"] == 2
+    assert workspace.dependency_graph(workspace._yaml(files["pnpm-lock.yaml"])) == {
+        "packages": 4,
+        "snapshots": 5,
+        "registry_roots": 1,
+        "snapshot_edges": 4,
+    }
+    files["pnpm-lock.yaml"] = files["pnpm-lock.yaml"].replace(
+        b"peer@1.0.0: {}", b"peer@1.0.0: {dependencies: {external: 1.2.3(peer@2.0.0)}}"
+    )
+    assert workspace.dependency_graph(workspace._yaml(files["pnpm-lock.yaml"]))["snapshot_edges"] == 5
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        (b"peer@2.0.0: {}", b""),
+        (b"peer@2.0.0: {}", b"peer@2.0.0: {}\n  unused@1.0.0: {}"),
+        (b"packages:", b"packages:\n  unused@1.0.0:\n    resolution: {integrity: sha512-" + b"A" * 86 + b"==}"),
+        (b"  peer@1.0.0:\n", b"  peer@3.0.0:\n"),
+        (b"peer@2.0.0):", b"peer@3.0.0):"),
+        (b"external: 1.2.3(peer@1.0.0)", b"external: 1.2.3(peer@2.0.0)"),
+        (b"alias: '@sample/child@3.0.0'", b"alias: '@other/child@3.0.0'"),
+        (b"alias: '@sample/child@3.0.0'", b"other: '@sample/child@3.0.0'"),
+        (b"alias: '@sample/child@3.0.0'", b"alias: 'link:tools'"),
+        (b"optionalDependencies:", b"devDependencies:"),
+        (b"optionalDependencies:", b"extraDependencies:"),
+        (b"optionalDependencies: {", b"optionalDependencies: {peer: 2.0.0, "),
+        (b"resolution: ", b"dependencies: {extraneous: 1.2.3}\n    resolution: "),
+        (b"snapshots:", b"extra: {}\nsnapshots:"),
+        (b"sha512-", b"sha1-"),
+        (b"A==", b"B=="),
+        (b"integrity: ", b"tarball: 'https://example.invalid/x', integrity: "),
+        (b"peer@2.0.0: {}", b"peer@2.0.0: {dependencies: {a: []}}"),
+    ],
+)
+def test_graph_rejects_missing_extra_and_ambiguous_records(old: bytes, new: bytes) -> None:
+    files = registry_graph()
+    assert old in files["pnpm-lock.yaml"]
+    files["pnpm-lock.yaml"] = files["pnpm-lock.yaml"].replace(old, new, 1)
+    with pytest.raises(ValueError):
+        workspace.dependency_graph(workspace._yaml(files["pnpm-lock.yaml"]))
