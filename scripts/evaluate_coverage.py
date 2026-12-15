@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
+import io
 import json
+import os
 import pathlib
 import re
 import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
 from collections.abc import Mapping
 from typing import Any, NamedTuple
 
+import coverage
 import yaml
 
 DEFAULT_CRITICAL_PATHS: tuple[str, ...] = (
@@ -215,6 +221,81 @@ def _entry_summary(entry: Mapping[str, Any], path: str) -> tuple[int, int]:
     return covered, total
 
 
+def _unique_items(items: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(items)
+    if len(result) != len(items):
+        raise ValueError("ambiguous coverage JSON")
+    return result
+
+
+def _arcs(raw: Any) -> set[tuple[int, int]]:
+    if not isinstance(raw, list):
+        raise ValueError("missing branch data")
+    arcs: set[tuple[int, int]] = set()
+    for pair in raw:
+        if (
+            not isinstance(pair, list)
+            or len(pair) != 2
+            or not all(type(n) is int for n in pair)
+            or pair[0] <= 0
+            or pair[1] == 0
+            or tuple(pair) in arcs
+        ):
+            raise ValueError("invalid branch arc")
+        arcs.add((pair[0], pair[1]))
+    return arcs
+
+
+def _check_counts(summary: Any, counts: Mapping[str, int]) -> float:
+    if not isinstance(summary, Mapping) or any(
+        type(summary.get(k)) is not int or summary[k] != v for k, v in counts.items()
+    ):
+        raise ValueError("coverage counts disagree with measured data")
+    total = counts["num_statements"] + counts["num_branches"]
+    covered = counts["covered_lines"] + counts["covered_branches"]
+    actual = 100.0 * covered / total if total else 100.0
+    if abs(_percentage(summary.get("percent_covered"), "coverage percentage") - actual) > 1e-9:
+        raise ValueError("coverage percentage disagrees with measured data")
+    return actual
+
+
+def _recount(report: Mapping[str, Any], files: Mapping[str, Mapping[str, Any]]) -> float:
+    """Check all files, including those outside the patch and all path groups."""
+    meta = report.get("meta")
+    if not isinstance(meta, Mapping) or meta.get("branch_coverage") is not True:
+        raise ValueError("expected branch coverage")
+    totals: dict[str, int] = {}
+    for path, entry in files.items():
+        executed, missing, excluded = _entry_lines(entry, path)
+        hits = _arcs(entry.get("executed_branches"))
+        misses = _arcs(entry.get("missing_branches"))
+        summary = entry.get("summary")
+        branches = summary.get("num_branches") if isinstance(summary, Mapping) else None
+        # Coverage.py can suppress missing arcs for a no-branch pragma.
+        if (
+            type(branches) is not int
+            or branches < len(hits) + len(misses)
+            or hits & misses
+            or any(start not in executed for start, _ in hits)
+        ):
+            raise ValueError("inconsistent branch data")
+        counts = {
+            "num_statements": len(executed) + len(missing),
+            "covered_lines": len(executed),
+            "missing_lines": len(missing),
+            "excluded_lines": len(excluded),
+            "num_branches": branches,
+            "covered_branches": branches - len(misses),
+            "missing_branches": len(misses),
+        }
+        _check_counts(summary, counts)
+        for key, value in counts.items():
+            totals[key] = totals.get(key, 0) + value
+    if not totals.get("num_statements"):
+        raise ValueError("coverage contains no measured statements")
+    return _check_counts(report["totals"], totals)
+
+
 def evaluate_report(
     report: Mapping[str, Any],
     *,
@@ -226,13 +307,6 @@ def evaluate_report(
     files = report.get("files")
     if not isinstance(totals, Mapping) or not isinstance(files, Mapping):
         raise ValueError("coverage report has no totals/files mapping")
-    global_coverage = _percentage(
-        totals.get("percent_covered"),
-        "coverage report global percentage",
-    )
-    if global_coverage + 1e-9 < policy.global_floor:
-        raise ValueError(f"global coverage {global_coverage:.2f} is below floor {policy.global_floor:.2f}")
-
     normal_files: dict[str, Mapping[str, Any]] = {}
     for raw_path, entry in files.items():
         if not isinstance(raw_path, str) or not isinstance(entry, Mapping):
@@ -246,15 +320,18 @@ def evaluate_report(
     changed = {
         _normalise_path(path): lines for path, lines in changed_lines.items() if _normalise_path(path).endswith(".py")
     }
+    if (changed.keys() & existing) - normal_files.keys():
+        raise ValueError("changed Python file is absent from coverage report")
+    global_coverage = _recount(report, normal_files)
+    if global_coverage + 1e-9 < policy.global_floor:
+        raise ValueError(f"global coverage {global_coverage:.2f} is below floor {policy.global_floor:.2f}")
     diff_hit = diff_total = critical_hit = critical_total = 0
     excluded_changed_total = 0
     touched_critical = False
     for path, lines in changed.items():
         if path not in existing:
             continue
-        entry = normal_files.get(path)
-        if entry is None:
-            raise ValueError(f"changed Python file is absent from coverage report: {path}")
+        entry = normal_files[path]
         executed, missing, excluded = _entry_lines(entry, path)
         excluded_changed = set(lines) & excluded
         excluded_changed_total += len(excluded_changed)
@@ -345,6 +422,190 @@ def changed_python_lines(base_sha: str, head_sha: str) -> dict[str, set[int]]:
     return changed
 
 
+def _source_git(*args: str, objects: bytes = b"") -> bytes:
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    return subprocess.check_output(["git", "--no-replace-objects", *args], env=env, input=objects, timeout=60)
+
+
+def _tracked_sources(head: str, sources: list[str]) -> dict[str, tuple[str, int]]:
+    raw = _source_git("ls-tree", "-rzl", "--full-tree", head)
+    files: dict[str, tuple[str, int]] = {}
+    found: set[str] = set()
+    size = 0
+    for line in raw.split(b"\0"):
+        if not line:
+            continue
+        header, name = line.split(b"\t", 1)
+        path = name.decode("utf-8")
+        matching = {src for src in sources if path in {src, src + ".py"} or path.startswith(src + "/")}
+        if not matching:
+            continue
+        mode, kind, oid, raw_size = header.split()
+        if kind != b"blob" or mode not in {b"100644", b"100755"} or "\\" in path:
+            raise ValueError("coverage sources require ordinary tracked files")
+        if not path.endswith(".py"):
+            continue
+        size += int(raw_size)
+        if size > 25_000_000 or int(raw_size) > 2_000_000 or len(files) >= 10_000:
+            raise ValueError("coverage source inventory exceeds verification limits")
+        files[path] = (oid.decode("ascii"), int(raw_size))
+        found.update(matching)
+    if not files or found != set(sources):
+        raise ValueError("coverage source contains no tracked Python files")
+    return files
+
+
+def _check_source_inventory(report: Mapping[str, Any], head: str, sources: list[str]) -> None:
+    """Parse immutable blobs without importing them or using target configuration."""
+    files = _tracked_sources(head, sources)
+    rows = report["files"]
+    by_path = {name.replace("\\", "/"): entry for name, entry in rows.items()}
+    if by_path.keys() != files.keys() or len(by_path) != len(rows):
+        raise ValueError("coverage file inventory differs from protected sources")
+    ids = "".join(oid + "\n" for oid, _ in files.values()).encode("ascii")
+    blobs = io.BytesIO(_source_git("cat-file", "--batch", objects=ids))
+    with tempfile.TemporaryDirectory() as scratch:
+        # Keep the second report small. Generated names avoid trusting source paths.
+        pending: dict[str, str] = {}
+        for index, (path, (oid, size)) in enumerate(files.items(), 1):
+            if blobs.readline() != f"{oid} blob {size}\n".encode("ascii"):
+                raise ValueError("wrong coverage source object")
+            source = blobs.read(size)
+            if blobs.read(1) != b"\n":
+                raise ValueError("truncated coverage source")
+            temp = pathlib.Path(scratch) / f"module{index}.py"
+            temp.write_bytes(source)
+            pending[str(temp)] = path
+            if len(pending) == 64 or index == len(files):
+                _check_batch(pending, by_path, pathlib.Path(scratch) / "reference.json")
+                pending.clear()
+
+
+def _check_batch(paths: dict[str, str], rows: Mapping[str, Any], output: pathlib.Path) -> None:
+    reference = coverage.Coverage(data_file=None, config_file=False, branch=True)
+    reference.get_data().add_arcs({name: [] for name in paths})
+    reference.json_report(morfs=list(paths), outfile=str(output))
+    entries = json.loads(output.read_bytes(), object_pairs_hook=_unique_items)["files"]
+    if len(entries) != len(paths):
+        raise ValueError("incomplete coverage reference")
+    for name, expected in entries.items():
+        path = paths[str(pathlib.Path(name).resolve())]
+        entry = rows[path]
+        executed, missing, excluded = _entry_lines(entry, path)
+        known = _arcs(expected["missing_branches"])
+        hits = _arcs(entry["executed_branches"])
+        misses = _arcs(entry["missing_branches"])
+        if (
+            executed | missing != set(expected["missing_lines"])
+            or excluded != set(expected["excluded_lines"])
+            or entry["summary"]["num_branches"] != expected["summary"]["num_branches"]
+            or not misses <= known <= hits | misses
+        ):
+            raise ValueError(f"coverage differs from tracked source: {path}")
+
+
+def _xml_branches(item: ET.Element, row: Mapping[str, Any]) -> None:
+    hits: dict[str, int] = {}
+    missing: dict[str, list[str]] = {}
+    for start, _ in row["executed_branches"]:
+        hits[str(start)] = hits.get(str(start), 0) + 1
+    for start, end in row["missing_branches"]:
+        missing.setdefault(str(start), []).append("exit" if end < 0 else str(end))
+    total = 0
+    for line in item.findall("lines/line"):
+        number = line.get("number", "")
+        if "branch" not in line.attrib:
+            if "condition-coverage" in line.attrib or "missing-branches" in line.attrib:
+                raise ValueError("unexpected coverage XML branch detail")
+            continue
+        condition = line.get("condition-coverage", "")
+        match = re.fullmatch(r"[0-9]+% \(([0-9]+)/([1-9][0-9]*)\)", condition)
+        if line.get("branch") != "true" or not match:
+            raise ValueError("malformed coverage XML branch")
+        taken, possible = map(int, match.groups())
+        destinations = missing.pop(number, [])
+        actual = line.get("missing-branches")
+        if (
+            taken + len(destinations) != possible
+            or taken < hits.pop(number, 0)
+            or condition != f"{100 * taken // possible}% ({taken}/{possible})"
+            or sorted(actual.split(",") if actual is not None else []) != sorted(destinations)
+        ):
+            raise ValueError("inconsistent coverage XML branch")
+        total += possible
+    if missing or hits or total != row["summary"]["num_branches"]:
+        raise ValueError("incomplete coverage XML branches")
+
+
+def _check_xml(report: Mapping[str, Any], raw: bytes, sources: list[str]) -> None:
+    """Compare the companion upload's inventory, line hits and totals to the JSON."""
+    if len(raw) > 10_000_000 or b"\0" in raw or b"<!DOCTYPE" in raw:
+        raise ValueError("invalid coverage XML")
+    try:
+        root = ET.fromstring(raw.decode("utf-8"))
+    except (UnicodeError, ET.ParseError) as error:
+        raise ValueError("invalid coverage XML") from error
+    keys = {
+        "lines-valid": "num_statements",
+        "lines-covered": "covered_lines",
+        "branches-valid": "num_branches",
+        "branches-covered": "covered_branches",
+    }
+    if root.tag != "coverage" or any(root.get(attr) != str(report["totals"][key]) for attr, key in keys.items()):
+        raise ValueError("coverage XML totals disagree")
+    # pytest-cov can strip a configured source root from each class filename.
+    # Treat XML paths strictly as labels, never as filesystem inputs.
+    prefixes = set()
+    allowed = {
+        base + suffix: suffix.lstrip("/")
+        for base in ("/workspace/target", pathlib.Path.cwd().as_posix())
+        for suffix in ["", *("/" + src for src in sources)]
+    }
+    for node in root.findall("sources/source"):
+        prefix = allowed.get((node.text or "").replace("\\", "/"))
+        if prefix is None or prefix in prefixes:
+            raise ValueError("unexpected coverage XML source")
+        prefixes.add(prefix)
+    rows = {name.replace("\\", "/"): entry for name, entry in report["files"].items()}
+    seen: set[str] = set()
+    count = 0
+    classes = root.findall("packages/package/classes/class")
+    for item in classes:
+        filename = item.get("filename", "")
+        matches = {f"{prefix}/{filename}" if prefix else filename for prefix in prefixes} & rows.keys()
+        if len(matches) != 1 or seen & matches:
+            raise ValueError("ambiguous coverage XML filename")
+        path = matches.pop()
+        seen.add(path)
+        row = rows[path]
+        _xml_branches(item, row)
+        expected = {
+            str(number): hits
+            for hits, field in (("1", "executed_lines"), ("0", "missing_lines"))
+            for number in row[field]
+        }
+        for line in item.findall("lines/line"):
+            count += 1
+            if expected.pop(line.get("number", ""), None) != line.get("hits", ""):
+                raise ValueError("coverage XML line data disagrees")
+        if expected:
+            raise ValueError("incomplete coverage XML lines")
+    if seen != rows.keys() or count != len(root.findall(".//line")) or len(classes) != len(root.findall(".//class")):
+        raise ValueError("coverage XML file inventory differs")
+
+
+def _protected_sources(base: str, profile: str) -> list[str]:
+    path = pathlib.Path(__file__).with_name("test_policy.py")
+    spec = importlib.util.spec_from_file_location("_coverage_policy_source", path)
+    if spec is None or spec.loader is None:
+        raise ValueError("missing protected test policy reader")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    policy, _ = module.load_policy_from_base(pathlib.Path.cwd(), base)
+    module.validate_profile_policy(policy, profile)
+    return list(policy["coverage_sources"])
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--coverage-json", type=pathlib.Path, required=True)
@@ -358,7 +619,7 @@ def main() -> None:
     parser.add_argument("--output", type=pathlib.Path, required=True)
     arguments = parser.parse_args()
 
-    report = json.loads(arguments.coverage_json.read_text(encoding="utf-8"))
+    report = json.loads(arguments.coverage_json.read_text(encoding="utf-8"), object_pairs_hook=_unique_items)
     if not isinstance(report, Mapping):
         raise ValueError("coverage JSON root must be a mapping")
     changed = changed_python_lines(arguments.base_sha, arguments.head_sha)
@@ -383,6 +644,13 @@ def main() -> None:
             existing_python_paths=existing,
             policy=policy,
         )
+        if arguments.profile in {"python", "critical-ml"}:
+            sources = _protected_sources(arguments.base_sha, arguments.profile)
+            _check_source_inventory(report, arguments.head_sha, sources)
+            xml_path = arguments.coverage_json.with_name("coverage.xml")
+            if xml_path.is_symlink() or not xml_path.is_file() or xml_path.stat().st_size > 10_000_000:
+                raise ValueError("missing or oversized coverage XML")
+            _check_xml(report, xml_path.read_bytes(), sources)
     arguments.output.parent.mkdir(parents=True, exist_ok=True)
     arguments.output.write_text(
         json.dumps(summary, indent=2, sort_keys=True) + "\n",

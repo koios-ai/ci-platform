@@ -597,6 +597,24 @@ summary reports the individual job outcomes and deliberately fails until
 supervisor integrity, hosted delivery, failure notification and recovery
 have been independently verified. Existing deployment controls are unchanged.
 
+For Python and critical ML, the verifier checks every file in the branch
+coverage JSON, including files outside the patch. It recomputes global
+coverage from statements and branches. Path groups and patches retain their
+line-based floors. A second analysis uses the protected test policy and
+tracked Python blobs at the tested commit. It parses the source under
+generated filenames with no target imports or target configuration. The
+report must account for the same files, statements, exclusions, branch
+counts and expected branch destinations. Source roots must each include
+tracked Python. Limit the inventory to 10,000 files, 2 MB per file and
+25 MB of source in total. Check compatibility locally before any trial,
+especially for unimported modules and namespace packages.
+
+The accompanying `coverage.xml` must match the JSON file inventory,
+line hits and overall line and branch counts. Ambiguous source paths
+stop verification. These consistency checks cannot establish that a
+reported hit actually occurred or that an external service received
+the file. Keep independent execution and publication verification in place.
+
 ### Check schedule delivery from outside the workflow
 
 A scheduled workflow cannot report its own silence. From a trusted local
