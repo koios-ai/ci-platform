@@ -501,8 +501,14 @@ The REST adapter now enumerates every matching workflow run ID and every
 attempt, including zero-job `startup_failure` rows, and rechecks the complete
 inventory before and after label writes. Page counts must agree, attempts
 must be contiguous, and the selected success must agree with the run detail.
-Retries can retain the original dispatch creation time. Every other matching
-dispatch must have finished strictly before the selected dispatch began.
+The first attempt must corroborate the original dispatch creation time in
+the workflow list. Intermediate attempt details may retain that time or
+report a separate retry creation time strictly after the prior completion
+and no later than their own update. Every attempt must match the dispatch
+workflow path, branch and controller commit. Order dispatches by original
+creation time and retries within each dispatch by attempt number. Every
+other matching dispatch must have finished strictly before the selected
+dispatch began.
 Overlaps and timestamp ties require a fresh dispatch after outstanding work
 finishes. A newer attempt of the selected run blocks even if it created no
 jobs. This remains a hard no-cutover blocker until hosted API fixtures prove

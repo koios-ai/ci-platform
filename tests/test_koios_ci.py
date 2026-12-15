@@ -2942,3 +2942,107 @@ def test_state_conflict_after_label_promotion_rolls_back_and_blocks(
     assert set(api.removed_labels) == {"ci-final", "ai-review-ready"}
     assert api.lock_path.read_text(encoding="utf-8") == "other-writer"
     assert not destination.exists()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "retry_clock",
+        "retained_clock",
+        "same_second",
+        "early_retry",
+        "late_retry",
+        "different_origin",
+        "missing_clock",
+        "wrong_branch",
+        "wrong_head",
+        "wrong_path",
+        "wrong_list_head",
+        "empty_branch",
+        "missing_path",
+        "previous_missing_update",
+        "dispatch_overlap",
+        "dispatch_tie",
+        "older_dispatch",
+        "later_zero_job",
+    ],
+)
+def test_retry_inventory_keeps_dispatch_order(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    module = load_module("koios_ci_retry_inventory")
+    api = module.GitHubRestAPI("ghs_ephemeral_test_only")
+    origin = "2026-07-27T10:00:00Z"
+    first = dict(run(conclusion="failure"), updated_at="2026-07-27T10:01:00Z")
+    middle = dict(
+        run(attempt=2, conclusion="failure", created_at="2026-07-27T10:02:00Z"),
+        updated_at="2026-07-27T10:03:00Z",
+        run_started_at="2026-07-27T10:01:57Z",
+    )
+    latest = dict(run(attempt=3), updated_at="2026-07-27T10:05:00Z")
+    dispatches = [latest]
+    if case == "retained_clock":
+        middle["created_at"] = origin
+    elif case == "same_second":
+        middle["created_at"] = first["updated_at"]
+    elif case == "early_retry":
+        middle["created_at"] = "2026-07-27T10:00:59Z"
+    elif case == "late_retry":
+        middle["created_at"] = "2026-07-27T10:03:01Z"
+    elif case == "different_origin":
+        first["created_at"] = "2026-07-27T09:59:59Z"
+    elif case == "missing_clock":
+        del middle["created_at"]
+    elif case == "wrong_branch":
+        middle["head_branch"] = "alternate"
+    elif case == "wrong_head":
+        middle["head_sha"] = NEW_HEAD
+    elif case == "wrong_path":
+        middle["path"] = "another.yml"
+    elif case == "wrong_list_head":
+        latest["head_sha"] = "invalid"
+    elif case == "empty_branch":
+        for row in (first, middle, latest):
+            row["head_branch"] = ""
+    elif case == "missing_path":
+        for row in (first, middle, latest):
+            del row["path"]
+    elif case == "previous_missing_update":
+        del first["updated_at"]
+    elif case in ("dispatch_overlap", "dispatch_tie", "older_dispatch"):
+        other_start = {"dispatch_overlap": "10:01:30", "dispatch_tie": "10:00:00", "older_dispatch": "09:59:59"}[case]
+        dispatches.append(run(run_id=SUBJECT_RUN_ID + 1, created_at=f"2026-07-27T{other_start}Z"))
+    elif case == "later_zero_job":
+        dispatches.append(
+            run(run_id=SUBJECT_RUN_ID + 1, conclusion="startup_failure", created_at="2026-07-27T10:06:00Z")
+        )
+
+    def request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        return {1: first, 2: middle}[int(path.split("/")[-1])]
+
+    monkeypatch.setattr(api, "get_repository", lambda repository: {"id": 123})
+    monkeypatch.setattr(api, "_paginate", lambda *args, **kwargs: dispatches)
+    monkeypatch.setattr(api, "_request", request)
+    monkeypatch.setattr(
+        api, "list_run_jobs", lambda repo, rid, attempt: {"total_count": 3 if rid == SUBJECT_RUN_ID else 0}
+    )
+    args = (REPOSITORY, 42, HEAD, BASE, WORKFLOW_ID, SUBJECT_RUN_ID, 3, PLATFORM_SHA)
+    valid = {"retry_clock", "retained_clock", "older_dispatch", "dispatch_overlap", "dispatch_tie", "later_zero_job"}
+    if case not in valid:
+        with pytest.raises(module.GitHubAPIError):
+            api.list_same_head_run_inventory(*args)
+        return
+    inventory = api.list_same_head_run_inventory(*args)
+    assert [r["created_at"] for r in inventory["runs"] if r["id"] == SUBJECT_RUN_ID] == [origin] * 3
+    state = {"key": {"repository_id": 123, "pull_request": 42, "head_sha": HEAD}, "base_sha": BASE}
+    workflow = module.WorkflowIdentity(
+        workflow_id=WORKFLOW_ID,
+        path=WORKFLOW_PATH,
+        sha=PLATFORM_SHA,
+        event="workflow_dispatch",
+        source_path=SOURCE_PATH,
+        promoter=PROMOTER,
+    )
+    result = module._validate_same_head_run_inventory(inventory, state, latest, workflow, 3, 1)
+    if case in {"dispatch_overlap", "dispatch_tie", "later_zero_job"}:
+        assert result and result[0] == "newer-same-head-run-attempt"
+    else:
+        assert result is None
