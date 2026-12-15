@@ -3062,6 +3062,23 @@ def _provider_failure(provider: ProviderIdentity, evidence: list[str]) -> tuple[
     return code, f"{provider.name} reported {marker!r}"
 
 
+def _clear_architecture_review(review: Mapping[str, Any], head_sha: str) -> bool:
+    # Body-only findings have no thread resolution. A later review of the
+    # same commit cannot establish that the finding was addressed.
+    commit = review.get("commit_id")
+    if not isinstance(commit, str) or not re.fullmatch(r"[a-f0-9]{40}", commit):
+        return False
+    if commit != head_sha:
+        return True
+    body = review.get("body")
+    return (
+        isinstance(body, str)
+        and len(body) <= MAX_EXTERNAL_STRING_CHARS
+        and "actionable-architecture-row" not in body.casefold()
+        and not re.search(r"^[ \t]*#{1,6}[ \t]+architecture[ \t]+review\b", body, re.IGNORECASE | re.MULTILINE)
+    )
+
+
 def _evaluate_provider_snapshot(
     snapshot: dict[str, Any],
     head_sha: str,
@@ -3370,6 +3387,13 @@ def _evaluate_provider_snapshot(
         failure = _provider_failure(provider, [review_body, delivery_body])
         if failure:
             blockers.append(failure)
+            continue
+        if provider.name == "coderabbit" and (
+            not review_body.strip() or not all(_clear_architecture_review(row, head_sha) for row in provider_reviews)
+        ):
+            blockers.append(
+                ("coderabbit-evidence-invalid", "CodeRabbit review is empty or architecture findings are not cleared")
+            )
             continue
         app = latest_delivery.get("performed_via_github_app")
         review_time = _parse_provider_timestamp(latest_review.get("submitted_at"))

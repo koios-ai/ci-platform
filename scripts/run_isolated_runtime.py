@@ -1450,28 +1450,39 @@ def _promote(
         raise ValueError("final runtime evidence directory must start empty")
     evidence.mkdir(parents=True, exist_ok=True)
     evidence.chmod(0o700)
-    for relative in sorted(payload_files):
-        shutil.copyfile(scratch / relative, evidence / relative)
-    hashes = {
-        relative: hashlib.sha256((evidence / relative).read_bytes()).hexdigest() for relative in sorted(payload_files)
-    }
-    attestation = {
-        "schema_version": 2,
-        "status": "captured-after-target-exit",
+    # Stage on the destination mount. The fresh verifier counts the attestation
+    # toward both limits, so check the serialized bundle before exposing any file.
+    provenance = {
         "profile": profile,
         "base_sha": base_sha,
         "head_sha": head_sha,
         "platform_sha": platform_sha,
         "workflow_attempt": workflow_attempt,
         "workflow_identity": workflow_identity,
-        "image_digest": image_digest,
         "policy_digest": policy_digest,
-        "evidence_sha256": hashes,
     }
-    (evidence / "runtime-attestation.json").write_text(
-        json.dumps(attestation, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    with tempfile.TemporaryDirectory(dir=evidence, prefix=".promote-") as directory:
+        staged = pathlib.Path(directory)
+        hashes = {}
+        for relative in sorted(payload_files):
+            path = staged / relative
+            shutil.copyfile(scratch / relative, path)
+            hashes[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+        attestation = {
+            **provenance,
+            "schema_version": 2,
+            "status": "captured-after-target-exit",
+            "image_digest": image_digest,
+            "evidence_sha256": hashes,
+        }
+        receipt = "runtime-attestation.json"
+        (staged / receipt).write_text(
+            json.dumps(attestation, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        _verifier_module().verify_attestation(staged, payload_files, **provenance)
+        for relative in [*sorted(payload_files), receipt]:
+            (staged / relative).replace(evidence / relative)
 
 
 def execute(

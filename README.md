@@ -162,10 +162,14 @@ containers. A missing limit or mount failure stops the job.
 
 After a successful exit, the host copies only the expected regular files
 into a new directory outside the mounts. The existing 10,000,000-byte file
-and 25,000,000-byte bundle limits still apply. Verification and promotion
-follow successful unmounts. On a Docker client timeout the supervisor uses
-only the container ID recorded outside the mounts for cleanup. Timeout
-always fails the job.
+and 25,000,000-byte bundle limits include the serialized attestation.
+The supervisor verifies the complete staged bundle before moving the payload
+into place and publishes the attestation last. The separate verification
+job still checks the downloaded bundle independently. The critical JUnit
+report stays on the evidence filesystem even when coverage goes elsewhere.
+Verification and promotion follow successful unmounts. On a Docker client
+timeout the supervisor uses only the container ID recorded outside the
+mounts for cleanup. Timeout always fails the job.
 
 Candidate code can still forge internally consistent output. Every generated
 workflow retains its unconditional supervisor-canary stop. Release requires
@@ -314,6 +318,12 @@ that review, its successful exact-head `CodeRabbit` check from the same App,
 complete review-thread pagination, zero unresolved provider threads, and no
 failure, quota, or outage marker. Duplicate IDs, malformed timestamps, stale
 heads, wrong Apps, skipped reviews, and incomplete pagination fail closed.
+The latest CodeRabbit review must contain text. Both readers also check
+every CodeRabbit review of that commit for architecture headings or row
+markers. Those findings live outside inline threads. A later comment on the
+same commit cannot clear them. Review the fix on a new commit, with fresh
+provider evidence. Unresolved inline threads still block across commits.
+
 Codex has no assumed native check and remains disabled unless a protected
 hosted-canary flag proves the exact native review/App-delivery shapes. Even
 with that flag, only a current-head native Codex review whose complete trimmed

@@ -636,15 +636,25 @@ def test_critical_policy_executes_with_plugin_autoload_disabled_without_checkout
     base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_path, text=True).strip()
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
 
-    summary = runner.run_policy(
-        root=tmp_path,
-        base_sha=base_sha,
-        profile="critical-ml",
-        evidence_dir=tmp_path / "evidence",
-        coverage_xml=tmp_path / "coverage.xml",
-        coverage_json=tmp_path / "coverage.json",
-        trusted_site=TRUSTED_SITE,
-    )
+    # Model independent coverage and evidence mounts without requiring mount privileges.
+    original_replace = Path.replace
+
+    def replace_in_mount(path: Path, target: Path) -> Path:
+        if path.parent == tmp_path and Path(target).parent == tmp_path / "evidence":
+            raise OSError("cross-device rename")
+        return original_replace(path, target)
+
+    with monkeypatch.context() as mount:
+        mount.setattr(Path, "replace", replace_in_mount)
+        summary = runner.run_policy(
+            root=tmp_path,
+            base_sha=base_sha,
+            profile="critical-ml",
+            evidence_dir=tmp_path / "evidence",
+            coverage_xml=tmp_path / "coverage.xml",
+            coverage_json=tmp_path / "coverage.json",
+            trusted_site=TRUSTED_SITE,
+        )
 
     assert summary["status"] == "passed"
     assert summary["test_counts"]["tests"] == 6
@@ -682,7 +692,7 @@ def test_critical_policy_executes_with_plugin_autoload_disabled_without_checkout
     assert not (tmp_path / ".pytest_cache").exists()
     assert not policy_module.pytest_basetemp_path(tmp_path / "evidence" / "pytest-junit.xml", "full").exists()
     assert not policy_module.pytest_basetemp_path(
-        tmp_path / ".ci-platform-critical-pytest-junit.xml", "critical"
+        evidence / ".ci-platform-critical-pytest-junit.xml", "critical"
     ).exists()
 
 

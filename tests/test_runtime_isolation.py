@@ -1474,3 +1474,65 @@ def test_profile_attestation_separates_runs_and_checks_fixed_images(tmp_path: Pa
     path.write_text(json.dumps({**json.loads(path.read_bytes()), "image_digest": changed_image}), encoding="utf-8")
     with pytest.raises(ValueError, match="image"):
         verifier.verify_attestation(evidence, payload, **context)
+
+
+@pytest.mark.parametrize("profile", ["critical-ml", "python", "node", "powershell", "baseline"])
+def test_promotion_budgets_the_complete_attested_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile: str
+) -> None:
+    runner = load_module(RUNTIME, "promotion_boundary")
+    verifier = runner._verifier_module()
+    monkeypatch.setattr(runner, "_verifier_module", lambda: verifier)
+    payload = {
+        "critical-ml": verifier.CRITICAL_EVIDENCE_FILES,
+        "python": verifier.PYTHON_EVIDENCE_FILES,
+        "node": verifier.NODE_EVIDENCE_FILES,
+        "powershell": verifier.POWERSHELL_EVIDENCE_FILES,
+        "baseline": verifier.BASELINE_EVIDENCE_FILES,
+    }[profile]
+    context = {
+        "profile": profile,
+        "base_sha": "a" * 40,
+        "head_sha": "b" * 40,
+        "platform_sha": "c" * 40,
+        "workflow_attempt": 1,
+        "workflow_identity": {"repository_id": "44", "run_id": "741", "event_name": "push"},
+        "policy_digest": "d" * 64,
+    }
+    image = {
+        "node": runner._image_digest(runner.NODE_RUNTIME_IMAGE),
+        "powershell": runner._image_digest(runner.POWERSHELL_RUNTIME_IMAGE),
+        "baseline": "sha256:" + hashlib.sha256(b"no-runtime-image\n").hexdigest(),
+    }.get(profile, "sha256:" + "e" * 64)
+    source = tmp_path / "source"
+    source.mkdir()
+    for name in payload:
+        (source / name).write_bytes(b"fixture")
+
+    def promote(target: Path) -> None:
+        runner._promote(scratch=source, evidence=target, payload_files=payload, image_digest=image, **context)
+
+    sample = tmp_path / "sample"
+    promote(sample)
+    total = sum(path.stat().st_size for path in sample.iterdir())
+    monkeypatch.setattr(verifier, "MAX_BUNDLE_BYTES", total)
+    exact = tmp_path / "exact"
+    exact.mkdir()
+    promote(exact)
+    assert verifier.verify_attestation(exact, payload, **context) == image
+    with pytest.raises(ValueError, match="start empty"):
+        promote(exact)
+    assert verifier.verify_attestation(exact, payload, **context) == image
+
+    (source / sorted(payload)[0]).write_bytes(b"fixture!")
+    verifier.validate_bundle(source, payload)
+    overflow = tmp_path / "overflow"
+    with pytest.raises(ValueError, match="oversized"):
+        promote(overflow)
+    assert not overflow.exists() or not list(overflow.iterdir())
+
+    monkeypatch.setattr(verifier, "MAX_BUNDLE_BYTES", total + 100)
+    monkeypatch.setattr(verifier, "MAX_FILE_BYTES", (exact / "runtime-attestation.json").stat().st_size - 1)
+    with pytest.raises(ValueError, match="oversized"):
+        promote(overflow)
+    assert not overflow.exists() or not list(overflow.iterdir())

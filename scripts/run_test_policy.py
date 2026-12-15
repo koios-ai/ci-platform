@@ -193,7 +193,7 @@ def run_policy(
             remove_pytest_basetemp(junit_path, "full")
         full_counts = _junit_counts(junit_path)
         if profile == "critical-ml":
-            critical_junit = coverage_xml.parent / ".ci-platform-critical-pytest-junit.xml"
+            critical_junit = evidence_dir / ".ci-platform-critical-pytest-junit.xml"
             selected = [path for category in sorted(CRITICAL_CATEGORIES) for path in policy["critical_tests"][category]]
             collect_command = build_critical_command(
                 policy,
