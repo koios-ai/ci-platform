@@ -597,6 +597,195 @@ def _npm_artifact(name: str, **extra: Any) -> dict[str, Any]:
     }
 
 
+def _write_direct_override(
+    target: Path,
+    *,
+    spec: str = "^0.25.0",
+    version: str = "0.25.12",
+    group: str = "devDependencies",
+    change: str = "",
+) -> None:
+    name = "fixture"
+    package: dict[str, Any] = {
+        "packageManager": "npm@10.9.2",
+        group: {name: spec},
+        "overrides": {name: "$fixture", "other": {"helper": "1.2.3"}},
+    }
+    installed = _npm_artifact(
+        name, version=version, resolved=f"https://registry.npmjs.org/fixture/-/fixture-{version}.tgz"
+    )
+    packages: dict[str, Any] = {"": {group: {name: spec}}, "node_modules/fixture": installed}
+    if change == "different-package":
+        package["overrides"] = {"other": "$fixture"}
+    elif change == "versioned-key":
+        package["overrides"] = {"fixture@1": "$fixture"}
+    elif change == "nested":
+        package["overrides"] = {"parent": {"fixture": "$fixture"}}
+    elif change == "resolution":
+        package["resolutions"] = package.pop("overrides")
+    elif change == "pnpm":
+        package["pnpm"] = {"overrides": package.pop("overrides")}
+    elif change == "wrong-manager":
+        package["packageManager"] = "pnpm@10.4.1"
+    elif change == "ambiguous":
+        package["dependencies"] = {name: spec}
+    elif change == "mixed-case":
+        package[group]["Fixture"] = spec
+    elif change == "lock-group":
+        packages[""] = {"dependencies": {name: spec}}
+    elif change == "lock-ambiguous":
+        packages[""]["optionalDependencies"] = {name: spec}
+    elif change == "lock-spec":
+        packages[""][group][name] = "^0.25.1"
+    elif change == "no-direct":
+        package.pop(group)
+    elif change == "missing":
+        del packages["node_modules/fixture"]
+    elif change == "extra-copy":
+        packages["node_modules/other/node_modules/fixture"] = installed
+    elif change == "url":
+        installed["resolved"] = "https://example.invalid/fixture/-/fixture-0.25.12.tgz"
+    elif change == "integrity":
+        del installed["integrity"]
+    elif change:
+        raise AssertionError(change)
+    (target / "package.json").write_text(json.dumps(package), encoding="utf-8")
+    if change == "wrong-manager":
+        (target / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'", encoding="utf-8")
+    else:
+        (target / "package-lock.json").write_text(
+            json.dumps({"lockfileVersion": 3, "packages": packages}), encoding="utf-8"
+        )
+
+
+@pytest.mark.parametrize(
+    ("spec", "version"), [("^0.25.0", "0.25.12"), ("^1.0.0", "1.7.2"), ("^0.0.3", "0.0.3"), ("2.0.0", "2.0.0")]
+)
+@pytest.mark.parametrize("group", ["dependencies", "devDependencies"])
+def test_direct_override_preserves_registry_inputs(tmp_path: Path, spec: str, version: str, group: str) -> None:
+    module = load_module(RUNTIME, "direct_override")
+    target = tmp_path / "target"
+    target.mkdir()
+    _write_direct_override(target, spec=spec, version=version, group=group)
+    assert module._node_configuration(target) == ("npm", "package-lock.json")
+    staged = tmp_path / "staged"
+    module._materialize_node_build(target, staged, "package-lock.json")
+    assert module._node_configuration(staged) == ("npm", "package-lock.json")
+    for filename in ("package.json", "package-lock.json"):
+        assert (staged / filename).read_bytes() == (target / filename).read_bytes()
+    _write_direct_override(staged, spec=spec, version=version, group=group, change="lock-spec")
+    with pytest.raises(ValueError):
+        module._node_configuration(staged)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "different-package",
+        "versioned-key",
+        "nested",
+        "resolution",
+        "pnpm",
+        "wrong-manager",
+        "ambiguous",
+        "mixed-case",
+        "lock-group",
+        "lock-ambiguous",
+        "lock-spec",
+        "no-direct",
+        "missing",
+        "extra-copy",
+        "url",
+        "integrity",
+    ],
+)
+def test_direct_override_rejects_unbound_references(tmp_path: Path, change: str) -> None:
+    module = load_module(RUNTIME, "bad_direct_override")
+    _write_direct_override(tmp_path, change=change)
+    with pytest.raises(ValueError):
+        module._node_configuration(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("spec", "version"),
+    [
+        ("^0.25.0", "0.26.0"),
+        ("^1.2.3", "2.0.0"),
+        ("^1.2.3", "1.2.2"),
+        ("^0.0.3", "0.0.4"),
+        ("2.0.0", "2.0.1"),
+        ("^1.0.0", "1.0.1-rc.2"),
+        ("^1.0.0", "1.0.1+build"),
+        ("^01.0.0", "1.2.3"),
+        ("latest", "1.2.3"),
+        ("file:../other", "1.0.0"),
+        ("$other", "1.0.0"),
+        ("npm:other@1.2.3", "1.2.3"),
+    ],
+)
+def test_direct_override_rejects_unsupported_or_mismatched_versions(tmp_path: Path, spec: str, version: str) -> None:
+    module = load_module(RUNTIME, "bad_override_range")
+    _write_direct_override(tmp_path, spec=spec, version=version)
+    with pytest.raises(ValueError):
+        module._node_configuration(tmp_path)
+
+
+def test_override_rechecked_before_command_construction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module(RUNTIME, "runtime_override_staged")
+    target = tmp_path / "target"
+    target.mkdir()
+    _write_direct_override(target)
+    verifier = type("Verifier", (), {"load_node_policy_from_base": staticmethod(lambda _target, _base: {})})
+    monkeypatch.setattr(module, "_verifier_module", lambda: verifier)
+    original = module._materialize_node_build
+
+    def stage(source: Path, destination: Path, lock: str) -> None:
+        original(source, destination, lock)
+        _write_direct_override(destination, change="lock-spec")
+
+    monkeypatch.setattr(module, "_materialize_node_build", stage)
+    monkeypatch.setattr(module, "container_command", lambda **kw: pytest.fail("unexpected container command"))
+    with pytest.raises(ValueError, match="differs from the lockfile root"):
+        module.node_runtime_plan(
+            storage=tmp_path,
+            target=target,
+            platform=tmp_path / "platform",
+            evidence=tmp_path / "evidence",
+            base_sha="a" * 40,
+        )
+
+
+def test_multiple_override_references_must_all_match(tmp_path: Path) -> None:
+    module = load_module(RUNTIME, "runtime_multi_override")
+    _write_direct_override(tmp_path)
+    manifest = tmp_path / "package.json"
+    lock = tmp_path / "package-lock.json"
+    pkg = json.loads(manifest.read_bytes())
+    data = json.loads(lock.read_bytes())
+    pkg["overrides"]["other"] = "$other"
+    pkg["dependencies"] = {"other": "1.0.0"}
+    data["packages"][""]["dependencies"] = pkg["dependencies"]
+    data["packages"]["node_modules/other"] = _npm_artifact("other")
+    manifest.write_text(json.dumps(pkg), encoding="utf-8")
+    lock.write_text(json.dumps(data), encoding="utf-8")
+    assert module._node_configuration(tmp_path) == ("npm", "package-lock.json")
+    data["packages"][""]["dependencies"]["other"] = "1.0.1"
+    lock.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="differs from the lockfile root"):
+        module._node_configuration(tmp_path)
+
+
+def test_direct_override_requires_integer_lock_format(tmp_path: Path) -> None:
+    module = load_module(RUNTIME, "runtime_override_lock_type")
+    _write_direct_override(tmp_path)
+    path = tmp_path / "package-lock.json"
+    data = json.loads(path.read_bytes())
+    data["lockfileVersion"] = 3.0
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="format v3"):
+        module._node_configuration(tmp_path)
+
+
 def _npm_legacy_inventory() -> dict[str, Any]:
     return {
         "": {"dependencies": {"parent": "^1.0.0"}},

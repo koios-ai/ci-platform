@@ -438,7 +438,19 @@ dependency range with one trailing space. Root workspaces stay unsupported.
 A scoped optional peer can refer to an unscoped registry package by a
 bounded npm version range only when the target is present and the alias
 itself is absent from the installed inventory. This does not enable installing
-aliases. Validate the staged manifest and lock again before constructing
+aliases.
+
+The npm reader accepts a limited form of [direct dependency overrides](https://docs.npmjs.com/cli/v10/configuring-npm/package-json/#overrides).
+A top-level entry such as `"widget": "$widget"` must refer to the same
+unscoped package, declared once in either `dependencies` or `devDependencies`.
+The lockfile root must repeat that group and spec exactly. The only supported
+reference targets are stable numeric triples or caret ranges over those
+triples, with up to nine digits per component and no leading zeros. The one
+installed copy must sit at the root and match the range, registry URL and
+integrity requirements. Cross-package, nested and version-qualified references
+are unsupported. The reader resolves the reference only in memory.
+
+Validate the staged manifest and lock again before constructing
 install and audit commands. Preserve the committed bytes. The
 runtime never fetches funding links and keeps npm funding disabled. pnpm and Yarn
 locks receive bounded structural YAML screening but cannot run until their

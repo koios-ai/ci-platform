@@ -665,6 +665,61 @@ def _validate_node_spec_tree(value: Any, label: str, *, depth: int = 0) -> None:
         _validate_node_spec_tree(child, label, depth=depth + 1)
 
 
+def _stable_version(value: str) -> tuple[int, int, int]:
+    if not re.fullmatch(r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}", value):
+        raise ValueError("Node direct override needs a stable numeric version")
+    major, minor, patch = value.split(".")
+    return int(major), int(minor), int(patch)
+
+
+def _direct_declarations(package: Mapping[str, Any], names: set[str]) -> dict[str, tuple[str, str]]:
+    result: dict[str, tuple[str, str]] = {}
+    for group in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
+        for name, spec in package.get(group, {}).items():
+            if name.lower() not in names:
+                continue
+            if name not in names or name in result or group not in ("dependencies", "devDependencies"):
+                raise ValueError("Node direct override has an ambiguous dependency")
+            result[name] = (group, spec)
+    if result.keys() != names:
+        raise ValueError("Node direct override has no matching dependency")
+    return result
+
+
+def _npm_override_specs(target: pathlib.Path, package: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Resolve self-references for validation only. Keep both input files intact."""
+    overrides = package["overrides"]
+    if not isinstance(overrides, Mapping) or len(overrides) > 1_000:
+        raise ValueError("Node npm overrides must be a bounded object")
+    names = {key for key, value in overrides.items() if isinstance(value, str) and value.startswith("$")}
+    if not names:
+        return overrides
+    for name in names:
+        if not _is_npm_package_name(name) or name.startswith("@") or overrides[name] != "$" + name:
+            raise ValueError("Node direct override must reference its own unscoped package")
+    direct = _direct_declarations(package, names)
+    packages = _read_npm_packages(_node_lock_bytes(target, "package-lock.json"))
+    if _direct_declarations(packages[""], names) != direct:
+        raise ValueError("Node direct override differs from the lockfile root")
+    for path in packages:
+        parent, _, name = path.rpartition("/node_modules/")
+        if parent and name in names:
+            raise ValueError("Node direct override has another installed copy")
+    resolved = dict(overrides)
+    for name, (_, spec) in direct.items():
+        entry = packages.get(f"node_modules/{name}")
+        if not entry:
+            raise ValueError("Node direct override lacks its installed package")
+        floor = _stable_version(spec.removeprefix("^"))
+        locked = _stable_version(entry["version"])
+        # A caret permits changes only after the leftmost nonzero component.
+        fixed = 1 if floor[0] else 2 if floor[1] else 3
+        if locked != floor and (not spec.startswith("^") or locked < floor or locked[:fixed] != floor[:fixed]):
+            raise ValueError("Node direct override does not match the locked version")
+        resolved[name] = spec
+    return resolved
+
+
 def _node_configuration(target: pathlib.Path) -> tuple[str, str]:
     try:
         package = json.loads(
@@ -691,7 +746,10 @@ def _node_configuration(target: pathlib.Path) -> tuple[str, str]:
                 raise ValueError("Node dependency manifests may reference only registry packages")
     for field in ("overrides", "resolutions"):
         if field in package:
-            _validate_node_spec_tree(package[field], field)
+            specs = (
+                _npm_override_specs(target, package) if manager == "npm" and field == "overrides" else package[field]
+            )
+            _validate_node_spec_tree(specs, field)
     if "pnpm" in package:
         pnpm = package["pnpm"]
         if not isinstance(pnpm, Mapping) or set(pnpm) != {"overrides"}:
@@ -996,7 +1054,7 @@ def _validate_package_lock_value(value: Any) -> None:
     allowed = {"lockfileVersion", "name", "packages", "requires", "version"}
     if set(value) - allowed:
         raise ValueError("Node lockfile root has an open schema")
-    if value.get("lockfileVersion") != 3:
+    if type(value.get("lockfileVersion")) is not int or value["lockfileVersion"] != 3:
         raise ValueError("Node lockfile must use package-lock format v3")
     packages = value.get("packages")
     if not isinstance(packages, Mapping) or "" not in packages or len(packages) > 100_000:
@@ -1083,17 +1141,28 @@ def _validate_text_lock_structure(value: Any, manager: str, *, path: tuple[str, 
         raise ValueError("Node lockfile contains an unsupported YAML value")
 
 
-def _validate_node_lock(target: pathlib.Path, lock: str) -> None:
+def _node_lock_bytes(target: pathlib.Path, lock: str) -> bytes:
     path = _regular_target_file(target, lock)
-    raw = path.read_bytes()
+    with path.open("rb") as stream:
+        raw = stream.read(5_000_001)
     if len(raw) > 5_000_000:
         raise ValueError("Node lockfile is oversized")
+    return raw
+
+
+def _read_npm_packages(raw: bytes) -> Mapping[str, Any]:
+    try:
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=_object_without_duplicates)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("package-lock.json is malformed") from error
+    _validate_package_lock_value(value)
+    return value["packages"]
+
+
+def _validate_node_lock(target: pathlib.Path, lock: str) -> None:
+    raw = _node_lock_bytes(target, lock)
     if lock == "package-lock.json":
-        try:
-            value = json.loads(raw.decode("utf-8"), object_pairs_hook=_object_without_duplicates)
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise ValueError("package-lock.json is malformed") from error
-        _validate_package_lock_value(value)
+        _read_npm_packages(raw)
         return
     try:
         text = raw.decode("utf-8")
