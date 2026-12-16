@@ -766,7 +766,9 @@ Before changing the platform revision, use a clean consumer checkout at the
 current protected branch tip. Verify its full commit ID against the live
 branch. Run the proposed reader from a separate, trusted platform checkout
 with the consumer as the working directory. Substitute the absolute script
-path and full protected commit ID, and use `critical-ml` for that profile:
+path and full protected commit ID. Use the actual profile from the proposed
+workflow (`baseline`, `python`, `critical-ml`, `node` or `powershell`). Only the
+two Python profiles require Python roots and coverage sources.
 
 ```sh
 python -E -s -B /path/to/platform/scripts/validate_test_policy_manifest.py --base-sha FULL_BASE_SHA --profile python
