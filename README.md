@@ -655,14 +655,24 @@ to the setup. Check each expected language separately.
 
 ```bash
 python -I -B scripts/audit_schedule.py --repo "$owner/$repo" \
-  --managed-codeql --job 'Analyze (python)' --max-age-minutes 11520
+  --managed-codeql --verify-upload --job 'Analyze (python)' --max-age-minutes 11520
 ```
 
 This mode checks the weekly setting and looks for the managed workflow
 among at most 100 workflows. GitHub also uses the dynamic event for pushes.
 Only runs whose name and display title both say `Scheduled` count. The
-100-run limit includes other dynamic events in the window. Verify analysis
-uploads and findings separately.
+100-run limit includes other dynamic events in the window. Omit
+`--verify-upload` to check execution alone.
+
+With `--verify-upload`, grant the CLI read access to code scanning alerts.
+This option requires a configured language and a successful analysis step
+in the latest scheduled attempt. It looks for one managed CodeQL analysis
+on the same branch, commit and language during that step. It checks up to
+1,000 analyses in [newest-first order](https://docs.github.com/en/rest/code-scanning/code-scanning#list-code-scanning-analyses-for-a-repository).
+A second match or an overlapping run on the same commit in the inspected
+history makes the result inconclusive. The analysis list has no attempt ID.
+This correlation cannot prove which attempt uploaded the report. Check
+findings separately. A result count can include resolved or dismissed alerts.
 
 Both commands send only GET requests to GitHub.com and schedule nothing.
 Use the exact repository spelling, workflow filename and displayed job name.
@@ -676,10 +686,13 @@ This matters when several schedules share one file.
 - Exit 0 reports a successful execution in the window, including the run ID,
   attempt and creation time. It does not prove that every tick fired, the
   current commit passed, the workflow still declares the schedule or an
-  external report arrived.
+  external report arrived. With upload verification it also reports the
+  analysis ID, creation time, commit, category and result count.
 - Exit 1 reports an inactive workflow, no execution, work still in progress
   or a non-successful result. An unfinished or failed newer run stops the
-  search, even if a different job caused it. Inspect the run before acting.
+  search, even if a different job caused it. Upload verification also stops
+  on a skipped job, missing analysis or upload error or warning. Inspect the
+  run before acting.
 - Exit 2 means invalid input or inconclusive evidence. Use a window of
   1 to 44,640 minutes. More than 100 runs in a window or 100 jobs in an
   inspected attempt, incomplete data and ambiguous job names stop the check.

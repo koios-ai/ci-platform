@@ -236,3 +236,221 @@ def test_managed_weekly_scan_distinguishes_pushes_and_retired_configuration() ->
     data[root + "/actions/workflows?per_page=100"] = dict(total_count=2, workflows=[workflow, {**workflow, "id": 81}])
     with pytest.raises(ValueError):
         check()
+
+
+def managed_history() -> dict[str, Any]:
+    data = history()
+    root = f"repos/{REPO}"
+    workflow = {"id": 80, "state": "active", "path": "dynamic/github-code-scanning/codeql"}
+    data[root + "/code-scanning/default-setup"] = dict(state="configured", schedule="weekly", languages=["python"])
+    data[root + "/actions/workflows?per_page=100"] = dict(total_count=1, workflows=[workflow])
+    run = data["runs"]["workflow_runs"][0]
+    run.update(event="dynamic", path=workflow["path"], name="Scheduled", display_title="Scheduled")
+    job = data[jobs(1)]["jobs"][0]
+    job.update(name="Analyze (python)", completed_at="2026-01-12T03:01:00Z")
+    job["steps"] = [
+        dict(
+            name="Perform CodeQL Analysis",
+            status="completed",
+            conclusion="success",
+            started_at="2026-01-12T03:00:10Z",
+            completed_at="2026-01-12T03:00:50Z",
+        )
+    ]
+    data["page1"] = [
+        dict(
+            id=10,
+            ref="refs/heads/main",
+            tool={"name": "CodeQL"},
+            commit_sha=run["head_sha"],
+            category="/language:python",
+            analysis_key=workflow["path"] + ":analyze",
+            created_at="2026-01-12T03:00:40Z",
+            error="",
+            warning="",
+            rules_count=20,
+            results_count=3,
+        )
+    ]
+    return data
+
+
+def verify(data: dict[str, Any], job: str = "Analyze (python)") -> dict[str, Any]:
+    def read(path: str) -> Any:
+        if path.startswith(f"repos/{REPO}/actions/workflows/80/runs?"):
+            return data["runs"]
+        if path.startswith(f"repos/{REPO}/code-scanning/analyses?"):
+            assert "ref=refs%2Fheads%2Fmain&tool_name=CodeQL&sort=created&direction=desc&per_page=100&page=" in path
+            return data["page" + path.split("=")[-1]]
+        return data[path]
+
+    return audit.audit(REPO, None, job, 4300, now=NOW, read=read, verify_upload=True)
+
+
+def test_managed_upload_matches_step_and_reports_findings_without_leaking_details() -> None:
+    data = managed_history()
+    row = data["page1"][0]
+    data["page1"].append({**row, "id": 9, "created_at": "2026-01-12T03:00:09Z"})
+    assert verify(data) == dict(
+        status="observed",
+        run_id=1,
+        attempt=2,
+        created_at="2026-01-12T03:00:00Z",
+        analysis_id=10,
+        commit_sha="1" * 40,
+        category="/language:python",
+        analysis_created_at=row["created_at"],
+        results_count=3,
+    )
+    for field in ("warning", "error"):
+        row[field] = "private details"
+        result = verify(data)
+        assert result["status"] == "upload-not-clean"
+        assert "private" not in json.dumps(result)
+        row[field] = ""
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"commit_sha": "2" * 40},
+        {"analysis_key": "another:analyze"},
+        {"category": "/language:actions"},
+        {"created_at": "2026-01-12T03:00:09Z"},
+        {"created_at": "2026-01-12T03:00:51Z"},
+    ],
+)
+def test_unrelated_upload_cannot_prove_delivery(change: dict[str, Any]) -> None:
+    data = managed_history()
+    data["page1"][0].update(change)
+    assert verify(data)["status"] == "upload-missing"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"id": True},
+        {"ref": "refs/heads/other"},
+        {"tool": {"name": "other"}},
+        {"created_at": "invalid"},
+        {"warning": None},
+        {"results_count": False},
+        {"rules_count": 0},
+        {"results_count": -1},
+    ],
+)
+def test_inconsistent_analysis_is_inconclusive(change: dict[str, Any]) -> None:
+    data = managed_history()
+    data["page1"][0].update(change)
+    with pytest.raises(ValueError):
+        verify(data)
+
+
+def test_upload_requires_unique_successful_step_and_configured_language() -> None:
+    data = managed_history()
+    step = data[jobs(1)]["jobs"][0]["steps"][0]
+    for steps in (
+        [],
+        [step, step],
+        [{**step, "conclusion": "skipped"}],
+        [{**step, "completed_at": "2026-01-12T03:01:01Z"}],
+    ):
+        data[jobs(1)]["jobs"][0]["steps"] = steps
+        with pytest.raises(ValueError):
+            verify(data)
+    for job in ("Analyze (ruby)", "Other (python)", "Analyze (python) post"):
+        with pytest.raises(ValueError):
+            verify(managed_history(), job)
+    with pytest.raises(ValueError):
+        audit.audit(REPO, FILE, JOB, 4300, now=NOW, read=lambda _: pytest.fail(), verify_upload=True)
+
+
+def test_upload_page_boundary_and_ambiguous_evidence() -> None:
+    data = managed_history()
+    row = data["page1"][0]
+    data["page1"] = [{**row, "id": i + 20, "category": "/language:actions"} for i in range(100)]
+    data["page2"] = [row]
+    assert verify(data)["analysis_id"] == 10
+    for extra in (row, {**row, "id": 8}, {**row, "id": 7, "created_at": "2026-01-12T03:00:45Z"}):
+        data["page2"] = [row, extra]
+        with pytest.raises(ValueError):
+            verify(data)
+    data["page1"][-1] = {**row, "created_at": "2026-01-12T03:00:09Z"}
+    del data["page2"]
+    assert verify(data)["status"] == "upload-missing"
+
+
+def test_overlapping_push_cannot_stand_in_for_weekly_analysis() -> None:
+    data = managed_history()
+    runs = data["runs"]["workflow_runs"]
+    runs.append({**runs[0], "id": 2, "name": "Push", "display_title": "Push", "updated_at": "2026-01-12T03:00:45Z"})
+    data["runs"]["total_count"] = 2
+    with pytest.raises(ValueError):
+        verify(data)
+    runs[1]["updated_at"] = "2026-01-12T03:00:09Z"
+    assert verify(data)["analysis_id"] == 10
+
+
+def test_full_lookback_requires_a_complete_analysis_window() -> None:
+    data = managed_history()
+    row = data["page1"][0]
+    for page in range(1, 11):
+        data[f"page{page}"] = [{**row, "id": 100 * page + i, "category": "/language:actions"} for i in range(100)]
+    data["page1"][0] = row
+    with pytest.raises(ValueError, match="too large"):
+        verify(data)
+
+
+def test_skipped_weekly_scan_cannot_borrow_previous_upload() -> None:
+    data = managed_history()
+    data[jobs(1)]["jobs"][0]["conclusion"] = "skipped"
+    assert verify(data)["status"] == "job-not-successful"
+
+
+def test_verify_upload_cli_excludes_diagnostics(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    data = managed_history()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "audit",
+            "--repo",
+            REPO,
+            "--job",
+            "Analyze (python)",
+            "--managed-codeql",
+            "--verify-upload",
+            "--max-age-minutes",
+            "4300",
+        ],
+    )
+
+    class Clock:
+        @staticmethod
+        def now(tz: object) -> datetime:
+            return NOW
+
+        fromisoformat = datetime.fromisoformat
+
+    monkeypatch.setattr(audit, "datetime", Clock)
+
+    def get(command: list[str], **kwargs: Any) -> bytes:
+        assert command[4:6] == ["--method", "GET"]
+        path = command[-1]
+        if "/80/runs?" in path:
+            path = "runs"
+        if "/analyses?" in path:
+            path = "page1"
+        return json.dumps(data[path]).encode()
+
+    monkeypatch.setattr(subprocess, "check_output", get)
+    assert audit.main() == 0
+    assert json.loads(capsys.readouterr().out)["analysis_id"] == 10
+    data["page1"][0]["error"] = "private detail"
+    assert audit.main() == 1
+    assert "private" not in capsys.readouterr().out
+    data["page1"] = {"message": "private detail"}
+    assert audit.main() == 2
+    assert "private" not in capsys.readouterr().err
