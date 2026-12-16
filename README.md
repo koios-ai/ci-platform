@@ -287,11 +287,33 @@ one successful gate cannot mint the other context.
 protected-base commit contains `.deepsource.toml`. The immutable platform
 publisher polls commit statuses and check runs for the exact PR head, pins the
 native DeepSource App/status identities, and requires a distinct status for
-each enabled analyzer (Python, Docker, Secrets or Test coverage) and each
+each enabled analyzer (Python, JavaScript, Docker, Secrets or Test coverage) and each
 configured Python dependency file. Declare `dependency_file_paths` directly
 on the [Python analyzer](https://docs.deepsource.com/docs/platform/reference/core-analyzers).
 The parser also accepts the existing nested metadata form. Declaring both
-or setting paths on another enabled analyzer blocks evaluation.
+or setting paths on another enabled analyzer blocks evaluation. In particular,
+JavaScript directory hints do not establish which npm target is monitored.
+
+An enabled JavaScript analyzer also requires an explicit npm scope in
+`.github/ci-platform-deepsource-npm.toml` at the same protected base commit.
+The following synthetic example requires separate JavaScript and root npm
+results. The target ID is the stable segment following `sca/` in the
+authenticated dependency report. Check it across multiple runs before use.
+
+```toml
+version = 1
+[targets]
+"package.json" = "demo1"
+```
+
+For static analysis alone, leave the targets table empty. Keep the table and
+version. An unexpected npm result blocks that profile. A missing scope file,
+unknown target, different report ID or missing JavaScript verdict cannot pass.
+The scope records existing provider configuration and never provisions a scan.
+Its blob SHA is part of the evidence digest. Adding, removing or changing this
+file requires the same audited migration as other protected policies. Do not
+install this example during the release freeze.
+
 Unknown enabled analyzers, duplicate
 names, ambiguous dependency basenames and empty active policies fail closed.
 A latest status from another author blocks. Only authenticated provider

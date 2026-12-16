@@ -43,6 +43,7 @@ CRITICAL_EXACT_PATHS = {
     ".bandit",
     ".coderabbit.yaml",
     ".deepsource.toml",
+    ".github/ci-platform-deepsource-npm.toml",
     ".github/ci-platform-test-policy.json",
     ".mypy.ini",
     ".ruff.toml",

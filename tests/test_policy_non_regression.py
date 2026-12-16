@@ -199,3 +199,20 @@ select = ["E", "F"]
 def test_coderabbit_configuration_is_exact_protected_policy() -> None:
     module = load_module("policy_non_regression_coderabbit")
     assert ".coderabbit.yaml" in module.EXACT_PROTECTED_CONFIGS
+
+
+@pytest.mark.parametrize("change", ["add", "delete", "replace"])
+def test_npm_scope_changes_require_a_migration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    module = load_module("policy_non_regression_npm")
+    name = ".github/ci-platform-deepsource-npm.toml"
+    original = b'version = 1\n[targets]\n"package.json" = "demo1"\n'
+    monkeypatch.setattr(
+        module,
+        "_git_blob",
+        lambda root, sha, path, required: original if path == name and change != "add" else None,
+    )
+    if change != "delete":
+        (tmp_path / name).parent.mkdir()
+        (tmp_path / name).write_bytes(b"version = 1\n[targets]\n")
+    with pytest.raises(ValueError, match="audited platform migration"):
+        module.validate_protected_configs(tmp_path, "d" * 40)
