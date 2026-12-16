@@ -258,6 +258,7 @@ def test_fast_and_final_profile_classifiers_share_the_critical_boundary(
         ["quality_debt.yml"],
         [".github/ci-platform-test-policy.json"],
         [".deepsource.toml"],
+        [".github/ci-platform-deepsource-npm.toml"],
         ["tools/check_schema_contract.py"],
         ["tools/check_data_quality_contract.py"],
         ["tests/test_repository_gate.py"],

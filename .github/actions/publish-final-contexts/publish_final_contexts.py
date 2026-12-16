@@ -17,7 +17,7 @@ import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -30,6 +30,7 @@ GITHUB_ACTIONS_APP = {"id": 15368, "slug": "github-actions"}
 DEEPSOURCE_CHECK_APP = {"id": 16372, "slug": "deepsource-io"}
 DEEPSOURCE_ANALYSIS_CHECK = "DeepSource analysis"
 DEEPSOURCE_ANALYZERS = {
+    "javascript": "DeepSource: JavaScript",
     "python": "DeepSource: Python",
     "docker": "DeepSource: Docker",
     "secrets": "DeepSource: Secrets",
@@ -41,6 +42,8 @@ DEEPSOURCE_STATUS_CREATOR = {
     "type": "Bot",
 }
 DEEPSOURCE_CONFIG_PATH = ".deepsource.toml"
+NPM_SCOPE_PATH = ".github/ci-platform-deepsource-npm.toml"
+NPM_CONTEXT = "DeepSource: package.json"
 DEEPSOURCE_CONFIG_LIMIT = 64 * 1024
 DEEPSOURCE_POLL_SECONDS = 15
 DEEPSOURCE_TIMEOUT_SECONDS = 300
@@ -68,6 +71,8 @@ class DeepSourcePolicy:
         "analyzer_contexts",
         "config_blob_sha",
         "dependency_contexts",
+        "npm_scope_blob_sha",
+        "npm_target",
         "test_coverage_enabled",
     )
 
@@ -77,11 +82,15 @@ class DeepSourcePolicy:
         config_blob_sha: str,
         analyzer_contexts: frozenset[str],
         dependency_contexts: frozenset[str],
+        npm_scope_blob_sha: str | None,
+        npm_target: str | None,
     ) -> None:
         self.config_blob_sha = config_blob_sha
         self.analyzer_contexts = analyzer_contexts
         self.test_coverage_enabled = DEEPSOURCE_ANALYZERS["test-coverage"] in analyzer_contexts
         self.dependency_contexts = dependency_contexts
+        self.npm_scope_blob_sha = npm_scope_blob_sha
+        self.npm_target = npm_target
 
 
 class DeepSourceEvaluation:
@@ -126,7 +135,33 @@ def resolve_context(workflow_path: str, job_id: str) -> str:
         raise ValueError("runtime is not an approved deterministic publisher") from error
 
 
-def parse_deepsource_policy(raw: bytes, config_blob_sha: str) -> DeepSourcePolicy:
+def _npm_target(raw: bytes) -> str | None:
+    """Only explicit static-only or one root package target is supported."""
+    if not 0 < len(raw) <= DEEPSOURCE_CONFIG_LIMIT:
+        raise ValueError("invalid npm scope size")
+    try:
+        scope = tomllib.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError, RecursionError) as error:
+        raise ValueError("invalid npm scope TOML") from error
+    if set(scope) != {"version", "targets"} or type(scope["version"]) is not int or scope["version"] != 1:
+        raise ValueError("invalid npm scope schema")
+    targets = scope["targets"]
+    if not isinstance(targets, dict) or set(targets) - {"package.json"}:
+        raise ValueError("unsupported npm targets")
+    if not targets:
+        return None
+    target = targets["package.json"]
+    if not isinstance(target, str) or not re.fullmatch(r"[a-z0-9]{1,64}", target):
+        raise ValueError("invalid npm target ID")
+    return target
+
+
+def parse_deepsource_policy(
+    raw: bytes,
+    config_blob_sha: str,
+    *,
+    load_npm_scope: Callable[[], tuple[bytes, str]] | None = None,
+) -> DeepSourcePolicy:
     """Parse a bounded base-branch config without executing consumer code."""
     if not FULL_SHA.fullmatch(config_blob_sha):
         raise ValueError("DeepSource config blob SHA is malformed")
@@ -187,10 +222,25 @@ def parse_deepsource_policy(raw: bytes, config_blob_sha: str) -> DeepSourcePolic
             dependencies.add(context)
     if not required:
         raise ValueError("DeepSource config has no enabled analyzers")
+    npm_blob = npm_target = None
+    if DEEPSOURCE_ANALYZERS["javascript"] in required:
+        if load_npm_scope is None or NPM_CONTEXT.casefold() in reserved:
+            raise ValueError("missing or ambiguous JavaScript dependency scope")
+        try:
+            scope_raw, npm_blob = load_npm_scope()
+        except ApiNotFoundError as error:
+            raise ValueError("missing npm scope on the protected base") from error
+        if not FULL_SHA.fullmatch(npm_blob):
+            raise ValueError("invalid npm scope blob SHA")
+        npm_target = _npm_target(scope_raw)
+        if npm_target is not None:
+            dependencies.add(NPM_CONTEXT)
     return DeepSourcePolicy(
         config_blob_sha=config_blob_sha,
         analyzer_contexts=frozenset(required),
         dependency_contexts=frozenset(dependencies),
+        npm_scope_blob_sha=npm_blob,
+        npm_target=npm_target,
     )
 
 
@@ -216,6 +266,7 @@ def _deepsource_evaluation(
     payload = {
         "state": state,
         "config_blob_sha": policy.config_blob_sha if policy else "not-configured",
+        **({"npm_scope_blob_sha": policy.npm_scope_blob_sha} if policy and policy.npm_scope_blob_sha else {}),
         "test_coverage_enabled": policy.test_coverage_enabled if policy else False,
         "analyzer_contexts": sorted(policy.analyzer_contexts) if policy else [],
         "dependency_contexts": sorted(policy.dependency_contexts) if policy else [],
@@ -343,11 +394,17 @@ def _status_run_target(
     if not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", run):
         return None
     context = item["context"]
-    if context in policy.dependency_contexts:
+    if context == DEEPSOURCE_ANALYZERS["javascript"] and context not in policy.analyzer_contexts:
+        return None
+    if context == NPM_CONTEXT and policy.npm_scope_blob_sha is not None:
+        if policy.npm_target is None or route != f"sca/{policy.npm_target}/":
+            return None
+    elif context in policy.dependency_contexts:
         if not re.fullmatch(r"sca/[a-z0-9]{1,64}/", route):
             return None
     elif route != {
         "DeepSource: Python": "python/",
+        "DeepSource: JavaScript": "javascript/",
         "DeepSource: Docker": "docker/",
         "DeepSource: Secrets": "secrets/",
         "DeepSource: Test coverage": "coverage/",
@@ -779,13 +836,19 @@ def fetch_base_deepsource_policy(
     if not FULL_SHA.fullmatch(base_sha):
         raise ValueError("DeepSource base SHA is malformed")
     try:
-        payload = api_request(
-            "GET",
-            (f"/repos/{repository}/contents/{DEEPSOURCE_CONFIG_PATH}?ref={base_sha}"),
-            token=token,
-        )
+        raw, blob_sha = _base_config(repository, base_sha, DEEPSOURCE_CONFIG_PATH, token=token)
     except ApiNotFoundError:
         return None
+    # A missing secondary policy must never disable the entire provider.
+    return parse_deepsource_policy(
+        raw,
+        blob_sha,
+        load_npm_scope=lambda: _base_config(repository, base_sha, NPM_SCOPE_PATH, token=token),
+    )
+
+
+def _base_config(repository: str, base_sha: str, path: str, *, token: str) -> tuple[bytes, str]:
+    payload = api_request("GET", f"/repos/{repository}/contents/{path}?ref={base_sha}", token=token)
     if not isinstance(payload, Mapping):
         raise RuntimeError("GitHub returned malformed DeepSource config metadata")
     content = payload.get("content")
@@ -793,7 +856,7 @@ def fetch_base_deepsource_policy(
     blob_sha = payload.get("sha")
     if (
         payload.get("type") != "file"
-        or payload.get("path") != DEEPSOURCE_CONFIG_PATH
+        or payload.get("path") != path
         or payload.get("encoding") != "base64"
         or not isinstance(content, str)
         or isinstance(size, bool)
@@ -809,7 +872,7 @@ def fetch_base_deepsource_policy(
         raise RuntimeError("DeepSource config content is not valid base64") from error
     if len(raw) != size:
         raise RuntimeError("DeepSource config size does not match its metadata")
-    return parse_deepsource_policy(raw, blob_sha)
+    return raw, blob_sha
 
 
 def paginated_commit_statuses(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import importlib.util
 from pathlib import Path
 from types import ModuleType
@@ -58,6 +59,8 @@ def status(
 ) -> dict[str, Any]:
     suffix = {
         "DeepSource: Python": "python/",
+        "DeepSource: JavaScript": "javascript/",
+        "DeepSource: package.json": "sca/demo1/",
         "DeepSource: Docker": "docker/",
         "DeepSource: Secrets": "secrets/",
         "DeepSource: requirements-core-next.txt": "sca/core/",
@@ -106,6 +109,129 @@ def analysis_check(
         "conclusion": conclusion,
         "app": {"id": 16372, "slug": "deepsource-io"},
     }
+
+
+JS = b'version = 1\n[[analyzers]]\nname = "javascript"\n'
+STATIC = b"version = 1\n[targets]\n"
+WITH_NPM = STATIC + b'"package.json" = "demo1"\n'
+
+
+def test_javascript_scope_is_read_only_from_the_exact_base(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_publisher("publisher_js_base")
+    base = "d" * 40
+    files = {".deepsource.toml": JS, ".github/ci-platform-deepsource-npm.toml": WITH_NPM}
+    calls = []
+
+    def request(method: str, path: str, *, token: str) -> dict[str, Any]:
+        assert method == "GET" and token == "fixture"
+        prefix = f"/repos/{REPOSITORY}/contents/"
+        assert path.startswith(prefix) and path.endswith(f"?ref={base}")
+        name = path.removeprefix(prefix).split("?")[0]
+        calls.append(name)
+        if name not in files:
+            raise module.ApiNotFoundError("missing")
+        raw = files[name]
+        return {
+            "type": "file",
+            "path": name,
+            "encoding": "base64",
+            "size": len(raw),
+            "content": base64.b64encode(raw).decode(),
+            "sha": CONFIG_BLOB_SHA if name == ".deepsource.toml" else "c" * 40,
+        }
+
+    monkeypatch.setattr(module, "api_request", request)
+    policy = module.fetch_base_deepsource_policy(REPOSITORY, base, token="fixture")
+    assert calls == list(files)
+    assert policy.npm_scope_blob_sha == "c" * 40
+    assert policy.dependency_contexts == {"DeepSource: package.json"}
+    del files[".github/ci-platform-deepsource-npm.toml"]
+    with pytest.raises(ValueError, match="missing npm scope"):
+        module.fetch_base_deepsource_policy(REPOSITORY, base, token="fixture")
+    result = module.poll_deepsource(REPOSITORY, HEAD_SHA, base, token="fixture", timeout_seconds=0)
+    assert result.state == "failed"
+    files[".deepsource.toml"] = CONFIG
+    calls.clear()
+    assert module.fetch_base_deepsource_policy(REPOSITORY, base, token="fixture").npm_scope_blob_sha is None
+    assert calls == [".deepsource.toml"]
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [
+        b"",
+        b"version = 1",
+        STATIC.replace(b"1", b"true"),
+        STATIC.replace(b"1", b"1.0"),
+        WITH_NPM + b'"package.json" = "other"\n',
+        WITH_NPM.replace(b"demo1", b"../other"),
+        WITH_NPM.replace(b"package.json", b"sub/package.json"),
+        STATIC + b"other = 1",
+        b"extra = true\n" + STATIC,
+        WITH_NPM.replace(b'"demo1"', b"123"),
+    ],
+)
+def test_javascript_rejects_ambiguous_npm_scope(scope: bytes) -> None:
+    module = load_publisher("publisher_js_invalid")
+    with pytest.raises(ValueError):
+        module.parse_deepsource_policy(JS, CONFIG_BLOB_SHA, load_npm_scope=lambda: (scope, "c" * 40))
+
+
+def test_javascript_cannot_infer_targets_or_share_a_dependency_name() -> None:
+    module = load_publisher("publisher_js_scope")
+    with pytest.raises(ValueError):
+        module.parse_deepsource_policy(JS, CONFIG_BLOB_SHA)
+    for config in (
+        CONFIG.replace(b"requirements-core-next.txt", b"dir/Package.json"),
+        CONFIG.replace(b"requirements-core-next.txt", b"JavaScript"),
+    ):
+        with pytest.raises(ValueError):
+            module.parse_deepsource_policy(
+                config + JS.split(b"\n", 1)[1], CONFIG_BLOB_SHA, load_npm_scope=lambda: (WITH_NPM, "c" * 40)
+            )
+
+
+@pytest.mark.parametrize("extra", [b"", b'\n[[analyzers]]\nname = "javascript"\nenabled = false\n'])
+def test_unconfigured_javascript_cannot_supply_a_status(extra: bytes) -> None:
+    module = load_publisher("publisher_no_js")
+    policy = module.parse_deepsource_policy(CONFIG + extra, CONFIG_BLOB_SHA)
+    rows = [*passing_statuses(), status("DeepSource: JavaScript", "success", 111)]
+    result = module.evaluate_deepsource_signals(
+        policy, rows, [analysis_check()], repository=REPOSITORY, head_sha=HEAD_SHA
+    )
+    assert result.state == "failed"
+
+
+def test_javascript_and_npm_require_distinct_native_evidence() -> None:
+    module = load_publisher("publisher_js")
+    js = status("DeepSource: JavaScript", "success", 101)
+    npm = status("DeepSource: package.json", "success", 102)
+
+    def evaluate(scope: bytes, rows: list[dict[str, Any]], *, app: bool = True, blob: str = "c" * 40) -> Any:
+        policy = module.parse_deepsource_policy(JS, CONFIG_BLOB_SHA, load_npm_scope=lambda: (scope, blob))
+        return module.evaluate_deepsource_signals(
+            policy, rows, [analysis_check()] if app else [], repository=REPOSITORY, head_sha=HEAD_SHA
+        )
+
+    assert evaluate(STATIC, [js]).state == "passed"
+    assert evaluate(STATIC, [js, npm]).state == "failed"
+    good = evaluate(WITH_NPM, [js, npm])
+    assert good.state == "passed"
+    assert good.evidence_digest != evaluate(WITH_NPM, [js, npm], blob="e" * 40).evidence_digest
+    assert evaluate(WITH_NPM, [js, npm], app=False).state == "pending"
+    assert evaluate(WITH_NPM, [js]).state == "pending"
+    assert evaluate(WITH_NPM, [npm]).state == "pending"
+    for row in (js, npm):
+        other = npm if row is js else js
+        assert evaluate(WITH_NPM, [other, {**row, "state": "failure"}]).state == "failed"
+        assert evaluate(WITH_NPM, [other, {**row, "target_url": other["target_url"]}]).state == "failed"
+    for wrong in ("sca/other/", "javascript/", "sca/demo1/extra"):
+        assert (
+            evaluate(WITH_NPM, [js, {**npm, "target_url": npm["target_url"].replace("sca/demo1/", wrong)}]).state
+            == "failed"
+        )
+    previous = {**js, "id": 90, "target_url": js["target_url"].replace("000000000001", "000000000002")}
+    assert evaluate(WITH_NPM, [previous, js, npm]).state == "failed"
 
 
 def test_deepsource_policy_requires_configured_dependencies_and_ignores_disabled_noise() -> None:
