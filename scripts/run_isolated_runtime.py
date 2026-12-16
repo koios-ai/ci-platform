@@ -1264,6 +1264,19 @@ def _check_vitest_pin(root: pathlib.Path) -> None:
         raise ValueError("Vitest does not match the platform release and integrity pin")
 
 
+def _node_output(storage: pathlib.Path) -> pathlib.Path:
+    """Let the supervisor read reports without joining the container's group."""
+    output = _prepare_writable(storage / "runtime-output" / "data")
+    if sys.platform == "linux":
+        # The enclosing workspace and tmpfs stay private to the supervisor.
+        # Let new files inherit the runner's group across the bind mount.
+        output.chmod(0o2777)
+        metadata = output.stat()
+        if metadata.st_gid != os.getegid() or not metadata.st_mode & stat.S_ISGID:
+            raise ValueError("Node output cannot inherit the supervisor group")
+    return output
+
+
 def node_runtime_plan(
     *,
     storage: pathlib.Path,
@@ -1286,7 +1299,7 @@ def node_runtime_plan(
     _validate_node_lock(build_root, lock)
     if policy.get("adapter") == "vitest":
         _check_vitest_pin(build_root)
-    runtime_output = _prepare_writable(storage / "runtime-output" / "data")
+    runtime_output = _node_output(storage)
     policy_root = evidence.parent / "protected-policy"
     _prepare_writable(policy_root)
     policy_path = policy_root / "node-policy.json"
