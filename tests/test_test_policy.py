@@ -151,6 +151,77 @@ def test_external_protected_pytest_config_runs_without_writing_the_target(tmp_pa
     assert not any(tmp_path.glob(".ci-platform-pytest-config-*"))
 
 
+@pytest.mark.parametrize("version", [True, 1.0, "1", None, 2])
+def test_python_policy_requires_integer_version_one(version: object) -> None:
+    module = load_module(POLICY_SCRIPT, "test_policy_version")
+    raw = json.dumps({**critical_consumer_policy(), "version": version}).encode()
+    with pytest.raises(ValueError, match="test policy version"):
+        module.validate_test_policy(module.parse_policy_bytes(raw))
+
+
+@pytest.mark.parametrize("profile", ["baseline", "python", "critical-ml", "node", "powershell"])
+def test_upgrade_preflight_requires_integer_version_on_protected_base(tmp_path: Path, profile: str) -> None:
+    """A corrected working copy cannot repair the protected policy used by the runner."""
+    selectors = critical_consumer_policy()
+    if profile in {"python", "critical-ml"}:
+        materialize_policy_tree(tmp_path)
+    else:
+        selectors.update(
+            test_roots=[],
+            coverage_sources=[],
+            protected_support_files=[],
+            critical_tests={name: [] for name in selectors["critical_tests"]},
+        )
+    policy = tmp_path / ".github" / "ci-platform-test-policy.json"
+    policy.parent.mkdir()
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+
+    def commit_policy(version: int | float) -> str:
+        policy.write_text(json.dumps({**selectors, "version": version}), encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.invalid", "commit", "-m", "policy"],
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+        )
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_path, text=True).strip()
+
+    def preflight(base_sha: str, selected: str = profile) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                "-E",
+                "-s",
+                "-B",
+                str(ROOT / "scripts" / "validate_test_policy_manifest.py"),
+                "--base-sha",
+                base_sha,
+                "--profile",
+                selected,
+            ],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    previous = commit_policy(1.0)
+    corrected = commit_policy(1)
+    blocked = preflight(previous)
+    assert blocked.returncode == 1
+    assert "test policy version must be the JSON integer 1" in blocked.stderr
+    assert not blocked.stdout
+    accepted = preflight(corrected)
+    assert accepted.returncode == 0, accepted.stderr
+    result = json.loads(accepted.stdout)
+    assert result["status"] == "validated"
+    assert result["profile"] == profile
+    if profile in {"baseline", "node", "powershell"}:
+        refused = preflight(corrected, "python")
+        assert refused.returncode == 1 and "test root" in refused.stderr
+
+
 def test_protected_base_manifest_replaces_git_inside_the_runtime_and_revalidates_candidate_bytes(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -190,6 +261,12 @@ def test_protected_base_manifest_replaces_git_inside_the_runtime_and_revalidates
     )
     assert observed == policy
     assert digest == module.canonical_policy_digest(policy)
+
+    for version in (True, 1.0):
+        manifest_path.write_text(json.dumps({**manifest, "schema_version": version}), encoding="utf-8")
+        with pytest.raises(ValueError, match="manifest provenance"):
+            module.load_policy_from_protected_manifest(target, manifest_path, "a" * 40)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
     changed = Path(policy["critical_tests"]["leakage"][0])
     (target / changed).write_text("def test_replaced():\n    assert True\n", encoding="utf-8")
@@ -995,6 +1072,7 @@ def test_policy_schema_is_closed_and_matches_manual_contract() -> None:
         "unexpected_skip_policy",
     }
     assert schema["properties"]["version"]["const"] == 1
+    assert "JSON integer 1" in schema["properties"]["version"]["description"]
     assert schema["properties"]["unexpected_skip_policy"]["const"] == "fail"
     assert schema["properties"]["critical_tests"]["additionalProperties"] is False
     assert set(schema["properties"]["critical_tests"]["required"]) == {

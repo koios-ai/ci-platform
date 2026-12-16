@@ -13,7 +13,7 @@ from test_policy import load_policy_from_base, validate_profile_policy
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--base-sha", required=True)
-    parser.add_argument("--profile", choices=("python", "critical-ml"), required=True)
+    parser.add_argument("--profile", choices=("baseline", "python", "critical-ml", "node", "powershell"), required=True)
     args = parser.parse_args()
     try:
         policy, digest = load_policy_from_base(pathlib.Path.cwd(), args.base_sha)

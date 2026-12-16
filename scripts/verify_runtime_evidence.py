@@ -484,6 +484,7 @@ def verify_node_evidence(evidence: pathlib.Path, policy: Mapping[str, Any]) -> N
     expected = {"adapter", "per_file", "schema_version", "status", "test_files", "totals"}
     if (
         set(summary) != expected
+        or type(summary.get("schema_version")) is not int
         or summary.get("schema_version") != 1
         or summary.get("adapter") != "node-test"
         or summary.get("status") != "passed"

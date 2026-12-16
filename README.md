@@ -755,6 +755,33 @@ comparison does not validate project-specific policies or change the
 single-revision lock enforced by the consumer validator. The protected
 release manifest and its approval process are still outstanding.
 
+### Check the protected policy before upgrading
+
+The Python reader requires the JSON integer `1` for `version` in
+`.github/ci-platform-test-policy.json`. JSON Schema
+compares numeric values, so schema validation alone can accept `1.0` or
+`1e0`. The reader rejects both, as well as strings and booleans.
+
+Before changing the platform revision, use a clean consumer checkout at the
+current protected branch tip. Verify its full commit ID against the live
+branch. Run the proposed reader from a separate, trusted platform checkout
+with the consumer as the working directory. Substitute the absolute script
+path and full protected commit ID. Use the actual profile from the proposed
+workflow (`baseline`, `python`, `critical-ml`, `node` or `powershell`). Only the
+two Python profiles require Python roots and coverage sources.
+
+```sh
+python -E -s -B /path/to/platform/scripts/validate_test_policy_manifest.py --base-sha FULL_BASE_SHA --profile python
+```
+
+Stop on failure. If the encoding differs, land a separately reviewed
+encoding-only correction under the existing checks **before** upgrading.
+Preserve every selector and floor. A corrected PR head cannot change the
+policy read from its base. Repeat the check on the new protected commit and
+whenever the branch advances. If the current checks block the correction,
+stop for an audited migration. Never bypass a gate. This read-only check
+does not authorize installation or release.
+
 ## Consumer installation
 
 Copy `templates/consumer/.github` into a target repository. Replace every

@@ -462,8 +462,9 @@ def validate_test_policy(
     """Validate the exact v1 schema and optionally bind paths to a checkout."""
     if set(value) != POLICY_KEYS:
         raise ValueError(f"test policy keys differ from the closed v1 schema: {sorted(set(value) ^ POLICY_KEYS)}")
-    if value.get("version") != 1:
-        raise ValueError("test policy version must be exactly 1")
+    version = value["version"]
+    if type(version) is not int or version != 1:
+        raise ValueError("test policy version must be the JSON integer 1 (write 1 without a decimal point or exponent)")
     if value.get("unexpected_skip_policy") != "fail":
         raise ValueError("unexpected_skip_policy must be fail")
 
@@ -902,7 +903,8 @@ def load_policy_from_protected_manifest(
         "schema_version",
     }:
         raise ValueError("protected-base manifest has an open schema")
-    if value.get("schema_version") != 1 or value.get("base_sha") != base_sha:
+    version = value["schema_version"]
+    if type(version) is not int or version != 1 or value["base_sha"] != base_sha:
         raise ValueError("protected-base manifest provenance differs from the requested base")
     policy_value = value.get("policy")
     protected_sha256 = value.get("protected_sha256")
