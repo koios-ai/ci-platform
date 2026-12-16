@@ -386,16 +386,43 @@ def _changed_files(target_root: Path, event_name: str, event: dict[str, Any]) ->
     head = _mapping(pull_request.get("head"), "pull-request head").get("sha")
     if not isinstance(base, str) or not SHA.fullmatch(base) or not isinstance(head, str) or not SHA.fullmatch(head):
         raise ValueError("pull-request diff SHAs are malformed")
+    if _exact_dependabot(pull_request.get("user")):
+        # A merge-base diff alone can hide a stale base or intermediate commits.
+        commit = _bounded_git(
+            [*_GIT, "cat-file", "commit", head], cwd=target_root, timeout=10, stdout_limit=MAX_DIFF_BYTES
+        )
+        headers, separator, _ = commit.stdout.partition(b"\n\n")
+        parents = [line for line in headers.split(b"\n") if line.startswith(b"parent ")]
+        if commit.returncode or commit.stderr or not separator or parents != [b"parent " + base.encode("ascii")]:
+            return []
+        return _diff_paths(target_root, base, head, dependency_only=True)
     return git_changed_files(target_root, base, head)
+
+
+_GIT = ("git", "--no-replace-objects", "-c", "core.fsmonitor=false")
+
+
+def _dependency_status(record: str) -> str | None:
+    """Only ordinary file blobs may participate in a dependency diagnostic."""
+    match = re.fullmatch(
+        r":(100644|000000) (100644|000000) ([0-9a-f]{40}) ([0-9a-f]{40}) ([ADM]|[CR](?:0[5-9][0-9]|100))",
+        record,
+    )
+    if not match:
+        return None
+    old_mode, new_mode, old_id, new_id, status = match.groups()
+    for mode, oid, absent in ((old_mode, old_id, status == "A"), (new_mode, new_id, status == "D")):
+        if (mode == "000000") != absent or (oid == "0" * 40) != absent:
+            return None
+    return status
 
 
 def git_changed_files(target_root: Path, base: str, head: str) -> list[str]:
     """Derive the canonical path set from the exact commits and their unique merge base."""
     if not SHA.fullmatch(base) or not SHA.fullmatch(head):
         raise ValueError("pull-request diff SHAs are malformed")
-    git = ["git", "--no-replace-objects", "-c", "core.fsmonitor=false"]
     merge_bases = _bounded_git(
-        [*git, "merge-base", "--all", base, head],
+        [*_GIT, "merge-base", "--all", base, head],
         cwd=target_root,
         timeout=20,
         stdout_limit=MAX_GIT_DIAGNOSTIC_BYTES,
@@ -403,15 +430,20 @@ def git_changed_files(target_root: Path, base: str, head: str) -> list[str]:
     if merge_bases.returncode or merge_bases.stderr or not re.fullmatch(rb"[0-9a-f]{40}\r?\n", merge_bases.stdout):
         raise ValueError("pull-request diff requires a unique merge base")
     merge_base = merge_bases.stdout.decode("ascii").strip()
+    return _diff_paths(target_root, merge_base, head, dependency_only=False)
+
+
+def _diff_paths(target_root: Path, merge_base: str, head: str, *, dependency_only: bool) -> list[str]:
     completed = _bounded_git(
         [
-            *git,
+            *_GIT,
             "-c",
             "diff.renameLimit=5000",
             "diff",
             "--no-ext-diff",
             "--no-textconv",
-            "--name-status",
+            "--ignore-submodules=none",
+            *(["--raw", "--no-abbrev"] if dependency_only else ["--name-status"]),
             "-z",
             "--find-renames=50%",
             "--find-copies=50%",
@@ -440,7 +472,12 @@ def git_changed_files(target_root: Path, base: str, head: str) -> list[str]:
         except UnicodeDecodeError as error:
             raise ValueError("pull-request diff status is malformed") from error
         index += 1
-        if not re.fullmatch(r"[ACDMRTUXB](?:[0-9]{1,3})?", status):
+        if dependency_only:
+            operation = _dependency_status(status)
+            if operation is None:
+                return []
+            status = operation
+        elif not re.fullmatch(r"[ACDMRTUXB](?:[0-9]{1,3})?", status):
             raise ValueError("pull-request diff status is malformed")
         path_count = 2 if status[0] in {"C", "R"} else 1
         if index + path_count > len(fields):

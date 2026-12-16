@@ -772,3 +772,74 @@ def test_bot_cli_binds_real_git_checkout_and_runner_identity(tmp_path: Path) -> 
     context["runtime"]["GITHUB_TRIGGERING_ACTOR"] = DEPENDABOT_USER["login"]
     git("switch", "--detach", "-q", revisions[0])
     assert run()["dependabot_scope_digest"] == ""
+
+    def observe(head: str, *, valid: bool) -> None:
+        git("switch", "--detach", "-q", head)
+        pr["head"]["sha"] = head
+        event.write_text(json.dumps(context["event"]), encoding="utf-8")
+        observed = run()
+        assert observed["admitted"] == "false"
+        assert bool(observed["dependabot_scope_digest"]) is valid
+
+    base, first = revisions
+    tree = git("rev-parse", first + "^{tree}")
+    observe(git("commit-tree", tree, "-p", first, "-m", "stacked"), valid=False)
+    observe(git("commit-tree", tree, "-p", base, "-p", first, "-m", "merge"), valid=False)
+    git("switch", "--detach", "-q", base)
+    git("update-index", "--chmod=+x", "package.json")
+    executable = git("commit-tree", git("write-tree"), "-p", base, "-m", "mode change")
+    git("read-tree", base)
+    observe(executable, valid=False)
+
+
+@pytest.mark.parametrize("operation", ["add", "modify", "copy", "rename", "delete", "mode", "link", "gitlink", "mixed"])
+def test_dependency_inventory_uses_both_regular_blob_sides(tmp_path: Path, operation: str) -> None:
+    module = load_policy()
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.invalid", *args],
+            cwd=tmp_path,
+            text=True,
+            stderr=subprocess.PIPE,
+        ).strip()
+
+    git("init", "--quiet", "--template=")
+    source, dest = "requirements.txt", "requirements-extra.txt"
+    (tmp_path / source).write_bytes(b"sample==1\n")
+    git("add", source)
+    base = git("commit-tree", git("write-tree"), "-m", "base")
+    oid = git("rev-parse", base + ":" + source)
+    if operation == "mixed":
+        git("config", "diff.ignoreSubmodules", "all")
+        git("update-index", "--add", "--cacheinfo", "160000", base, "vendor")
+        base = git("commit-tree", git("write-tree"), "-p", base, "-m", "vendor")
+        git("update-index", "--cacheinfo", "160000", base, "vendor")
+    if operation in {"copy", "rename", "add"}:
+        (tmp_path / dest).write_bytes(b"other==2\n" if operation == "add" else b"sample==1\n")
+        git("add", dest)
+    if operation in {"rename", "delete"}:
+        git("update-index", "--force-remove", source)
+    if operation in {"modify", "mixed"}:
+        (tmp_path / source).write_bytes(b"sample==2\n")
+        git("add", source)
+    if operation in {"mode", "link", "gitlink"}:
+        mode = {"mode": "100755", "link": "120000", "gitlink": "160000"}[operation]
+        git("update-index", "--cacheinfo", mode, base if operation == "gitlink" else oid, source)
+    head = git("commit-tree", git("write-tree"), "-p", base, "-m", operation)
+    context = bot_context()
+    context["checked_out_sha"] = head
+    pr = context["event"]["pull_request"]
+    pr["base"]["sha"], pr["head"]["sha"] = base, head
+    paths = module._changed_files(tmp_path, "pull_request", context["event"])
+    context["changed_files"] = paths
+    result = module.evaluate(context)
+    assert result["admitted"] is False
+    if operation in {"mode", "link", "gitlink", "mixed"}:
+        expected_paths = [source, "vendor"] if operation == "mixed" else [source]
+        assert module.git_changed_files(tmp_path, base, head) == expected_paths
+        assert not result["dependabot_scope_digest"]
+    else:
+        expected = {"add": [dest], "copy": [dest, source], "rename": [dest, source]}.get(operation, [source])
+        assert paths == sorted(expected)
+        assert result["dependabot_scope_digest"]
