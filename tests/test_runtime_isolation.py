@@ -48,7 +48,7 @@ def test_node_output_inherits_the_supervisor_group(tmp_path: Path) -> None:
     (fixture / "one.cjs").write_text("require('node:test')('one', () => {});", encoding="utf-8")
     runner = tmp_path / "runner.mjs"
     source = (ROOT / "scripts" / "run_node_test_policy.mjs").read_text(encoding="utf-8")
-    runner.write_text(source.replace('"/workspace/target"', json.dumps(str(fixture))), encoding="utf-8")
+    runner.write_text(source.replace("/workspace/target", json.dumps(str(fixture))[1:-1]), encoding="utf-8")
     command = ["node", str(runner), "--policy", str(policy), "--output", str(output)]
     subprocess.run(command, check=True, timeout=30, umask=0o077)
     for name in ("node-test.tap", "node-test-summary.json"):
