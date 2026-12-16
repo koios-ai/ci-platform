@@ -3,6 +3,9 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
+import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -25,6 +28,46 @@ def load_module(path: Path, name: str) -> ModuleType:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux setgid bind-mount semantics")
+def test_node_output_inherits_the_supervisor_group(tmp_path: Path) -> None:
+    module = load_module(RUNTIME, "node_output_permissions")
+    output = module._node_output(tmp_path)
+    assert output.stat().st_mode & stat.S_ISGID
+    assert output.stat().st_gid == os.getegid()
+    if not shutil.which("node"):
+        pytest.skip("local Node executable required for the adapter check")
+    policy = tmp_path / "policy.json"
+    policy.write_text(
+        json.dumps({"version": 1, "adapter": "node-test", "test_files": ["one.cjs"], "unexpected_skip_policy": "fail"}),
+        encoding="utf-8",
+    )
+    fixture = tmp_path / "target"
+    fixture.mkdir()
+    (fixture / "one.cjs").write_text("require('node:test')('one', () => {});", encoding="utf-8")
+    runner = tmp_path / "runner.mjs"
+    source = (ROOT / "scripts" / "run_node_test_policy.mjs").read_text(encoding="utf-8")
+    runner.write_text(source.replace("/workspace/target", json.dumps(str(fixture))[1:-1]), encoding="utf-8")
+    command = ["node", str(runner), "--policy", str(policy), "--output", str(output)]
+    subprocess.run(command, check=True, timeout=30, umask=0o077)
+    for name in ("node-test.tap", "node-test-summary.json"):
+        report = (output / name).stat()
+        assert report.st_gid == os.getegid()
+        assert stat.S_IMODE(report.st_mode) == 0o640
+    duplicate = subprocess.run(command, capture_output=True, timeout=30)
+    assert duplicate.returncode != 0 and b"EEXIST" in duplicate.stderr
+    with pytest.raises(ValueError, match="start empty"):
+        module._node_output(tmp_path)
+
+
+def test_node_reports_use_exclusive_group_readable_writes() -> None:
+    source = (ROOT / "scripts" / "run_node_test_policy.mjs").read_text(encoding="utf-8")
+    assert 'fs.openSync(path.join(output, name), "wx", 0o600)' in source
+    assert "fs.fchmodSync(fd, 0o640)" in source
+    assert source.count("fs.writeFileSync(") == 1
+    for name in ("vitest-report.json", "node-test.tap", "node-test-summary.json"):
+        assert f'writeEvidence("{name}",' in source
 
 
 def test_runtime_container_plan_has_closed_security_boundary(tmp_path: Path) -> None:
