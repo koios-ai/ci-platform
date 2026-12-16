@@ -108,6 +108,13 @@ The digest binds the event action, pinned workflow, run ID and attempt,
 actors, repository ID and name on both sides, PR number, base and head
 SHAs, and the complete dependency-only path set. Changes to Dependabot
 configuration or workflows are outside that set.
+For this diagnostic, the CLI requires a single commit whose sole parent is
+the event base. It reads the commit object and checks the raw Git inventory.
+Every present side must be a regular, non-executable file. Additions and
+deletions must have exactly one absent side. Mode or type changes and
+incomplete histories cannot establish dependency scope. The digest does
+not verify a commit signature, establish current branch freshness or grant
+an exemption from review.
 The NUL-delimited Git diff
 includes deletions and both sides of renames/copies, so moving or deleting
 non-dependency code cannot disappear from that scope proof.
