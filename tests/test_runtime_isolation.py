@@ -1368,6 +1368,12 @@ def test_node_policy_is_protected_base_declarative_and_every_file_must_pass(tmp_
         encoding="utf-8",
     )
     module.verify_node_evidence(evidence, policy)
+    for version in (True, 1.0):
+        (evidence / "node-test-summary.json").write_text(
+            json.dumps({**summary, "schema_version": version}), encoding="utf-8"
+        )
+        with pytest.raises(ValueError, match="Node test summary"):
+            module.verify_node_evidence(evidence, policy)
     summary["per_file"].pop("tests/b.test.js")
     (evidence / "node-test-summary.json").write_text(json.dumps(summary), encoding="utf-8")
     with pytest.raises(ValueError, match="every declared"):

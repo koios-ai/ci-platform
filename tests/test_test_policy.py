@@ -151,6 +151,14 @@ def test_external_protected_pytest_config_runs_without_writing_the_target(tmp_pa
     assert not any(tmp_path.glob(".ci-platform-pytest-config-*"))
 
 
+@pytest.mark.parametrize("version", [True, 1.0, "1", None, 2])
+def test_python_policy_requires_integer_version_one(version: object) -> None:
+    module = load_module(POLICY_SCRIPT, "test_policy_version")
+    raw = json.dumps({**critical_consumer_policy(), "version": version}).encode()
+    with pytest.raises(ValueError, match="test policy version"):
+        module.validate_test_policy(module.parse_policy_bytes(raw))
+
+
 def test_protected_base_manifest_replaces_git_inside_the_runtime_and_revalidates_candidate_bytes(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -190,6 +198,12 @@ def test_protected_base_manifest_replaces_git_inside_the_runtime_and_revalidates
     )
     assert observed == policy
     assert digest == module.canonical_policy_digest(policy)
+
+    for version in (True, 1.0):
+        manifest_path.write_text(json.dumps({**manifest, "schema_version": version}), encoding="utf-8")
+        with pytest.raises(ValueError, match="manifest provenance"):
+            module.load_policy_from_protected_manifest(target, manifest_path, "a" * 40)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
     changed = Path(policy["critical_tests"]["leakage"][0])
     (target / changed).write_text("def test_replaced():\n    assert True\n", encoding="utf-8")
