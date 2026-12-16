@@ -82,6 +82,18 @@ for (const relative of allFiles) {
   }
 }
 
+// The private output mount assigns the runner's group to each new file.
+// Set the final mode on the open descriptor even with a restrictive umask.
+function writeEvidence(name, data) {
+  const fd = fs.openSync(path.join(output, name), "wx", 0o600);
+  try {
+    fs.writeFileSync(fd, data);
+    fs.fchmodSync(fd, 0o640);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 fs.mkdirSync(output, { recursive: true });
 if (vitest) {
   const base = root + "/node_modules/vitest";
@@ -135,7 +147,7 @@ if (vitest) {
   } finally {
     fs.closeSync(fd);
   }
-  fs.writeFileSync(path.join(output, "vitest-report.json"), data, { mode: 0o600, flag: "wx" });
+  writeEvidence("vitest-report.json", data);
   if (policy.test_files.length === 0) process.exit(0);
 }
 const perFile = {};
@@ -179,7 +191,5 @@ const summary = {
   per_file: perFile,
   status: "passed",
 };
-fs.writeFileSync(path.join(output, "node-test.tap"), tap.join("\n"), { mode: 0o600 });
-fs.writeFileSync(path.join(output, "node-test-summary.json"), `${JSON.stringify(summary, null, 2)}\n`, {
-  mode: 0o600,
-});
+writeEvidence("node-test.tap", tap.join("\n"));
+writeEvidence("node-test-summary.json", `${JSON.stringify(summary, null, 2)}\n`);
