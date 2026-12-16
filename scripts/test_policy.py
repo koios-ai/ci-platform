@@ -464,7 +464,7 @@ def validate_test_policy(
         raise ValueError(f"test policy keys differ from the closed v1 schema: {sorted(set(value) ^ POLICY_KEYS)}")
     version = value["version"]
     if type(version) is not int or version != 1:
-        raise ValueError("test policy version must be exactly 1")
+        raise ValueError("test policy version must be the JSON integer 1 (write 1 without a decimal point or exponent)")
     if value.get("unexpected_skip_policy") != "fail":
         raise ValueError("unexpected_skip_policy must be fail")
 

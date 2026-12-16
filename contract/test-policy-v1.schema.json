@@ -18,6 +18,8 @@
   ],
   "properties": {
     "version": {
+      "description": "Use the JSON integer 1. The runtime rejects decimal and exponent forms even when numeric schema comparison accepts them. Validate the protected base with the proposed reader before upgrading.",
+      "type": "integer",
       "const": 1
     },
     "test_roots": {

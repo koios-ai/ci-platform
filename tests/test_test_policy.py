@@ -159,6 +159,57 @@ def test_python_policy_requires_integer_version_one(version: object) -> None:
         module.validate_test_policy(module.parse_policy_bytes(raw))
 
 
+@pytest.mark.parametrize("profile", ["python", "critical-ml"])
+def test_upgrade_preflight_requires_integer_version_on_protected_base(tmp_path: Path, profile: str) -> None:
+    """A corrected working copy cannot repair the protected policy used by the runner."""
+    materialize_policy_tree(tmp_path)
+    policy = tmp_path / ".github" / "ci-platform-test-policy.json"
+    policy.parent.mkdir()
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+
+    def commit_policy(version: int | float) -> str:
+        policy.write_text(json.dumps({**critical_consumer_policy(), "version": version}), encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.invalid", "commit", "-m", "policy"],
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+        )
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_path, text=True).strip()
+
+    def preflight(base_sha: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                "-E",
+                "-s",
+                "-B",
+                str(ROOT / "scripts" / "validate_test_policy_manifest.py"),
+                "--base-sha",
+                base_sha,
+                "--profile",
+                profile,
+            ],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    previous = commit_policy(1.0)
+    corrected = commit_policy(1)
+    blocked = preflight(previous)
+    assert blocked.returncode == 1
+    assert "test policy version must be the JSON integer 1" in blocked.stderr
+    assert not blocked.stdout
+    accepted = preflight(corrected)
+    assert accepted.returncode == 0, accepted.stderr
+    result = json.loads(accepted.stdout)
+    assert result["status"] == "validated"
+    assert result["profile"] == profile
+
+
 def test_protected_base_manifest_replaces_git_inside_the_runtime_and_revalidates_candidate_bytes(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1009,6 +1060,7 @@ def test_policy_schema_is_closed_and_matches_manual_contract() -> None:
         "unexpected_skip_policy",
     }
     assert schema["properties"]["version"]["const"] == 1
+    assert "JSON integer 1" in schema["properties"]["version"]["description"]
     assert schema["properties"]["unexpected_skip_policy"]["const"] == "fail"
     assert schema["properties"]["critical_tests"]["additionalProperties"] is False
     assert set(schema["properties"]["critical_tests"]["required"]) == {
