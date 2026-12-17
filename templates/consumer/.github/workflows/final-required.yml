@@ -89,8 +89,15 @@ jobs:
       - name: Upload coverage through OIDC
         uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f
         with:
+          # pull_request_target exposes the base ref, not a PR merge ref.
+          override_pr: ${{ github.event.pull_request.number }}
+          override_commit: ${{ needs.final-preflight.outputs.head_sha }}
+          version: v11.2.8
           files: coverage.xml
           disable_search: true
+          disable_file_fixes: true
+          plugins: noop
+          disable_telem: true
           use_oidc: true
           fail_ci_if_error: true
 

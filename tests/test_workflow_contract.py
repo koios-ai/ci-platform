@@ -1016,20 +1016,29 @@ def test_final_evidence_is_substantive_and_profile_aware() -> None:
 
 
 def test_codecov_oidc_upload_is_limited_to_the_verified_coverage_file() -> None:
-    workflow = parse_actions_yaml(
-        (ROOT / "templates" / "consumer" / ".github" / "workflows" / "final-required.yml").read_text(encoding="utf-8")
-    )
-    assert isinstance(workflow, dict)
-    upload = next(
-        step
-        for step in workflow["jobs"]["coverage-upload"]["steps"]
-        if str(step.get("uses", "")).startswith("codecov/codecov-action@")
-    )
+    workflow = load_consumer_workflow("final-required.yml")
+    download, verify, upload = workflow["jobs"]["coverage-upload"]["steps"]
+    assert download["uses"].startswith("actions/download-artifact@")
+    assert verify["uses"].startswith("koios-ai/ci-platform/.github/actions/verify-evidence@")
+    assert upload["uses"].startswith("codecov/codecov-action@")
+    assert all(set(step) == {"name", "uses", "with"} for step in (download, verify, upload))
+    head = "${{ needs.final-preflight.outputs.head_sha }}"
+    assert download["with"] == {"name": f"final-evidence-{head}"}
+    assert verify["with"] == {
+        "expected_head_sha": head,
+        "expected_evidence_digest": "${{ needs.platform-final.outputs.evidence_digest }}",
+    }
     assert upload["with"] == {
+        "disable_file_fixes": True,
         "disable_search": True,
+        "disable_telem": True,
         "fail_ci_if_error": True,
         "files": "coverage.xml",
+        "override_commit": head,
+        "override_pr": "${{ github.event.pull_request.number }}",
+        "plugins": "noop",
         "use_oidc": True,
+        "version": "v11.2.8",
     }
 
 
