@@ -802,7 +802,12 @@ target permissions. It includes:
 
 Only the consumer coverage uploader has `id-token: write`. It checks out no
 code, downloads same-run evidence, verifies every component and digest, and
-then performs the Codecov OIDC upload.
+then submits only `coverage.xml` through Codecov OIDC. A `pull_request_target`
+run has a base-branch ref. The upload therefore supplies the event PR number
+and the same preflight head SHA used for artifact selection and verification.
+The pinned action runs CLI v11.2.8 with search, file fixes, plugins and
+telemetry disabled. Before adoption or any uploader upgrade, confirm the
+processed report on the exact PR head and check the comparison base separately.
 
 ### Offline template comparison
 
