@@ -570,14 +570,20 @@ def verify_member_patch(repo: Path, base: str, head: str, member: str, package: 
     old_sri = _package_integrity(previous["packages"].get(f"{package}@{old}"))
     new_sri = _package_integrity(current["packages"].get(f"{package}@{version}"))
     _expected_lock(previous, current, member, group, package, old, version)
-    # BaseLoader preserves values as strings. Also reject type, style and comment drift.
+    # The graph above binds each change to its package. Check the original bytes
+    # separately because BaseLoader treats quoted and plain scalars alike.
+    # Two distinct packages can carry the same version on a single peer line.
+    versions = re.compile(rb"(?<![0-9.])([0-9]+\.[0-9]+\.[0-9]+)(?![0-9.])")
+    bump = (old.encode(), version.encode())
     for left, right in zip(
         before["pnpm-lock.yaml"].splitlines(True), after["pnpm-lock.yaml"].splitlines(True), strict=True
     ):
-        if left != right and right not in (
-            left.replace(old.encode(), version.encode()),
-            left.replace(old_sri.encode(), new_sri.encode()),
-        ):
+        if left == right or left.replace(old_sri.encode(), new_sri.encode()) == right:
+            continue
+        original, _, comment = left.partition(b"#")
+        revised, _, updated_comment = right.partition(b"#")
+        chunks = zip(versions.split(original), versions.split(revised), strict=True)
+        if comment != updated_comment or any(a != b and (a, b) != bump for a, b in chunks):
             raise ValueError("unexpected lock bytes")
 
 

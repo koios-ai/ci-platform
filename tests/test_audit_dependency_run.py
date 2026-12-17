@@ -212,11 +212,11 @@ snapshots:
     }
 
 
-def workspace_observation(monkeypatch, *, version="1.2.4", mutation=None, digest=None, **options):
+def workspace_observation(monkeypatch, *, start="1.2.3", version="1.2.4", mutation=None, digest=None, **options):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     import verify_pnpm_workspace as workspace
 
-    before = workspace_files("1.2.3", "A")
+    before = workspace_files(start, "A")
     after = workspace_files(version, "B")
     if mutation:
         path, old, new = mutation
@@ -226,6 +226,13 @@ def workspace_observation(monkeypatch, *, version="1.2.4", mutation=None, digest
     expected = digest or hashlib.sha256(after[LOCK]).hexdigest()
     request = dict(paths=(MANIFEST, LOCK), pnpm_patch=["apps/client", "lib", version, expected])
     return observe(monkeypatch, **(request | options))
+
+
+def test_workspace_patch_preserves_identical_peer_versions(monkeypatch):
+    args = dict(start="1.0.0", version="1.0.1")
+    assert workspace_observation(monkeypatch, **args)["observation"] == "signed_member_patch_and_selected_jobs"
+    with pytest.raises(ValueError):
+        workspace_observation(monkeypatch, **args, mutation=(LOCK, b"1.0.0", b"1.0.1"))
 
 
 def test_workspace_patch_is_a_distinct_opt_in_observation(monkeypatch):
