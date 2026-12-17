@@ -142,6 +142,25 @@ exits nonzero. Keep the output private. Job records do not prove which
 tree each step executed, isolation, event sender or deterministic results.
 This diagnostic never publishes a check or authorizes a merge.
 
+For a pnpm v9 workspace, the default reader still rejects nested manifests.
+To examine a single pinned patch separately, start from the reviewed base in
+an isolated directory. Change just the selected member's exact version and
+regenerate the lockfile with the reviewed pnpm version and scripts disabled.
+Inspect the diff and registry integrity. Compute SHA-256 over this independent
+lockfile, never over the submitted copy. With the platform dependencies
+installed, append these arguments to the command above.
+
+```bash
+--pnpm-patch apps/client example-lib 1.2.4 "$expected_lock_sha256"
+```
+
+The observation requires one existing member, one direct consumer, a higher
+patch in the same minor series and only the corresponding lock changes.
+The reader checks both dependency graphs and active patches. Unrelated edits,
+changes to transitive package releases and lockfile reformatting require
+separate review. Run a frozen install and tests independently. This mode
+does not extend the merge policy's list of dependency paths.
+
 Initial, draft, and otherwise non-final runs execute bounded fast scope only:
 provenance, event/head validation, and changed-file classification. Target
 dependencies, tests, scans, and coverage all require a successful

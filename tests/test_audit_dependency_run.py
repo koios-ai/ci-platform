@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import sys
 from pathlib import Path
@@ -176,3 +177,90 @@ def test_untrusted_or_changed(monkeypatch, change):
 def test_invalid_scope(monkeypatch, updates):
     with pytest.raises(ValueError):
         observe(monkeypatch, **updates)
+
+
+MANIFEST = "apps/client/package.json"
+LOCK = "pnpm-lock.yaml"
+
+
+def workspace_files(version, marker):
+    digest = "sha512-" + marker * 85 + "A=="
+    peer = "sha512-" + "C" * 85 + "A=="
+    return {
+        "pnpm-workspace.yaml": b"packages: [apps/*]\n",
+        "package.json": b'{"name":"root","dependencies":{"peer":"1.0.0"}}',
+        MANIFEST: b'{"name":"client","private":true,"devDependencies":{"lib":"' + version.encode() + b'"}}',
+        LOCK: f"""lockfileVersion: '9.0'
+settings: {{excludeLinksFromLockfile: false}}
+importers:
+  .:
+    dependencies:
+      peer: {{specifier: 1.0.0, version: 1.0.0(lib@{version})}}
+  apps/client:
+    devDependencies:
+      lib: {{specifier: {version}, version: {version}}}
+packages:
+  lib@{version}:
+    resolution: {{integrity: {digest}}}
+  peer@1.0.0:
+    resolution: {{integrity: {peer}}}
+snapshots:
+  lib@{version}: {{}}
+  peer@1.0.0(lib@{version}):
+    dependencies: {{lib: {version}}}
+""".encode(),
+    }
+
+
+def workspace_observation(monkeypatch, *, version="1.2.4", mutation=None, digest=None, **options):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import verify_pnpm_workspace as workspace
+
+    before = workspace_files("1.2.3", "A")
+    after = workspace_files(version, "B")
+    if mutation:
+        path, old, new = mutation
+        assert old in after[path]
+        after[path] = after[path].replace(old, new)
+    monkeypatch.setattr(workspace, "snapshot", lambda repo, commit, **kw: {BASE: before, HEAD: after}[commit])
+    expected = digest or hashlib.sha256(after[LOCK]).hexdigest()
+    request = dict(paths=(MANIFEST, LOCK), pnpm_patch=["apps/client", "lib", version, expected])
+    return observe(monkeypatch, **(request | options))
+
+
+def test_workspace_patch_is_a_distinct_opt_in_observation(monkeypatch):
+    result = workspace_observation(monkeypatch)
+    assert result["observation"] == "signed_member_patch_and_selected_jobs"
+    assert result["lock_sha256"] == hashlib.sha256(workspace_files("1.2.4", "B")[LOCK]).hexdigest()
+    with pytest.raises(ValueError, match="outside_dependency_scope"):
+        workspace_observation(monkeypatch, pnpm_patch=None)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        dict(paths=(MANIFEST,)),
+        dict(paths=(MANIFEST, LOCK, "README.md")),
+        dict(paths=("apps/other/package.json", LOCK)),
+        dict(digest="0" * 64),
+        dict(change=(BRANCH, 2, "commit.sha", HEAD)),
+        dict(change=(JOBS, 1, "jobs.0.conclusion", "failure")),
+        dict(version="1.2.2"),
+        dict(version="1.3.0"),
+        dict(version="1.2.4-beta"),
+        dict(mutation=(MANIFEST, b"true", b"1")),
+        dict(mutation=(MANIFEST, b'"private":true', b'"scripts":{"test":"other"}')),
+        dict(mutation=("pnpm-workspace.yaml", b"apps/*", b"other/*")),
+        dict(mutation=(LOCK, b"false", b"'false'")),
+        dict(mutation=(LOCK, b"false", b"false, autoInstallPeers: false")),
+        dict(mutation=(LOCK, b"sha512-CCC", b"sha512-DDD")),
+        dict(mutation=(LOCK, b"B" * 85, b"A" * 85)),
+        dict(mutation=(LOCK, b"lib@1.2.4)", b"lib@1.2.3)")),
+        dict(mutation=(LOCK, b"version: 1.2.4", b"version: 1.2.3")),
+        dict(mutation=(LOCK, b"specifier: 1.2.4", b"specifier: 1.2.3")),
+        dict(mutation=(LOCK, b"packages:", b"packages: [")),
+    ],
+)
+def test_workspace_patch_rejects_drift_even_with_matching_digest(monkeypatch, options):
+    with pytest.raises(ValueError):
+        workspace_observation(monkeypatch, **options)
