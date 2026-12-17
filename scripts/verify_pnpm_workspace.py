@@ -28,7 +28,9 @@ def _git(repo: Path, *args: str) -> bytes:
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     env.update(GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
 
-    return subprocess.check_output(["git", "--no-replace-objects", "-C", str(repo), *args], env=env, timeout=30)
+    return subprocess.check_output(
+        ["git", "--no-replace-objects", "-C", str(repo), *args], env=env, timeout=30, stderr=subprocess.PIPE
+    )
 
 
 def snapshot(repo: Path, commit: str, *, include_patches: bool = False) -> dict[str, bytes]:
@@ -475,6 +477,114 @@ def dependency_graph(lock: dict[str, Any]) -> dict[str, int]:
     if not roots or seen != snapshots.keys() or releases != packages.keys():
         raise ValueError("empty or unreachable registry inventory")
     return {"packages": len(releases), "snapshots": len(seen), "registry_roots": roots, "snapshot_edges": edges}
+
+
+def _expected_lock(
+    lock: dict[str, Any], updated: dict[str, Any], member: str, group: str, package: str, old: str, new: str
+) -> None:
+    """Replay only the patch and its peer references on a validated v9 graph."""
+    source, target = f"{package}@{old}", f"{package}@{new}"
+    packages = lock["packages"]
+    if source not in packages or target in packages or target not in updated["packages"]:
+        raise ValueError("expected one replacement release")
+    record = packages.pop(source)
+    if _package_integrity(record) == _package_integrity(updated["packages"][target]):
+        raise ValueError("unchanged package integrity")
+    record["resolution"] = updated["packages"][target]["resolution"]
+    packages[target] = record
+
+    def rewrite(name: str, value: str) -> str:
+        if name == package and value.partition("(")[0] == old:
+            value = new + value[len(old) :]
+        return value.replace(f"({source})", f"({target})").replace(f"({source}(", f"({target}(")
+
+    entry = lock["importers"][member][group][package]
+    if entry["specifier"] != old or _release(entry["version"]) != old:
+        raise ValueError("unexpected importer pin")
+    entry["specifier"] = new
+    for folder, importer in lock["importers"].items():
+        for section, dependencies in importer.items():
+            for name, item in dependencies.items():
+                if name == package and (folder, section) != (member, group):
+                    raise ValueError("multiple direct consumers")
+                item["version"] = rewrite(name, item["version"])
+    expected = {}
+    for key, snapshot_record in lock["snapshots"].items():
+        selector = key.partition("(")[0]
+        name, _, version = selector.rpartition("@")
+        mapped = name + "@" + rewrite(name, version + key[len(selector) :])
+        if mapped in expected:
+            raise ValueError("snapshot collision")
+        for section in ("dependencies", "optionalDependencies"):
+            edges = snapshot_record.get(section, {})
+            for dep, value in edges.items():
+                edges[dep] = rewrite(dep, value)
+        expected[mapped] = snapshot_record
+    lock["snapshots"] = expected
+    if lock != updated:
+        raise ValueError("unrelated lock change")
+
+
+def verify_member_patch(repo: Path, base: str, head: str, member: str, package: str, version: str, digest: str) -> None:
+    """For the signed job reader only. The caller verifies the exact two-file Git diff."""
+    manifest = f"{member}/package.json"
+    pin = re.compile(r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}")
+    if (
+        not PACKAGE.fullmatch(package)
+        or not pin.fullmatch(version)
+        or not all(PART.fullmatch(p) for p in member.split("/"))
+    ):
+        raise ValueError("invalid patch request")
+    before = snapshot(repo, base, include_patches=True)
+    after = snapshot(repo, head, include_patches=True)
+    if hashlib.sha256(after["pnpm-lock.yaml"]).hexdigest() != digest:
+        raise ValueError("unexpected lock digest")
+    if (
+        before.keys() != after.keys()
+        or manifest not in before
+        or any(before[k] != after[k] for k in before.keys() - {manifest, "pnpm-lock.yaml"})
+    ):
+        raise ValueError("workspace input drift")
+    try:
+        for files in (before, after):
+            compare(files)
+        compare_patches(before, after)
+        previous, current = (_yaml(f["pnpm-lock.yaml"]) for f in (before, after))
+        dependency_graph(previous)
+        dependency_graph(current)
+    except yaml.YAMLError as exc:
+        raise ValueError("invalid workspace YAML") from exc
+    data = json.loads(before[manifest])
+    (group,) = (key for key in GROUPS if package in data.get(key, {}))
+    old = data[group][package]
+    if (
+        not pin.fullmatch(old)
+        or old.rsplit(".", 1)[0] != version.rsplit(".", 1)[0]
+        or int(old.split(".")[-1]) >= int(version.split(".")[-1])
+    ):
+        raise ValueError("expected a newer patch")
+    pattern = rb'("' + re.escape(package.encode()) + rb'"\s*:\s*")' + re.escape(old.encode()) + b'"'
+    expected, count = re.subn(pattern, lambda m: m[1] + version.encode() + b'"', before[manifest])
+    if count != 1 or expected != after[manifest] or json.loads(after[manifest])[group][package] != version:
+        raise ValueError("expected only the selected pin to change")
+    old_sri = _package_integrity(previous["packages"].get(f"{package}@{old}"))
+    new_sri = _package_integrity(current["packages"].get(f"{package}@{version}"))
+    _expected_lock(previous, current, member, group, package, old, version)
+    # The graph above binds each change to its package. Check the original bytes
+    # separately because BaseLoader treats quoted and plain scalars alike.
+    # Two distinct packages can carry the same version on a single peer line.
+    versions = re.compile(rb"(?<![0-9.])([0-9]+\.[0-9]+\.[0-9]+)(?![0-9.])")
+    bump = (old.encode(), version.encode())
+    for left, right in zip(
+        before["pnpm-lock.yaml"].splitlines(True), after["pnpm-lock.yaml"].splitlines(True), strict=True
+    ):
+        if left == right or left.replace(old_sri.encode(), new_sri.encode()) == right:
+            continue
+        original, _, comment = left.partition(b"#")
+        revised, _, updated_comment = right.partition(b"#")
+        chunks = zip(versions.split(original), versions.split(revised), strict=True)
+        if comment != updated_comment or any(a != b and (a, b) != bump for a, b in chunks):
+            raise ValueError("unexpected lock bytes")
 
 
 def main() -> None:

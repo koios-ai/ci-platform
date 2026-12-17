@@ -41,6 +41,7 @@ def audit(
     run: int,
     attempt: int,
     jobs: list[str],
+    pnpm_patch: list[str] | None = None,
     read: Reader = _get,
 ) -> dict[str, Any]:
     """Inputs come from the trusted operator, never from a pull request checkout."""
@@ -96,8 +97,18 @@ def audit(
         "unverified_signature_or_author",
     )
     require([p["sha"] for p in commit["parents"]] == [base], "not_direct_update")
-    paths = dependency_paths(_changed_files(repo, "pull_request", {"pull_request": pull}))
-    require(bool(paths), "outside_dependency_scope")
+    paths = _changed_files(repo, "pull_request", {"pull_request": pull})
+    evidence = {}
+    if pnpm_patch is None:
+        require(bool(dependency_paths(paths)), "outside_dependency_scope")
+    else:
+        from verify_pnpm_workspace import verify_member_patch
+
+        require(len(pnpm_patch) == 4, "invalid_patch_request")
+        member, package, release, digest = pnpm_patch
+        require(sorted(paths) == sorted([f"{member}/package.json", "pnpm-lock.yaml"]), "unexpected_patch_paths")
+        verify_member_patch(repo, base, head, member, package, release, digest)
+        evidence["lock_sha256"] = digest
     tree = sha(commit["commit"]["tree"]["sha"])
     preview = sha(pull["merge_commit_sha"])
     merge = read(f"{root}/git/commits/{preview}")
@@ -164,7 +175,8 @@ def audit(
     final = current()
     require(final["merge_commit_sha"] == preview and final["head"]["ref"] == ref, "pr_changed")
     return dict(
-        observation="signed_update_and_selected_jobs",
+        observation="signed_member_patch_and_selected_jobs" if evidence else "signed_update_and_selected_jobs",
+        **evidence,
         repository_id=repository_id,
         pr=pr,
         base=base,
@@ -186,12 +198,27 @@ def main() -> int:
     for option in ("repository-id", "pr", "run", "attempt"):
         parser.add_argument("--" + option, type=int, required=True)
     parser.add_argument("--job", dest="jobs", action="append", required=True)
+    parser.add_argument(
+        "--pnpm-patch",
+        nargs=4,
+        metavar=("MEMBER", "PACKAGE", "VERSION", "LOCK_SHA256"),
+        help="separate workspace observation with an independently regenerated lock digest",
+    )
     try:
         result = audit(**vars(parser.parse_args()))
     except Rejected as exc:
         print(json.dumps({"rejected": str(exc)}))
         return 1
-    except (AttributeError, KeyError, TypeError, ValueError, OSError, RuntimeError, subprocess.SubprocessError):
+    except (
+        AttributeError,
+        ImportError,
+        KeyError,
+        TypeError,
+        ValueError,
+        OSError,
+        RuntimeError,
+        subprocess.SubprocessError,
+    ):
         print(json.dumps({"rejected": "incomplete_evidence"}))
         return 1
     print(json.dumps(result, sort_keys=True))
