@@ -122,6 +122,26 @@ non-dependency code cannot disappear from that scope proof.
 allowed dependency path. Fork pull requests are explicitly unsupported by v1
 and fail before admission.
 
+To check a live update from a trusted platform checkout, supply the expected
+repository, protected main tip, PR head, workflow filename, original run,
+attempt and every required job name from independent operator policy.
+Use a trusted local Git store containing both commits and their diff inputs.
+
+```bash
+python -I -B scripts/audit_dependency_run.py --repo "$store" \
+  --repository "$owner/$repo" --repository-id "$id" --pr "$pr" \
+  --base "$base" --head "$head" --workflow ci.yml --run "$run" \
+  --attempt "$attempt" --job "Build" --job "Tests"
+```
+
+The reader uses authenticated GitHub GETs and local Git objects. It checks
+the signed single update, current merge preview, original and triggering
+bot identities, unique PR run and selected completed jobs. It rechecks
+the run, PR and base before reporting. A rejected or incomplete observation
+exits nonzero. Keep the output private. Job records do not prove which
+tree each step executed, isolation, event sender or deterministic results.
+This diagnostic never publishes a check or authorizes a merge.
+
 Initial, draft, and otherwise non-final runs execute bounded fast scope only:
 provenance, event/head validation, and changed-file classification. Target
 dependencies, tests, scans, and coverage all require a successful

@@ -11,6 +11,6 @@
   "merge_freeze_release_permitted": false,
   "history_publication": "sanitized-root-snapshot-only",
   "attestation_scope": "all-publication-files-except-this-manifest",
-  "artifact_count": 155,
-  "artifact_tree_sha256": "9aeefe377e43957f94adb9f10058e04747174e1b4f1393a387e4fce60fc5bf06"
+  "artifact_count": 157,
+  "artifact_tree_sha256": "0bf8c5bb0e949b73b32c8cdee7bd4abb05122a91574cd2e8accbbc91e67e06ea"
 }

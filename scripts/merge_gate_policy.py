@@ -166,18 +166,9 @@ def _dependabot_scope(context: dict[str, Any], runtime: dict[str, Any]) -> str |
             or repo.get("full_name") != name
         ):
             return None
-    if not isinstance(changed_files, list) or not 1 <= len(changed_files) <= MAX_CHANGED_PATHS:
+    paths = dependency_paths(changed_files)
+    if not paths:
         return None
-    paths: set[str] = set()
-    for path in changed_files:
-        if (
-            not isinstance(path, str)
-            or path in paths
-            or not DEPENDENCY_FILE.fullmatch(path)
-            or any(part in {"", ".", ".."} for part in path.split("/"))
-        ):
-            return None
-        paths.add(path)
     payload = json.dumps(
         {
             "event_name": "pull_request",
@@ -201,6 +192,23 @@ def _dependabot_scope(context: dict[str, Any], runtime: dict[str, Any]) -> str |
         separators=(",", ":"),
     ).encode()
     return hashlib.sha256(payload).hexdigest()
+
+
+def dependency_paths(changed_files: Any) -> set[str] | None:
+    """Validate the entire inventory, including both sides of copies and moves."""
+    if not isinstance(changed_files, list) or not 1 <= len(changed_files) <= MAX_CHANGED_PATHS:
+        return None
+    paths: set[str] = set()
+    for path in changed_files:
+        if (
+            not isinstance(path, str)
+            or path in paths
+            or not DEPENDENCY_FILE.fullmatch(path)
+            or any(part in {"", ".", ".."} for part in path.split("/"))
+        ):
+            return None
+        paths.add(path)
+    return paths
 
 
 def evaluate(context: dict[str, Any]) -> dict[str, Any]:
