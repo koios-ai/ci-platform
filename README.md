@@ -809,6 +809,13 @@ target permissions. It includes:
   signature audit, rebuild smoke test, path-group coverage, diff-cover, and the
   repository-native coverage ratchet.
 
+The inactive reusable workflow stages pytest separately from application
+dependencies. Keep the nine pins in `requirements-pytest-linux.lock` aligned
+with the development lock, including the Linux x86-64 coverage wheels for
+Python 3.11 through 3.13. Rechecking the staged digest after hooks detects
+file changes, but a shared runner account cannot guarantee isolation during
+execution. Do not rely on this diagnostic for admission.
+
 Only the consumer coverage uploader has `id-token: write`. It checks out no
 code, downloads same-run evidence, verifies every component and digest, and
 then submits only `coverage.xml` through Codecov OIDC. A `pull_request_target`

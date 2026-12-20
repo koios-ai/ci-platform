@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -969,6 +970,70 @@ def test_required_validator_uses_separate_exact_target_and_platform_trees() -> N
         "PLATFORM_REF": "${{ job.workflow_ref }}",
         "PLATFORM_FILE_PATH": "${{ job.workflow_file_path }}",
     }
+
+
+def test_final_policy_invocation_executes_the_baseline_contract(tmp_path: Path) -> None:
+    steps = load_workflow("reusable-final.yml")["jobs"]["deterministic"]["steps"]
+    by_name = {step["name"]: step for step in steps}
+    policy = by_name["Run protected-base test policy with coverage"]
+    assert policy["working-directory"] == "target"
+    target = tmp_path / "target"
+    evidence = tmp_path / "evidence"
+    trusted = tmp_path / "platform-pytest"
+    trusted.mkdir()
+    (target / ".github").mkdir(parents=True)
+    (target / ".github/ci-platform-test-policy.json").write_text(json.dumps(BASELINE_TEST_POLICY), encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], cwd=target, check=True)
+    subprocess.run(["git", "add", ".github"], cwd=target, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.invalid", "commit", "-qm", "base"],
+        cwd=target,
+        check=True,
+    )
+    base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=target, text=True).strip()
+    argv = shlex.split(policy["run"])
+    assert argv[:2] == ["python", "../platform/scripts/run_test_policy.py"]
+    values = {
+        "$BASE_SHA": base,
+        "$PROFILE": "baseline",
+        "$EVIDENCE_DIR": str(evidence),
+        "$RUNNER_TEMP/platform-pytest": str(trusted),
+        "$TARGET_SITE": str(tmp_path / "target-site"),
+    }
+    command = [sys.executable, "-B", str(ROOT / "scripts/run_test_policy.py"), *(values.get(a, a) for a in argv[2:])]
+    result = subprocess.run(command, cwd=target, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert (evidence / "test-policy-summary.json").is_file()
+    assert (target / "coverage.xml").is_file()
+    assert (target / "coverage.json").is_file()
+    assert argv[argv.index("--trusted-site") + 1] == "$RUNNER_TEMP/platform-pytest"
+    assert argv[argv.index("--target-site") + 1] == "$TARGET_SITE"
+    install = by_name["Stage locked pytest outside the target"]
+    assert steps.index(install) < steps.index(by_name["Synchronize repository environment"])
+    assert "platform/requirements-pytest-linux.lock" in install["run"]
+    pins = (ROOT / "requirements-pytest-linux.lock").read_text(encoding="utf-8").splitlines()
+    source = (ROOT / "requirements-dev-linux.lock").read_text(encoding="utf-8").splitlines()
+    assert {row.split("==")[0] for row in pins} == {
+        "coverage",
+        "execnet",
+        "iniconfig",
+        "packaging",
+        "pluggy",
+        "pygments",
+        "pytest",
+        "pytest-cov",
+        "pytest-xdist",
+    }
+    assert len(pins) == 9
+    for row in pins:
+        assert " ".join(row.split()[:2]) in source
+        assert row.count("--hash=sha256:") == (3 if row.startswith("coverage==") else 1)
+    verify = by_name["Check staged pytest after repository hooks"]
+    assert steps[steps.index(policy) - 1] == verify
+    assert verify["env"]["EXPECTED_SITE"] == "${{ steps.pytest-site.outputs.digest }}"
+    assert 'test "${digest%% *}" = "$EXPECTED_SITE"' in verify["run"]
+    assert '--target "$RUNNER_TEMP/platform-pytest"' in install["run"]
+    assert "--require-hashes" in install["run"] and "--only-binary=:all:" in install["run"]
 
 
 def test_final_evidence_is_substantive_and_profile_aware() -> None:

@@ -343,6 +343,18 @@ jobs:
           --head "$HEAD_SHA"
           --output "$EVIDENCE_DIR/changed-files.json"
           --verify-digest "$CHANGED_FILES_DIGEST"
+      - name: Stage locked pytest outside the target
+        id: pytest-site
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -e "$RUNNER_TEMP/platform-pytest"
+          python -I -m pip --isolated install --disable-pip-version-check \
+            --only-binary=:all: --require-hashes --ignore-installed --no-compile \
+            --target "$RUNNER_TEMP/platform-pytest" -r platform/requirements-pytest-linux.lock
+          digest=$(env -i /usr/bin/tar --sort=name -cf - -C "$RUNNER_TEMP" platform-pytest | /usr/bin/sha256sum)
+          echo "digest=${digest%% *}" >> "$GITHUB_OUTPUT"
+          python -I -S -c 'import sysconfig; print("TARGET_SITE=" + sysconfig.get_path("purelib"))' >> "$GITHUB_ENV"
       - name: Install fixed deterministic tooling
         shell: bash
         working-directory: target
@@ -551,11 +563,22 @@ jobs:
           --profile "$PROFILE"
           --base-sha "$BASE_SHA"
           --output "$EVIDENCE_DIR/repository-pre-hooks-summary.json"
+      - name: Check staged pytest after repository hooks
+        shell: bash
+        env:
+          EXPECTED_SITE: ${{ steps.pytest-site.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SITE" =~ ^[0-9a-f]{64}$ ]]
+          digest=$(env -i /usr/bin/tar --sort=name -cf - -C "$RUNNER_TEMP" platform-pytest | /usr/bin/sha256sum)
+          test "${digest%% *}" = "$EXPECTED_SITE"
       - name: Run protected-base test policy with coverage
         shell: bash
         working-directory: target
         run: >-
           python ../platform/scripts/run_test_policy.py
+          --trusted-site "$RUNNER_TEMP/platform-pytest"
+          --target-site "$TARGET_SITE"
           --base-sha "$BASE_SHA"
           --profile "$PROFILE"
           --evidence-dir "$EVIDENCE_DIR"
