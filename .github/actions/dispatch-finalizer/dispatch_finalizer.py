@@ -24,6 +24,7 @@ SUBJECT_TITLE = re.compile(
 )
 GITHUB_ACTIONS_ACTOR = {"login": "github-actions[bot]", "id": 41898282, "type": "Bot"}
 MAX_READBACK_ATTEMPTS = 5
+INVENTORY_LIMIT = 100
 CONTROLLER_STATUSES = {"queued", "in_progress", "completed"}
 CONTROLLER_CONCLUSIONS = {
     "success",
@@ -163,8 +164,8 @@ def _closed_workflow_runs(payload: Any) -> list[Mapping[str, Any]]:
         or not isinstance(total_count, int)
         or total_count < 0
         or not isinstance(rows, list)
-        or total_count < len(rows)
-        or len(rows) > 100
+        or total_count != len(rows)
+        or len(rows) > INVENTORY_LIMIT
         or not all(isinstance(row, Mapping) for row in rows)
     ):
         raise RuntimeError("controller run inventory is malformed or unbounded")
@@ -246,35 +247,43 @@ def dispatch_finalizer(
         raise RuntimeError("subject workflow repository identity changed")
     if title_platform_sha != platform_sha:
         raise RuntimeError("subject workflow platform identity changed")
-    pull = api_request("GET", f"/repos/{repository}/pulls/{number}", token=token)
-    if not isinstance(pull, Mapping):
-        raise RuntimeError("dispatch pull-request readback is malformed")
-    head = pull.get("head")
-    base = pull.get("base")
-    head_repo = head.get("repo") if isinstance(head, Mapping) else None
-    base_repo = base.get("repo") if isinstance(base, Mapping) else None
-    if (
-        pull.get("number") != number
-        or pull.get("state") != "open"
-        or pull.get("draft") is not False
-        or not isinstance(head, Mapping)
-        or head.get("sha") != head_sha
-        or not isinstance(base, Mapping)
-        or base.get("sha") != base_sha
-        or not isinstance(head_repo, Mapping)
-        or not isinstance(base_repo, Mapping)
-        or head_repo.get("id") != repository_id
-        or base_repo.get("id") != repository_id
-        or head_repo.get("full_name") != repository
-        or base_repo.get("full_name") != repository
-    ):
-        raise RuntimeError("pull request changed before finalizer dispatch")
+
+    def validate_pull() -> None:
+        pull = api_request("GET", f"/repos/{repository}/pulls/{number}", token=token)
+        if not isinstance(pull, Mapping):
+            raise RuntimeError("dispatch pull-request readback is malformed")
+        head = pull.get("head")
+        base = pull.get("base")
+        head_repo = head.get("repo") if isinstance(head, Mapping) else None
+        base_repo = base.get("repo") if isinstance(base, Mapping) else None
+        if (
+            pull.get("number") != number
+            or pull.get("state") != "open"
+            or pull.get("draft") is not False
+            or not isinstance(head, Mapping)
+            or head.get("sha") != head_sha
+            or not isinstance(base, Mapping)
+            or base.get("ref") != default_branch
+            or base.get("sha") != base_sha
+            or not isinstance(head_repo, Mapping)
+            or not isinstance(base_repo, Mapping)
+            or head_repo.get("id") != repository_id
+            or base_repo.get("id") != repository_id
+            or head_repo.get("full_name") != repository
+            or base_repo.get("full_name") != repository
+        ):
+            raise RuntimeError("pull request changed during finalizer handoff")
+
+    validate_pull()
     expected_subject_title = (
         f"koios-final-subject-v1|repo={repository_id}|pr={number}|head={head_sha}"
         f"|base={base_sha}|platform={platform_sha}"
     )
     if (
-        subject.get("id") != subject_run_id
+        type(subject.get("id")) is not int
+        or type(subject.get("run_attempt")) is not int
+        or type(subject.get("workflow_id")) is not int
+        or subject.get("id") != subject_run_id
         or subject.get("run_attempt") != subject_run_attempt
         or subject.get("workflow_id") != subject_workflow_id
         or subject.get("path")
@@ -294,19 +303,44 @@ def dispatch_finalizer(
     ):
         raise RuntimeError("subject workflow attempt is not the exact trusted success")
 
+    def validate_current() -> None:
+        # A successful historical attempt remains readable during a newer retry.
+        validate_pull()
+        current = api_request("GET", f"/repos/{repository}/actions/runs/{subject_run_id}", token=token)
+        keys = (
+            "id",
+            "run_attempt",
+            "workflow_id",
+            "path",
+            "head_branch",
+            "head_sha",
+            "event",
+            "status",
+            "conclusion",
+            "display_title",
+        )
+        if (
+            not isinstance(current, Mapping)
+            or any(type(current.get(k)) is not type(subject[k]) or current.get(k) != subject[k] for k in keys)
+            or _actor(current.get("actor")) is None
+            or _actor(current.get("triggering_actor")) is None
+        ):
+            raise RuntimeError("subject is no longer current")
+
     encoded_workflow = urllib.parse.quote(finalizer_workflow_path, safe="")
     inventory_path = (
-        f"/repos/{repository}/actions/workflows/{encoded_workflow}/runs?event=workflow_dispatch&per_page=100"
+        f"/repos/{repository}/actions/workflows/{encoded_workflow}/runs"
+        f"?event=workflow_dispatch&head_sha={base_sha}&per_page={INVENTORY_LIMIT}"
     )
     expected_controller_title = (
         f"koios-finalizer-v1|repo={repository_id}|pr={number}|head={head_sha}|base={base_sha}"
         f"|subject={subject_run_id}|attempt={subject_run_attempt}"
     )
 
-    def matching(payload: Any) -> list[Mapping[str, Any]]:
+    def matching(rows: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
         return [
             row
-            for row in _closed_workflow_runs(payload)
+            for row in rows
             if trusted_controller_identity(
                 row,
                 expected_controller_title,
@@ -315,11 +349,15 @@ def dispatch_finalizer(
             )
         ]
 
-    before = matching(api_request("GET", inventory_path, token=token))
+    inventory = _closed_workflow_runs(api_request("GET", inventory_path, token=token))
+    before = matching(inventory)
     if len(before) > 1:
         raise RuntimeError("existing finalizer controller identity is ambiguous")
+    validate_current()
     if len(before) == 1:
         return _validated_controller_run_id(before[0])
+    if len(inventory) >= INVENTORY_LIMIT:
+        raise RuntimeError("no room for dispatch in bounded controller inventory")
     api_request(
         "POST",
         f"/repos/{repository}/actions/workflows/{encoded_workflow}/dispatches",
@@ -339,11 +377,11 @@ def dispatch_finalizer(
         expect_empty=True,
     )
     for attempt in range(1, MAX_READBACK_ATTEMPTS + 1):
-        current = matching(api_request("GET", inventory_path, token=token))
-        new_rows = current
+        new_rows = matching(_closed_workflow_runs(api_request("GET", inventory_path, token=token)))
         if len(new_rows) > 1:
             raise RuntimeError("finalizer dispatch created an ambiguous controller identity")
         if len(new_rows) == 1:
+            validate_current()
             return _validated_controller_run_id(new_rows[0])
         if attempt < MAX_READBACK_ATTEMPTS:
             time.sleep(attempt)
