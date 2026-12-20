@@ -461,10 +461,36 @@ def test_label_invalidator_binds_the_exact_lifecycle_transition(
             module.current_final_labels({**pull, "draft": False}, SHA, event)
 
 
-@pytest.mark.parametrize("existing_status", [None, "queued", "bogus"])
+@pytest.mark.parametrize(
+    ("existing_status", "drift"),
+    [
+        (None, None),
+        ("queued", None),
+        ("bogus", None),
+        (None, "retry"),
+        ("queued", "retry"),
+        (None, "during-dispatch"),
+        (None, "truncated"),
+        (None, "full-page"),
+        (None, "last-slot"),
+        (None, "concurrent"),
+        ("queued", "concurrent"),
+        ("queued", "duplicate-page"),
+        ("queued", "changed-count"),
+        ("queued", "ambiguous-page"),
+        ("queued", "capped"),
+        ("queued", "full-page"),
+        (None, "changed-head"),
+        (None, "changed-base"),
+        (None, "wrong-actor"),
+        (None, "wrong-workflow"),
+        (None, "failed"),
+    ],
+)
 def test_exact_subject_attempt_dispatch_is_idempotent_with_rigorous_readback(
     monkeypatch: pytest.MonkeyPatch,
     existing_status: str | None,
+    drift: str | None,
 ) -> None:
     module = load_module(
         "dispatch-finalizer/dispatch_finalizer.py",
@@ -491,9 +517,10 @@ def test_exact_subject_attempt_dispatch_is_idempotent_with_rigorous_readback(
         "state": "open",
         "draft": False,
         "head": {"sha": SHA, "repo": {"id": 123, "full_name": "koios-ai/example"}},
-        "base": {"sha": BASE_SHA, "repo": {"id": 123, "full_name": "koios-ai/example"}},
+        "base": {"ref": "main", "sha": BASE_SHA, "repo": {"id": 123, "full_name": "koios-ai/example"}},
     }
     dispatched = existing_status is not None
+    pull_reads = 0
     posts: list[dict[str, Any]] = []
 
     def fake_api_request(
@@ -504,16 +531,39 @@ def test_exact_subject_attempt_dispatch_is_idempotent_with_rigorous_readback(
         payload: dict[str, Any] | None = None,
         expect_empty: bool = False,
     ) -> Any:
-        nonlocal dispatched
+        nonlocal dispatched, pull_reads
         del token, expect_empty
         if path == "/repos/koios-ai/example":
             return repository
         if path == "/repos/koios-ai/example/pulls/42":
+            pull_reads += 1
+            if pull_reads > 1 and drift == "changed-head":
+                return {**pull, "head": {**pull["head"], "sha": "d" * 40}}
+            if pull_reads > 1 and drift == "changed-base":
+                return {**pull, "base": {**pull["base"], "ref": "release"}}
             return pull
         if path == "/repos/koios-ai/example/actions/runs/500/attempts/2":
             return subject
-        if path.endswith("/runs?event=workflow_dispatch&per_page=100"):
-            rows = []
+        if path == "/repos/koios-ai/example/actions/runs/500":
+            if drift == "retry" or (drift == "during-dispatch" and posts):
+                return {**subject, "run_attempt": 3, "conclusion": "startup_failure"}
+            if drift == "wrong-actor":
+                return {**subject, "triggering_actor": None}
+            if drift == "wrong-workflow":
+                return {**subject, "workflow_id": 701}
+            if drift == "failed":
+                return {**subject, "conclusion": "failure"}
+            return subject.copy()
+        if path.removesuffix("&page=2").endswith(f"/runs?event=workflow_dispatch&head_sha={BASE_SHA}&per_page=100"):
+            if drift == "truncated":
+                return {"total_count": 1, "workflow_runs": []}
+            rows: list[dict[str, Any]] = []
+            if drift in {"full-page", "last-slot"}:
+                count = 100 if drift == "full-page" and existing_status is None else 99
+                rows.extend({"id": i + 1, "display_title": "unrelated"} for i in range(count))
+            if drift in {"concurrent", "duplicate-page", "changed-count", "ambiguous-page", "capped"}:
+                count = 100 if dispatched else 99
+                rows.extend({"id": i + 1, "display_title": "unrelated"} for i in range(count))
             if dispatched:
                 rows.append(
                     {
@@ -532,7 +582,15 @@ def test_exact_subject_attempt_dispatch_is_idempotent_with_rigorous_readback(
                         "conclusion": None,
                     }
                 )
-            return {"total_count": len(rows), "workflow_runs": rows}
+            if drift == "ambiguous-page":
+                rows[0] = {**rows[-1], "id": 901}
+            if path.endswith("&page=2"):
+                if drift == "duplicate-page":
+                    return {"total_count": 101, "workflow_runs": rows[:1]}
+                if drift == "changed-count":
+                    return {"total_count": 102, "workflow_runs": rows[100:]}
+                return {"total_count": len(rows), "workflow_runs": rows[100:]}
+            return {"total_count": 1000 if drift == "capped" else len(rows), "workflow_runs": rows[:100]}
         if path.endswith("/dispatches") and method == "POST":
             assert payload is not None
             posts.append(payload)
@@ -552,6 +610,23 @@ def test_exact_subject_attempt_dispatch_is_idempotent_with_rigorous_readback(
         ".github/workflows/finalize-python-v1.yml",
         "main",
     )
+    if drift == "full-page" and existing_status is None:
+        with pytest.raises(RuntimeError, match="no room for dispatch"):
+            module.dispatch_finalizer(*arguments, platform_sha=PLATFORM_SHA, token="redacted")
+        assert posts == []
+        return
+    if drift == "ambiguous-page":
+        with pytest.raises(RuntimeError, match="identity is ambiguous"):
+            module.dispatch_finalizer(*arguments, platform_sha=PLATFORM_SHA, token="redacted")
+        assert posts == []
+        return
+    if drift not in {None, "last-slot", "full-page", "concurrent"}:
+        with pytest.raises(
+            RuntimeError, match=r"subject is no longer current|controller run inventory|pull request changed"
+        ):
+            module.dispatch_finalizer(*arguments, platform_sha=PLATFORM_SHA, token="redacted")
+        assert len(posts) == int(drift == "during-dispatch")
+        return
     if existing_status == "bogus":
         with pytest.raises(RuntimeError, match="controller readback is malformed"):
             module.dispatch_finalizer(*arguments, platform_sha=PLATFORM_SHA, token="redacted")
