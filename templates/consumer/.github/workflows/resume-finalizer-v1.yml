@@ -27,7 +27,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: write
-      contents: read
+      pull-requests: read
     env:
       CI_PLATFORM_ROLE: finalizer-dispatcher
       GH_TOKEN: ${{ github.token }}

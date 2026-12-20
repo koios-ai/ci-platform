@@ -499,13 +499,36 @@ def test_exact_attempt_resume_is_automatic_only_after_the_subject_completed() ->
         "github.event.workflow_run.event == 'workflow_dispatch' && "
         "github.event.workflow_run.head_branch == 'main'"
     )
-    assert job["permissions"] == {"actions": "write", "contents": "read"}
+    assert job["permissions"] == {"actions": "write", "pull-requests": "read"}
     action = iter_steps(job)[-1]
     assert action["uses"] == ("koios-ai/ci-platform/.github/actions/dispatch-finalizer@__CI_PLATFORM_FULL_SHA__")
     assert action["with"]["subject_run_id"] == "${{ github.event.workflow_run.id }}"
     assert action["with"]["subject_run_attempt"] == "${{ github.event.workflow_run.run_attempt }}"
     assert action["with"]["subject_workflow_id"] == "${{ github.event.workflow_run.workflow_id }}"
     assert "rerun" not in str(workflow).lower()
+
+
+@pytest.mark.parametrize(
+    "permissions",
+    [
+        {"actions": "write"},
+        {"actions": "write", "contents": "read"},
+        {"actions": "write", "pull-requests": "write"},
+        {"actions": "write", "pull-requests": "read", "contents": "read"},
+    ],
+)
+def test_dispatcher_requires_only_actions_write_and_pull_request_read(permissions: dict[str, str]) -> None:
+    validator = _load_required_validator()
+    job = load_consumer_workflow("resume-finalizer-v1.yml")["jobs"]["dispatch-finalizer"]
+    with pytest.raises(ValueError, match="unexpected permissions"):
+        validator._validate_role(
+            role="finalizer-dispatcher",
+            job={**job, "permissions": permissions},
+            values=validator.references(job),
+            permissions=permissions,
+            workflow_path=validator.SUBJECT_COMPLETION_WORKFLOW,
+            job_id="dispatch-finalizer",
+        )
 
 
 def test_every_privileged_pr_target_controller_is_scoped_to_main() -> None:
