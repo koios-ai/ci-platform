@@ -641,9 +641,10 @@ blocks locally. The post-completion handoff creates a new immutable dispatch
 only after revalidating the same successful subject attempt. The dispatcher
 compares that attempt with the current run and reads the PR again before
 dispatch or reuse and after finding a new controller. The controller list
-is scoped to the protected base commit. An incomplete list (including more
-than 100 runs on that base) blocks dispatch. At 100, a matching controller
-can be reused but a new one would exceed the readback limit.
+is scoped to the protected base commit. Admit new dispatches only below
+100 runs on that base. To reconcile concurrent admissions, follow additional
+pages for existing controllers. Missing rows, duplicate IDs, changing counts
+and totals of 1,000 or more block the handoff.
 A retry or PR change detected
 after dispatch blocks the handoff but does not cancel the controller.
 Revalidate independently before publishing. The broad GitHub rerun

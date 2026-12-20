@@ -473,6 +473,12 @@ def test_label_invalidator_binds_the_exact_lifecycle_transition(
         (None, "truncated"),
         (None, "full-page"),
         (None, "last-slot"),
+        (None, "concurrent"),
+        ("queued", "concurrent"),
+        ("queued", "duplicate-page"),
+        ("queued", "changed-count"),
+        ("queued", "ambiguous-page"),
+        ("queued", "capped"),
         ("queued", "full-page"),
         (None, "changed-head"),
         (None, "changed-base"),
@@ -548,12 +554,15 @@ def test_exact_subject_attempt_dispatch_is_idempotent_with_rigorous_readback(
             if drift == "failed":
                 return {**subject, "conclusion": "failure"}
             return subject.copy()
-        if path.endswith(f"/runs?event=workflow_dispatch&head_sha={BASE_SHA}&per_page=100"):
+        if path.removesuffix("&page=2").endswith(f"/runs?event=workflow_dispatch&head_sha={BASE_SHA}&per_page=100"):
             if drift == "truncated":
                 return {"total_count": 1, "workflow_runs": []}
             rows: list[dict[str, Any]] = []
             if drift in {"full-page", "last-slot"}:
                 count = 100 if drift == "full-page" and existing_status is None else 99
+                rows.extend({"id": i + 1, "display_title": "unrelated"} for i in range(count))
+            if drift in {"concurrent", "duplicate-page", "changed-count", "ambiguous-page", "capped"}:
+                count = 100 if dispatched else 99
                 rows.extend({"id": i + 1, "display_title": "unrelated"} for i in range(count))
             if dispatched:
                 rows.append(
@@ -573,7 +582,15 @@ def test_exact_subject_attempt_dispatch_is_idempotent_with_rigorous_readback(
                         "conclusion": None,
                     }
                 )
-            return {"total_count": len(rows), "workflow_runs": rows}
+            if drift == "ambiguous-page":
+                rows[0] = {**rows[-1], "id": 901}
+            if path.endswith("&page=2"):
+                if drift == "duplicate-page":
+                    return {"total_count": 101, "workflow_runs": rows[:1]}
+                if drift == "changed-count":
+                    return {"total_count": 102, "workflow_runs": rows[100:]}
+                return {"total_count": len(rows), "workflow_runs": rows[100:]}
+            return {"total_count": 1000 if drift == "capped" else len(rows), "workflow_runs": rows[:100]}
         if path.endswith("/dispatches") and method == "POST":
             assert payload is not None
             posts.append(payload)
@@ -598,7 +615,12 @@ def test_exact_subject_attempt_dispatch_is_idempotent_with_rigorous_readback(
             module.dispatch_finalizer(*arguments, platform_sha=PLATFORM_SHA, token="redacted")
         assert posts == []
         return
-    if drift not in {None, "last-slot", "full-page"}:
+    if drift == "ambiguous-page":
+        with pytest.raises(RuntimeError, match="identity is ambiguous"):
+            module.dispatch_finalizer(*arguments, platform_sha=PLATFORM_SHA, token="redacted")
+        assert posts == []
+        return
+    if drift not in {None, "last-slot", "full-page", "concurrent"}:
         with pytest.raises(
             RuntimeError, match=r"subject is no longer current|controller run inventory|pull request changed"
         ):

@@ -154,21 +154,36 @@ def _validate_inputs(
         raise ValueError("default branch is malformed")
 
 
-def _closed_workflow_runs(payload: Any) -> list[Mapping[str, Any]]:
-    if not isinstance(payload, Mapping) or set(payload) != {"total_count", "workflow_runs"}:
-        raise RuntimeError("controller run inventory is malformed")
-    rows = payload["workflow_runs"]
-    total_count = payload["total_count"]
-    if (
-        isinstance(total_count, bool)
-        or not isinstance(total_count, int)
-        or total_count < 0
-        or not isinstance(rows, list)
-        or total_count != len(rows)
-        or len(rows) > INVENTORY_LIMIT
-        or not all(isinstance(row, Mapping) for row in rows)
-    ):
-        raise RuntimeError("controller run inventory is malformed or unbounded")
+def _closed_workflow_runs(path: str, token: str) -> list[Mapping[str, Any]]:
+    """Allow concurrent admissions to spill past page one without losing readback."""
+    rows: list[Mapping[str, Any]] = []
+    seen: set[int] = set()
+    total: int | None = None
+    page = 1
+    while total is None or len(rows) < total:
+        url = path if page == 1 else f"{path}&page={page}"
+        payload = api_request("GET", url, token=token)
+        if not isinstance(payload, Mapping) or set(payload) != {"total_count", "workflow_runs"}:
+            raise RuntimeError("controller run inventory is malformed")
+        count = payload["total_count"]
+        batch = payload["workflow_runs"]
+        # A filtered result at the search ceiling may omit further matches.
+        if (
+            type(count) is not int
+            or not 0 <= count < 1000
+            or (total is not None and count != total)
+            or not isinstance(batch, list)
+            or len(batch) != min(INVENTORY_LIMIT, count - len(rows))
+        ):
+            raise RuntimeError("controller run inventory is malformed or unbounded")
+        total = count
+        for row in batch:
+            run_id = row.get("id") if isinstance(row, Mapping) else None
+            if type(run_id) is not int or run_id < 1 or run_id in seen:
+                raise RuntimeError("controller run inventory has a missing or duplicate identity")
+            seen.add(run_id)
+            rows.append(row)
+        page += 1
     return rows
 
 
@@ -349,7 +364,7 @@ def dispatch_finalizer(
             )
         ]
 
-    inventory = _closed_workflow_runs(api_request("GET", inventory_path, token=token))
+    inventory = _closed_workflow_runs(inventory_path, token)
     before = matching(inventory)
     if len(before) > 1:
         raise RuntimeError("existing finalizer controller identity is ambiguous")
@@ -377,7 +392,7 @@ def dispatch_finalizer(
         expect_empty=True,
     )
     for attempt in range(1, MAX_READBACK_ATTEMPTS + 1):
-        new_rows = matching(_closed_workflow_runs(api_request("GET", inventory_path, token=token)))
+        new_rows = matching(_closed_workflow_runs(inventory_path, token))
         if len(new_rows) > 1:
             raise RuntimeError("finalizer dispatch created an ambiguous controller identity")
         if len(new_rows) == 1:
