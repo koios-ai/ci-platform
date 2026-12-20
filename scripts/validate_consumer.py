@@ -153,7 +153,7 @@ ROLE_PERMISSIONS = {
     },
     "finalizer-dispatcher": {
         "actions": "write",
-        "contents": "read",
+        "pull-requests": "read",
     },
     "exact-head-finalizer": {
         "actions": "read",
