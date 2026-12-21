@@ -351,7 +351,7 @@ def _has_body_findings(body: str) -> bool:
         ):
             return True
         label = line.removeprefix("<summary>").lstrip(" *\u26a0\ufe0f")
-        if re.match(r"(?:#{1,6} )?failed pre-merge checks *:", label):
+        if re.match(r"(?:#{1,6} |<h[1-6]> *)?failed pre-merge checks *(?:$|[:(*]|</(?:summary|h[1-6])>)", label):
             return True
         if re.match(r"outside diff (?:range )?comments *(?:$|[:(\[0-9*]|</summary>)", label):
             return True
