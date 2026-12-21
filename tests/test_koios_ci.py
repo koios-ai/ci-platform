@@ -875,6 +875,43 @@ def test_retry_discovered_after_label_write_revokes_both_labels(
     assert set(api.removed_labels) == {"ci-final", "ai-review-ready"}
 
 
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("consistent", "latest-run-inventory-unverified"),
+        ("stale", "newer-same-head-run-attempt"),
+        ("incomplete", "latest-run-inventory-invalid"),
+        ("unavailable", "latest-run-inventory-unavailable"),
+    ],
+)
+def test_unverified_inventory_is_observed_but_cannot_authorize(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, reason: str
+) -> None:
+    module = load_module("koios_ci_inventory_observation")
+    api = FakeAPI()
+    reads = 0
+
+    def observe(*args: Any) -> dict[str, Any]:
+        nonlocal reads
+        reads += 1
+        rows = api.run_inventory["runs"]
+        if case == "unavailable":
+            raise module.GitHubAPIError("inventory unavailable")
+        if case == "stale":
+            rows.append(dict(rows[0], attempt=2, conclusion="cancelled", total_jobs=0))
+        if case == "incomplete":
+            rows.clear()
+        return api.run_inventory
+
+    monkeypatch.setattr(api, "list_same_head_run_inventory", observe)
+    finalizer = make_finalizer(module, tmp_path, api, latest_run_inventory_verified=False)
+    result = finalizer.status(REPOSITORY, 42, HEAD)
+    assert result["dry_run"] and not list(tmp_path.rglob("*.json*"))
+    assert reads == 1
+    assert blocker_codes(result) == {reason}
+    assert not result["complete"] and not api.labels and not api.reruns
+
+
 def test_inventory_rejects_missing_attempt(tmp_path: Path) -> None:
     module = load_module("koios_ci_missing_attempt")
     api = FakeAPI()
@@ -2565,6 +2602,55 @@ def test_resume_hard_blocker_rolls_back_labels_from_pending_attempt(
     assert blocked["complete"] is False
     assert "wrong-subject-run-attempt" in blocker_codes(blocked)
     assert api.live_labels == set()
+    assert set(api.removed_labels) == {"ci-final", "ai-review-ready"}
+
+
+def test_unverified_inventory_diagnostic_never_runs_under_mutation_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = load_module("koios_ci_inventory_lease")
+    api = FakeAPI()
+    finalizer = make_finalizer(module, tmp_path, api, latest_run_inventory_verified=False)
+
+    def unexpected_read(*args: Any) -> None:
+        pytest.fail("diagnostic read under mutation lease")
+
+    monkeypatch.setattr(api, "list_same_head_run_inventory", unexpected_read)
+    for result in (
+        finalizer.finalize(REPOSITORY, 42),
+        finalizer.resume(REPOSITORY, 42, HEAD),
+        finalizer.finalize(REPOSITORY, 42, dry_run=True),
+    ):
+        assert blocker_codes(result) == {"latest-run-inventory-unverified"}
+        assert not result["complete"] and not api.live_labels
+    assert not list(tmp_path.rglob("*.operation.lock"))
+
+
+def test_withdrawn_inventory_trust_revokes_labels_before_any_diagnostic_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = load_module("koios_ci_withdrawn_inventory")
+    snapshot = provider_snapshot()
+    snapshot["reviews"] = [item for item in snapshot["reviews"] if item["user"]["login"] != "coderabbitai[bot]"]
+    snapshot["issue_comments"] = []
+    api = FakeAPI(snapshot=snapshot)
+    pending = make_finalizer(module, tmp_path, api).finalize(REPOSITORY, 42, timeout_seconds=0)
+    assert pending["phase"] == "awaiting-providers"
+    assert api.live_labels == {"ci-final", "ai-review-ready"}
+
+    def unexpected_read(*args: Any) -> None:
+        pytest.fail("diagnostics delayed label cleanup")
+
+    monkeypatch.setattr(api, "list_same_head_run_inventory", unexpected_read)
+    finalizer = make_finalizer(module, tmp_path, api, latest_run_inventory_verified=False)
+    path = finalizer._path(REPOSITORY, 42, HEAD)
+    saved = path.read_bytes()
+    repeated = finalizer.finalize(REPOSITORY, 42)
+    assert blocker_codes(repeated) == {"existing-state-requires-resume"}
+    assert not repeated["complete"] and path.read_bytes() == saved
+    blocked = finalizer.resume(REPOSITORY, 42, HEAD)
+    assert blocker_codes(blocked) == {"latest-run-inventory-unverified"}
+    assert not blocked["complete"] and not api.live_labels
     assert set(api.removed_labels) == {"ci-final", "ai-review-ready"}
 
 

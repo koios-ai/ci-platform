@@ -624,6 +624,17 @@ finishes. A newer attempt of the selected run blocks even if it created no
 jobs. This remains a hard no-cutover blocker until hosted API fixtures prove
 the inventory is complete.
 
+For a read-only diagnostic, use `status --repo OWNER/REPO --pr NUMBER
+--head FULL_HEAD_SHA --json` with the same trusted run identities in the
+controller environment. After source and job checks, status inspects the
+inventory without acquiring the mutation lease. Missing, inconsistent and
+superseded evidence returns a specific blocker. A matching inventory still
+returns `latest-run-inventory-unverified` while the trust gate is disabled.
+Use `finalize` for a new attempt. A repeated live finalize refuses to overwrite
+saved state. Use `resume` with the exact head for an existing attempt. When
+inventory trust is withdrawn, resume goes directly to refusal and rollback
+of applied labels without waiting for a diagnostic read.
+
 The new `final-subject-v1.yml` calls the reusable final workflow by immutable
 platform SHA for all five supported profiles and then terminates. The narrowly
 scoped `resume-finalizer-v1.yml` receives only the completed successful subject
