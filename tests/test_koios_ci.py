@@ -1358,6 +1358,13 @@ def test_later_success_requires_a_distinct_attempt(start: str, allowed: bool) ->
     _assert_check_selection(snapshot, allowed)
 
 
+@pytest.mark.parametrize("state", [[], {}])
+def test_both_readers_reject_non_scalar_review_states(state: Any) -> None:
+    snapshot = provider_snapshot()
+    snapshot["reviews"][0]["state"] = state
+    _assert_check_selection(snapshot, False)
+
+
 def test_newer_stale_provider_review_never_mints_pass(tmp_path: Path) -> None:
     module = load_module("koios_ci_provider_newer_stale_head")
     snapshot = provider_snapshot()

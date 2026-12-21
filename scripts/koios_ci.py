@@ -3254,6 +3254,279 @@ def _clear_body_review(review: Mapping[str, Any], head_sha: str) -> bool:
     return isinstance(body, str) and len(body) <= MAX_EXTERNAL_STRING_CHARS and not _has_body_findings(body)
 
 
+_ReviewBlocker = tuple[str, str]
+
+
+def _provider_snapshot_error(snapshot: dict[str, Any]) -> _ReviewBlocker | None:
+    if not _external_json_is_bounded(snapshot):
+        return "provider-evidence-unbounded", "provider evidence exceeded closed limits"
+    if not isinstance(snapshot, dict) or snapshot.get("readback") != "complete":
+        return (
+            "provider-evidence-readback-incomplete",
+            "provider evidence does not prove complete review-thread resolution",
+        )
+    collections = ("reviews", "issue_comments", "review_comments", "checks")
+    if set(snapshot) != {"readback", "threads", *collections}:
+        return "provider-evidence-malformed", "provider evidence snapshot is malformed"
+    if any(not isinstance(snapshot[name], list) for name in collections):
+        return "provider-evidence-malformed", "provider evidence snapshot is malformed"
+    if any(not isinstance(item, dict) for name in collections for item in snapshot[name]):
+        return "provider-evidence-malformed", "provider evidence collection contains a malformed row"
+    if any(len(snapshot[name]) > 1000 for name in collections):
+        return "provider-evidence-unbounded", "provider evidence exceeded closed limits"
+    return None
+
+
+def _complete_connection_error(
+    connection: Any, *, malformed: str, bad_page: str, incomplete: str
+) -> _ReviewBlocker | None:
+    if (
+        not isinstance(connection, dict)
+        or set(connection) != {"nodes", "pageInfo"}
+        or not isinstance(connection["nodes"], list)
+        or len(connection["nodes"]) > 1000
+    ):
+        return "provider-evidence-malformed", malformed
+    page = connection["pageInfo"]
+    if (
+        not isinstance(page, dict)
+        or set(page) != {"hasNextPage", "endCursor"}
+        or not isinstance(page["hasNextPage"], bool)
+        or (page["endCursor"] is not None and not isinstance(page["endCursor"], str))
+    ):
+        return "provider-evidence-malformed", bad_page
+    if page["hasNextPage"]:
+        return "provider-evidence-readback-incomplete", incomplete
+    return None
+
+
+def _comment_identity_valid(node: Any) -> bool:
+    return (
+        isinstance(node, dict)
+        and set(node) == {"author"}
+        and isinstance(node["author"], dict)
+        and set(node["author"]) == {"login"}
+        and isinstance(node["author"]["login"], str)
+        and bool(node["author"]["login"])
+    )
+
+
+def _review_thread_error(thread: Any, logins: set[str]) -> _ReviewBlocker | None:
+    if (
+        not isinstance(thread, dict)
+        or set(thread) != {"isResolved", "comments"}
+        or not isinstance(thread["isResolved"], bool)
+    ):
+        return "provider-evidence-malformed", "review thread is malformed"
+    error = _complete_connection_error(
+        thread["comments"],
+        malformed="review-thread comments are not a closed collection",
+        bad_page="review-thread pageInfo is not closed",
+        incomplete="review-thread comments were paginated",
+    )
+    if error:
+        return error
+    nodes = thread["comments"]["nodes"]
+    if not all(_comment_identity_valid(node) for node in nodes):
+        return "provider-evidence-malformed", "review-thread comment identity is malformed"
+    if not thread["isResolved"] and any(node["author"]["login"].casefold() in logins for node in nodes):
+        return "unresolved-review-threads", "a CodeRabbit or Codex review thread remains unresolved"
+    return None
+
+
+def _provider_threads_error(connection: Any, providers: tuple[ProviderIdentity, ...]) -> _ReviewBlocker | None:
+    error = _complete_connection_error(
+        connection,
+        malformed="reviewThreads connection is malformed",
+        bad_page="reviewThreads pageInfo is malformed",
+        incomplete="reviewThreads collection was paginated",
+    )
+    if error:
+        return error
+    # GraphQL Bot.login can omit the REST suffix. Accept both forms only
+    # when blocking unresolved threads, never as positive review evidence.
+    logins = {
+        login.casefold() for provider in providers for login in (provider.login, provider.login.removesuffix("[bot]"))
+    }
+    for thread in connection["nodes"]:
+        error = _review_thread_error(thread, logins)
+        if error:
+            return error
+    return None
+
+
+def _provider_rows(rows: list[dict[str, Any]], provider: ProviderIdentity) -> list[dict[str, Any]]:
+    return [row for row in rows if isinstance(row.get("user"), dict) and row["user"].get("login") == provider.login]
+
+
+def _provider_check_history(
+    checks: list[dict[str, Any]],
+    provider: ProviderIdentity,
+    *,
+    awaiting_review: bool,
+    head_sha: str,
+    number: int,
+    repository_id: int,
+) -> list[dict[str, Any]]:
+    # Until a review and delivery exist, only an authenticated check for
+    # this PR can stop polling. Validate every same-name row at decision time.
+    rows = []
+    for item in checks:
+        if provider.check_name is None or item.get("name") != provider.check_name:
+            continue
+        if awaiting_review and not _same_positive_id(
+            _check_pull_request_number(item, provider, head_sha=head_sha, repository_id=repository_id), number
+        ):
+            continue
+        rows.append({**item, "ordering_at": item.get("completed_at") or item.get("started_at")})
+    return rows
+
+
+def _native_output_error(check: dict[str, Any], provider: ProviderIdentity) -> _ReviewBlocker | None:
+    output = check.get("output")
+    fields = ("title", "summary", "text")
+    if not isinstance(output, dict) or not set(fields) <= set(output):
+        return "provider-evidence-malformed", f"{provider.name} native check output is malformed"
+    for field_name in fields:
+        value = output[field_name]
+        if value is not None and (not isinstance(value, str) or len(value) > MAX_EXTERNAL_STRING_CHARS):
+            return "provider-evidence-malformed", f"{provider.name} native check output is malformed"
+    failure = _provider_failure(provider, [output[key] or "" for key in fields])
+    if failure:
+        return failure
+    if check.get("status") == "completed" and check.get("conclusion") != "success":
+        return f"{provider.name}-evidence-invalid", f"{provider.name} check completed without success"
+    return None
+
+
+def _provider_check_result(
+    checks: list[dict[str, Any]],
+    provider: ProviderIdentity,
+    *,
+    ordering_invalid: bool,
+    head_sha: str,
+    number: int,
+    repository_id: int,
+) -> tuple[dict[str, Any] | None, _ReviewBlocker | None]:
+    if any(not _check_interval_valid(item) for item in checks):
+        return None, ("provider-evidence-malformed", f"{provider.name} check interval is invalid")
+    ordered = _ordered_provider_items(checks, "ordering_at")
+    if ordering_invalid or ordered is None:
+        return None, (
+            "provider-evidence-malformed",
+            f"{provider.name} evidence has invalid or duplicate ordering identity",
+        )
+    if not ordered:
+        return None, None
+    latest = _select_pull_request_check(
+        ordered, provider, number=number, repository_id=repository_id, head_sha=head_sha
+    )
+    if latest is None:
+        return None, (f"{provider.name}-evidence-invalid", f"{provider.name} check identity is invalid")
+    return latest, _native_output_error(latest, provider)
+
+
+def _valid_review_delivery(
+    provider: ProviderIdentity,
+    head_sha: str,
+    review: dict[str, Any],
+    delivery: dict[str, Any],
+    check: dict[str, Any] | None,
+) -> bool:
+    review_time = _parse_provider_timestamp(review.get("submitted_at"))
+    delivery_time = _parse_provider_timestamp(delivery.get("updated_at"))
+    return (
+        review.get("commit_id") == head_sha
+        and review.get("state") in ("COMMENTED", "APPROVED")
+        and (provider.name != "codex" or review["body"].strip() == "PASS")
+        and _provider_app_matches(delivery.get("performed_via_github_app"), provider)
+        and review_time is not None
+        and delivery_time is not None
+        and delivery_time >= review_time
+        and (
+            provider.check_name is None
+            or (check is not None and check.get("status") == "completed" and check.get("conclusion") == "success")
+        )
+    )
+
+
+def _review_body_error(
+    provider: ProviderIdentity,
+    head_sha: str,
+    reviews: list[dict[str, Any]],
+    review: dict[str, Any],
+    delivery: dict[str, Any],
+    check: dict[str, Any] | None,
+) -> _ReviewBlocker | None:
+    review_body, delivery_body = review.get("body"), delivery.get("body")
+    if (
+        not isinstance(review_body, str)
+        or len(review_body) > MAX_EXTERNAL_STRING_CHARS
+        or not isinstance(delivery_body, str)
+        or len(delivery_body) > MAX_EXTERNAL_STRING_CHARS
+    ):
+        return "provider-evidence-malformed", f"{provider.name} review or App-delivery body is malformed or unbounded"
+    failure = _provider_failure(provider, [review_body, delivery_body])
+    if failure:
+        return failure
+    if provider.name == "coderabbit" and (
+        not review_body.strip() or not all(_clear_body_review(row, head_sha) for row in reviews)
+    ):
+        return "coderabbit-evidence-invalid", "CodeRabbit review is empty or contains unresolved body findings"
+    if not _valid_review_delivery(provider, head_sha, review, delivery, check):
+        return (
+            f"{provider.name}-evidence-invalid",
+            (
+                f"{provider.name} did not provide a current native review, "
+                "App-owned delivery, and successful provider check"
+            ),
+        )
+    return None
+
+
+def _provider_decision(
+    snapshot: dict[str, Any],
+    provider: ProviderIdentity,
+    *,
+    head_sha: str,
+    number: int,
+    repository_id: int,
+) -> tuple[str, _ReviewBlocker | None]:
+    reviews = _provider_rows(snapshot["reviews"], provider)
+    comments = _provider_rows([*snapshot["issue_comments"], *snapshot["review_comments"]], provider)
+    review, bad_review_time = _latest_provider_item(reviews, "submitted_at")
+    delivery, bad_delivery_time = _latest_provider_item(comments, "updated_at")
+    history = _provider_check_history(
+        snapshot["checks"],
+        provider,
+        awaiting_review=review is None or delivery is None,
+        head_sha=head_sha,
+        number=number,
+        repository_id=repository_id,
+    )
+    check, error = _provider_check_result(
+        history,
+        provider,
+        ordering_invalid=bad_review_time or bad_delivery_time,
+        head_sha=head_sha,
+        number=number,
+        repository_id=repository_id,
+    )
+    if error:
+        return "blocked", error
+    if (
+        review is None
+        or delivery is None
+        or (provider.check_name is not None and (check is None or check.get("status") != "completed"))
+    ):
+        return "pending", (
+            f"{provider.name}-evidence-pending",
+            f"{provider.name} exact-head native review, App delivery, or required check is pending",
+        )
+    error = _review_body_error(provider, head_sha, reviews, review, delivery, check)
+    return ("blocked", error) if error else ("passed", None)
+
+
 def _evaluate_provider_snapshot(
     snapshot: dict[str, Any],
     head_sha: str,
@@ -3263,373 +3536,19 @@ def _evaluate_provider_snapshot(
     repository_id: int,
 ) -> tuple[dict[str, str], list[tuple[str, str]], bool]:
     statuses = {provider.name: "blocked" for provider in providers}
-    if not _external_json_is_bounded(snapshot):
-        return (
-            statuses,
-            [("provider-evidence-unbounded", "provider evidence exceeded closed limits")],
-            False,
-        )
-    if not isinstance(snapshot, dict) or snapshot.get("readback") != "complete":
-        return (
-            statuses,
-            [
-                (
-                    "provider-evidence-readback-incomplete",
-                    "provider evidence does not prove complete review-thread resolution",
-                )
-            ],
-            False,
-        )
-    expected_snapshot_fields = {
-        "readback",
-        "reviews",
-        "issue_comments",
-        "review_comments",
-        "checks",
-        "threads",
-    }
-    if set(snapshot) != expected_snapshot_fields:
-        return (
-            statuses,
-            [("provider-evidence-malformed", "provider evidence snapshot is malformed")],
-            False,
-        )
-    collection_names = ("reviews", "issue_comments", "review_comments", "checks")
-    if any(not isinstance(snapshot.get(name), list) for name in collection_names):
-        return (
-            statuses,
-            [("provider-evidence-malformed", "provider evidence snapshot is malformed")],
-            False,
-        )
-    if any(any(not isinstance(item, dict) for item in snapshot[name]) for name in collection_names):
-        return (
-            statuses,
-            [("provider-evidence-malformed", "provider evidence collection contains a malformed row")],
-            False,
-        )
-    if any(len(snapshot[name]) > 1000 for name in collection_names):
-        return (
-            statuses,
-            [("provider-evidence-unbounded", "provider evidence exceeded closed limits")],
-            False,
-        )
-    threads_connection = snapshot["threads"]
-    if (
-        not isinstance(threads_connection, dict)
-        or set(threads_connection) != {"nodes", "pageInfo"}
-        or not isinstance(threads_connection["nodes"], list)
-        or len(threads_connection["nodes"]) > 1000
-    ):
-        return (
-            statuses,
-            [("provider-evidence-malformed", "reviewThreads connection is malformed")],
-            False,
-        )
-    threads_page_info = threads_connection["pageInfo"]
-    if (
-        not isinstance(threads_page_info, dict)
-        or set(threads_page_info) != {"hasNextPage", "endCursor"}
-        or not isinstance(threads_page_info["hasNextPage"], bool)
-        or (threads_page_info["endCursor"] is not None and not isinstance(threads_page_info["endCursor"], str))
-    ):
-        return (
-            statuses,
-            [("provider-evidence-malformed", "reviewThreads pageInfo is malformed")],
-            False,
-        )
-    if threads_page_info["hasNextPage"]:
-        return (
-            statuses,
-            [
-                (
-                    "provider-evidence-readback-incomplete",
-                    "reviewThreads collection was paginated",
-                )
-            ],
-            False,
-        )
-    threads = threads_connection["nodes"]
-    # GraphQL Bot.login can omit the REST suffix. Accept both forms only
-    # when blocking unresolved threads, never as positive review evidence.
-    provider_logins = {
-        login.casefold() for provider in providers for login in (provider.login, provider.login.removesuffix("[bot]"))
-    }
-    for thread in threads:
-        if (
-            not isinstance(thread, dict)
-            or set(thread) != {"isResolved", "comments"}
-            or not isinstance(thread["isResolved"], bool)
-        ):
-            return (
-                statuses,
-                [("provider-evidence-malformed", "review thread is malformed")],
-                False,
-            )
-        comments = thread["comments"]
-        if (
-            not isinstance(comments, dict)
-            or set(comments) != {"nodes", "pageInfo"}
-            or not isinstance(comments["nodes"], list)
-            or len(comments["nodes"]) > 1000
-        ):
-            return (
-                statuses,
-                [
-                    (
-                        "provider-evidence-malformed",
-                        "review-thread comments are not a closed collection",
-                    )
-                ],
-                False,
-            )
-        page_info = comments["pageInfo"]
-        if (
-            not isinstance(page_info, dict)
-            or set(page_info) != {"hasNextPage", "endCursor"}
-            or not isinstance(page_info["hasNextPage"], bool)
-            or (page_info["endCursor"] is not None and not isinstance(page_info["endCursor"], str))
-        ):
-            return (
-                statuses,
-                [
-                    (
-                        "provider-evidence-malformed",
-                        "review-thread pageInfo is not closed",
-                    )
-                ],
-                False,
-            )
-        if page_info["hasNextPage"]:
-            return (
-                statuses,
-                [
-                    (
-                        "provider-evidence-readback-incomplete",
-                        "review-thread comments were paginated",
-                    )
-                ],
-                False,
-            )
-        nodes = comments["nodes"]
-        if any(
-            not isinstance(node, dict)
-            or set(node) != {"author"}
-            or not isinstance(node["author"], dict)
-            or set(node["author"]) != {"login"}
-            or not isinstance(node["author"]["login"], str)
-            or not node["author"]["login"]
-            for node in nodes
-        ):
-            return (
-                statuses,
-                [
-                    (
-                        "provider-evidence-malformed",
-                        "review-thread comment identity is malformed",
-                    )
-                ],
-                False,
-            )
-        if thread["isResolved"] is False and any(
-            node["author"]["login"].casefold() in provider_logins for node in nodes
-        ):
-            return (
-                statuses,
-                [
-                    (
-                        "unresolved-review-threads",
-                        "a CodeRabbit or Codex review thread remains unresolved",
-                    )
-                ],
-                False,
-            )
-
-    blockers: list[tuple[str, str]] = []
-    pending = False
-    all_comments = [*snapshot["issue_comments"], *snapshot["review_comments"]]
+    error = _provider_snapshot_error(snapshot) or _provider_threads_error(snapshot["threads"], providers)
+    if error:
+        return statuses, [error], False
+    blockers: list[_ReviewBlocker] = []
     for provider in providers:
-        provider_reviews = [
-            item
-            for item in snapshot["reviews"]
-            if isinstance(item, dict)
-            and isinstance(item.get("user"), dict)
-            and item["user"].get("login") == provider.login
-        ]
-        provider_deliveries = [
-            item
-            for item in all_comments
-            if isinstance(item, dict)
-            and isinstance(item.get("user"), dict)
-            and item["user"].get("login") == provider.login
-        ]
-        provider_checks = [
-            item
-            for item in snapshot["checks"]
-            if provider.check_name is not None and item.get("name") == provider.check_name
-        ]
-        latest_review, review_ordering_invalid = _latest_provider_item(provider_reviews, "submitted_at")
-        latest_delivery, delivery_ordering_invalid = _latest_provider_item(provider_deliveries, "updated_at")
-        # Only a provider-owned check may stop the wait before a review
-        # and delivery exist. Validate all same-name rows before selecting by PR.
-        if latest_review is None or latest_delivery is None:
-            provider_checks = [
-                item
-                for item in provider_checks
-                if _same_positive_id(
-                    _check_pull_request_number(item, provider, head_sha=head_sha, repository_id=repository_id), number
-                )
-            ]
-        # A completion without its own valid timestamp cannot be ordered
-        # using its start time. Reject ambiguous history before selecting a row.
-        if any(not _check_interval_valid(item) for item in provider_checks):
-            blockers.append(("provider-evidence-malformed", f"{provider.name} check interval is invalid"))
-            continue
-        check_rows = [
-            {
-                **item,
-                "ordering_at": item.get("completed_at") or item.get("started_at"),
-            }
-            for item in provider_checks
-        ]
-        ordered_checks = _ordered_provider_items(check_rows, "ordering_at")
-        if review_ordering_invalid or delivery_ordering_invalid or ordered_checks is None:
-            statuses[provider.name] = "blocked"
-            blockers.append(
-                (
-                    "provider-evidence-malformed",
-                    f"{provider.name} evidence has invalid or duplicate ordering identity",
-                )
-            )
-            continue
-        latest_check = _select_pull_request_check(
-            ordered_checks, provider, number=number, repository_id=repository_id, head_sha=head_sha
+        status, error = _provider_decision(
+            snapshot, provider, head_sha=head_sha, number=number, repository_id=repository_id
         )
-        if ordered_checks and latest_check is None:
-            blockers.append((f"{provider.name}-evidence-invalid", f"{provider.name} check identity is invalid"))
-            continue
-        if latest_check is not None:
-            native_output = latest_check.get("output")
-            if (
-                not isinstance(native_output, dict)
-                or not {"title", "summary", "text"} <= set(native_output)
-                or any(
-                    value is not None and (not isinstance(value, str) or len(value) > MAX_EXTERNAL_STRING_CHARS)
-                    for value in (native_output.get("title"), native_output.get("summary"), native_output.get("text"))
-                )
-            ):
-                statuses[provider.name] = "blocked"
-                blockers.append(
-                    (
-                        "provider-evidence-malformed",
-                        f"{provider.name} native check output is malformed",
-                    )
-                )
-                continue
-            check_text = [native_output[field] or "" for field in ("title", "summary", "text")]
-            failure = _provider_failure(provider, check_text)
-            if failure:
-                blockers.append(failure)
-                continue
-            if latest_check.get("status") == "completed" and latest_check.get("conclusion") != "success":
-                blockers.append(
-                    (f"{provider.name}-evidence-invalid", f"{provider.name} check completed without success")
-                )
-                continue
-        if (
-            latest_review is None
-            or latest_delivery is None
-            or (provider.check_name is not None and latest_check is None)
-            or (
-                latest_check is not None
-                and latest_check.get("status") in ("queued", "pending", "waiting", "requested", "in_progress")
-                and latest_check.get("conclusion") is None
-                and latest_check.get("completed_at") is None
-            )
-        ):
-            statuses[provider.name] = "pending"
-            blockers.append(
-                (
-                    f"{provider.name}-evidence-pending",
-                    f"{provider.name} exact-head native review, App delivery, or required check is pending",
-                )
-            )
-            pending = True
-            continue
-        review_body = latest_review.get("body")
-        delivery_body = latest_delivery.get("body")
-        if (
-            not isinstance(review_body, str)
-            or len(review_body) > MAX_EXTERNAL_STRING_CHARS
-            or not isinstance(delivery_body, str)
-            or len(delivery_body) > MAX_EXTERNAL_STRING_CHARS
-        ):
-            statuses[provider.name] = "blocked"
-            blockers.append(
-                (
-                    "provider-evidence-malformed",
-                    f"{provider.name} review or App-delivery body is malformed or unbounded",
-                )
-            )
-            continue
-        failure = _provider_failure(provider, [review_body, delivery_body])
-        if failure:
-            blockers.append(failure)
-            continue
-        if provider.name == "coderabbit" and (
-            not review_body.strip() or not all(_clear_body_review(row, head_sha) for row in provider_reviews)
-        ):
-            blockers.append(
-                ("coderabbit-evidence-invalid", "CodeRabbit review is empty or contains unresolved body findings")
-            )
-            continue
-        app = latest_delivery.get("performed_via_github_app")
-        review_time = _parse_provider_timestamp(latest_review.get("submitted_at"))
-        delivery_time = _parse_provider_timestamp(latest_delivery.get("updated_at"))
-        explicit_result_valid = provider.name != "codex" or (
-            isinstance(review_body, str) and review_body.strip() == "PASS"
-        )
-        review_valid = (
-            latest_review.get("commit_id") == head_sha
-            and latest_review.get("state")
-            in {
-                "COMMENTED",
-                "APPROVED",
-            }
-            and isinstance(review_body, str)
-            and len(review_body) <= MAX_EXTERNAL_STRING_CHARS
-            and explicit_result_valid
-        )
-        delivery_valid = (
-            isinstance(app, dict)
-            and type(app.get("id")) is int
-            and app["id"] == provider.app_id
-            and app.get("slug") == provider.app_slug
-            and isinstance(delivery_body, str)
-            and len(delivery_body) <= MAX_EXTERNAL_STRING_CHARS
-            and review_time is not None
-            and delivery_time is not None
-            and delivery_time >= review_time
-        )
-        check_valid = provider.check_name is None or (
-            latest_check is not None
-            and latest_check.get("status") == "completed"
-            and latest_check.get("conclusion") == "success"
-        )
-        if not review_valid or not delivery_valid or not check_valid:
-            statuses[provider.name] = "blocked"
-            blockers.append(
-                (
-                    f"{provider.name}-evidence-invalid",
-                    (
-                        f"{provider.name} did not provide a current native review, "
-                        "App-owned delivery, and successful provider check"
-                    ),
-                )
-            )
-            continue
-        statuses[provider.name] = "passed"
+        statuses[provider.name] = status
+        if error:
+            blockers.append(error)
     # A missing second provider must never turn a hard failure into more polling.
-    return statuses, blockers, pending and "blocked" not in statuses.values()
+    return statuses, blockers, "pending" in statuses.values() and "blocked" not in statuses.values()
 
 
 def _set_blockers(

@@ -597,7 +597,7 @@ def _current_review(latest: Mapping[str, Any], reviews: list[Mapping[str, Any]],
     body = latest.get("body")
     if not isinstance(body, str) or len(body) > 200_000 or not body.strip():
         return False
-    if latest.get("commit_id") != head_sha or latest.get("state") not in {"APPROVED", "COMMENTED"}:
+    if latest.get("commit_id") != head_sha or latest.get("state") not in ("APPROVED", "COMMENTED"):
         return False
     if provider == "codex":
         return body.strip() == "PASS"
