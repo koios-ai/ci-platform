@@ -1307,14 +1307,19 @@ def test_separate_check_still_requires_trusted_identity_and_unique_history(
 
 def test_separate_check_cannot_replace_the_latest_current_failure() -> None:
     snapshot = _association_snapshot([[_association()], [_association()]])
+    current = snapshot["checks"][1]
+    current["started_at"] = "2026-07-27T10:21:00Z"
     later = dict(
-        copy.deepcopy(snapshot["checks"][1]),
+        copy.deepcopy(current),
         id=101,
+        started_at="2026-07-27T10:31:00Z",
         completed_at="2026-07-27T10:40:00Z",
         pull_requests=[_association(number=43)],
     )
-    snapshot["checks"][1]["conclusion"] = "failure"
     snapshot["checks"].insert(0, later)
+    # First prove the distinct attempts are valid and select the current PR.
+    _assert_check_selection(snapshot, True)
+    current["conclusion"] = "failure"
     _assert_check_selection(snapshot, False)
 
 
