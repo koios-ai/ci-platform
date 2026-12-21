@@ -336,7 +336,11 @@ def test_coderabbit_configuration_is_closed_label_only_and_nonwriting() -> None:
         "inheritance": False,
         "reviews": {
             "profile": "assertive",
-            "request_changes_workflow": True,
+            "auto_approvals": {
+                "enabled": False,
+                "allow_author_approval": False,
+                "approve_on_skipped_review": False,
+            },
             "review_status": True,
             "review_progress": True,
             "fail_commit_status": True,
@@ -368,6 +372,7 @@ def test_coderabbit_configuration_is_closed_label_only_and_nonwriting() -> None:
             },
         },
     }
+    assert all(value is False for value in config["reviews"]["auto_approvals"].values())
 
 
 def test_legacy_required_workflow_is_not_a_v1_ruleset_candidate() -> None:
