@@ -3096,28 +3096,33 @@ def _check_interval_valid(check: dict[str, Any]) -> bool:
     )
 
 
+def _same_positive_id(observed: Any, expected: int) -> bool:
+    """JSON booleans and numeric strings are not repository or pull request IDs."""
+    return type(observed) is int and type(expected) is int and expected > 0 and observed == expected
+
+
+def _check_branch_in_repository(branch: Any, repository_id: int, *, head_sha: str | None = None) -> bool:
+    if not isinstance(branch, Mapping):
+        return False
+    if head_sha is not None and branch.get("sha") != head_sha:
+        return False
+    repo = branch.get("repo")
+    return isinstance(repo, Mapping) and _same_positive_id(repo.get("id"), repository_id)
+
+
 def _check_matches_pull_request(check: Mapping[str, Any], *, number: int, repository_id: int, head_sha: str) -> bool:
     """Require one current association for a same-repository native check."""
     if not isinstance(head_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
         return False
     refs = check.get("pull_requests")
-    if not isinstance(refs, list) or len(refs) != 1 or not isinstance(refs[0], Mapping):
+    if not isinstance(refs, list) or len(refs) != 1:
         return False
     ref = refs[0]
-    if type(number) is not int or number <= 0 or type(ref.get("number")) is not int or ref["number"] != number:
+    if not isinstance(ref, Mapping) or not _same_positive_id(ref.get("number"), number):
         return False
-    if type(repository_id) is not int or repository_id <= 0:
-        return False
-    for side in ("base", "head"):
-        branch = ref.get(side)
-        if not isinstance(branch, Mapping):
-            return False
-        repo = branch.get("repo")
-        if not isinstance(repo, Mapping) or type(repo.get("id")) is not int or repo["id"] != repository_id:
-            return False
-        if side == "head" and branch.get("sha") != head_sha:
-            return False
-    return True
+    return _check_branch_in_repository(ref.get("base"), repository_id) and _check_branch_in_repository(
+        ref.get("head"), repository_id, head_sha=head_sha
+    )
 
 
 def _owned_provider_check(

@@ -1198,25 +1198,49 @@ def test_coderabbit_formal_findings_in_both_evaluators(
         assert [code for code, _ in blockers] == ["coderabbit-evidence-invalid"]
 
 
+def _association(
+    *, number: int | str = 42, head_sha: str = HEAD, base_id: int = 123, head_id: int | None = 123
+) -> dict[str, Any]:
+    return {
+        "number": number,
+        "base": {"repo": {"id": base_id}},
+        "head": {"repo": None if head_id is None else {"id": head_id}, "sha": head_sha},
+    }
+
+
+def _association_snapshot(attempts: list[list[Any] | None]) -> dict[str, Any]:
+    snapshot = provider_snapshot()
+    check = snapshot["checks"][0]
+    if attempts[0] is None:
+        del check["pull_requests"]
+    else:
+        check["pull_requests"] = attempts[0]
+    if len(attempts) == 2:
+        snapshot["checks"].append(
+            dict(copy.deepcopy(check), id=99, completed_at="2026-07-27T10:30:00Z", pull_requests=attempts[1])
+        )
+    return snapshot
+
+
 @pytest.mark.parametrize(
-    ("case", "allowed"),
+    ("attempts", "allowed"),
     [
-        ("current", True),
-        ("missing", False),
-        ("empty", False),
-        ("wrong-pr", False),
-        ("two-prs", False),
-        ("repeated", False),
-        ("head-moved", False),
-        ("another-base-repository", False),
-        ("another-head-repository", False),
-        ("no-head-repository", False),
-        ("non-numeric", False),
-        ("malformed", False),
-        ("later-unbound", False),
+        pytest.param([[_association()]], True, id="current"),
+        pytest.param([None], False, id="missing"),
+        pytest.param([[]], False, id="empty"),
+        pytest.param([[_association(number=43)]], False, id="wrong-pr"),
+        pytest.param([[_association(), _association(number=43)]], False, id="two-prs"),
+        pytest.param([[_association(), _association()]], False, id="repeated"),
+        pytest.param([[_association(head_sha=NEW_HEAD)]], False, id="head-moved"),
+        pytest.param([[_association(base_id=124)]], False, id="another-base-repository"),
+        pytest.param([[_association(head_id=124)]], False, id="another-head-repository"),
+        pytest.param([[_association(head_id=None)]], False, id="no-head-repository"),
+        pytest.param([[_association(number="42")]], False, id="non-numeric"),
+        pytest.param([[None]], False, id="malformed"),
+        pytest.param([[_association()], []], False, id="later-unbound"),
     ],
 )
-def test_native_check_requires_one_current_pull_request(case: str, allowed: bool) -> None:
+def test_native_check_requires_one_current_pull_request(attempts: list[list[Any] | None], allowed: bool) -> None:
     """The controller and consumer must agree on the live check association."""
     platform = load_module("koios_ci_association")
     path = ROOT / "templates/consumer/.github/ci/evaluate_ai_provider.py"
@@ -1224,37 +1248,7 @@ def test_native_check_requires_one_current_pull_request(case: str, allowed: bool
     assert spec and spec.loader
     consumer = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(consumer)
-    snapshot = provider_snapshot()
-    check = snapshot["checks"][0]
-    ref = check["pull_requests"][0]
-    if case == "missing":
-        del check["pull_requests"]
-    elif case == "empty":
-        check["pull_requests"] = []
-    elif case == "wrong-pr":
-        ref["number"] = 43
-    elif case == "two-prs":
-        check["pull_requests"].append({**copy.deepcopy(ref), "number": 43})
-    elif case == "repeated":
-        check["pull_requests"].append(copy.deepcopy(ref))
-    elif case == "head-moved":
-        ref["head"]["sha"] = NEW_HEAD
-    elif case == "another-base-repository":
-        ref["base"]["repo"]["id"] = 124
-    elif case == "another-head-repository":
-        ref["head"]["repo"]["id"] = 124
-    elif case == "no-head-repository":
-        ref["head"]["repo"] = None
-    elif case == "non-numeric":
-        ref["number"] = "42"
-    elif case == "malformed":
-        check["pull_requests"] = [None]
-    elif case == "later-unbound":
-        snapshot["checks"].append(
-            dict(copy.deepcopy(check), id=99, completed_at="2026-07-27T10:30:00Z", pull_requests=[])
-        )
-    else:
-        assert case == "current"
+    snapshot = _association_snapshot(attempts)
 
     statuses, blockers, pending = platform._evaluate_provider_snapshot(
         snapshot, HEAD, platform.DEFAULT_PROVIDERS, number=42, repository_id=123
