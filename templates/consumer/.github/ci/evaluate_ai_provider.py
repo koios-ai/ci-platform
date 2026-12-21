@@ -322,10 +322,11 @@ def review_threads(
 
 
 def _timestamp(value: Any) -> dt.datetime | None:
-    if not isinstance(value, str):
+    if not isinstance(value, str) or not value or len(value) > 64:
         return None
+    normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
     try:
-        parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = dt.datetime.fromisoformat(normalized)
     except ValueError:
         return None
     return parsed if parsed.tzinfo else None
@@ -407,10 +408,10 @@ def failure_markers(*texts: Any) -> list[str]:
     return sorted({marker for marker in FAILURE_MARKERS if marker in combined})
 
 
-def _latest_unique(
+def _ordered_provider_items(
     rows: Sequence[Mapping[str, Any]],
     timestamp_field: str,
-) -> tuple[Mapping[str, Any] | None, bool]:
+) -> list[Mapping[str, Any]] | None:
     identities: set[int] = set()
     ordered: list[tuple[dt.datetime, int, Mapping[str, Any]]] = []
     for row in rows:
@@ -423,11 +424,19 @@ def _latest_unique(
             or row_id in identities
             or timestamp is None
         ):
-            return None, True
+            return None
         identities.add(row_id)
         ordered.append((timestamp, row_id, row))
-    ordered.sort(key=lambda item: (item[0], item[1]))
-    return (ordered[-1][2] if ordered else None), False
+    ordered.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [entry[2] for entry in ordered]
+
+
+def _latest_unique(
+    rows: Sequence[Mapping[str, Any]],
+    timestamp_field: str,
+) -> tuple[Mapping[str, Any] | None, bool]:
+    ordered = _ordered_provider_items(rows, timestamp_field)
+    return (ordered[0] if ordered else None), ordered is None
 
 
 def _text_digest(value: Any) -> str:
@@ -476,19 +485,51 @@ def _check_branch_in_repository(branch: Any, repository_id: int, *, head_sha: st
     return isinstance(repo, Mapping) and _same_positive_id(repo.get("id"), repository_id)
 
 
-def _check_matches_pull_request(check: Mapping[str, Any], *, number: int, repository_id: int, head_sha: str) -> bool:
-    """Require one current association for a same-repository native check."""
+def _check_pull_request_number(
+    check: Mapping[str, Any], identity: ProviderIdentity, *, repository_id: int, head_sha: str
+) -> int | None:
+    """Only a fully authenticated, single association identifies a separate PR."""
     if not isinstance(head_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
-        return False
+        return None
+    if check.get("head_sha") != head_sha or not _provider_app_matches(check.get("app"), identity):
+        return None
     refs = check.get("pull_requests")
-    if not isinstance(refs, list) or len(refs) != 1:
-        return False
+    if not isinstance(refs, list) or len(refs) != 1 or not isinstance(refs[0], Mapping):
+        return None
     ref = refs[0]
-    if not isinstance(ref, Mapping) or not _same_positive_id(ref.get("number"), number):
-        return False
-    return _check_branch_in_repository(ref.get("base"), repository_id) and _check_branch_in_repository(
-        ref.get("head"), repository_id, head_sha=head_sha
-    )
+    number = ref.get("number")
+    if type(number) is not int or number < 1:
+        return None
+    if not _check_branch_in_repository(ref.get("base"), repository_id):
+        return None
+    if not _check_branch_in_repository(ref.get("head"), repository_id, head_sha=head_sha):
+        return None
+    return number
+
+
+def _completed_before(earlier: Mapping[str, Any], later: Mapping[str, Any]) -> bool:
+    completed = _timestamp(earlier.get("completed_at"))
+    started = _timestamp(later.get("started_at"))
+    return completed is not None and started is not None and completed < started
+
+
+def _select_pull_request_check(
+    ordered: list[Mapping[str, Any]], identity: ProviderIdentity, *, number: int, repository_id: int, head_sha: str
+) -> Mapping[str, Any] | None:
+    """Keep the newest attempt for this PR. Uncertain ownership blocks selection."""
+    selected = None
+    for check in ordered:
+        owner = _check_pull_request_number(check, identity, repository_id=repository_id, head_sha=head_sha)
+        if owner is None:
+            return None
+        if not _same_positive_id(owner, number):
+            continue
+        if selected is None:
+            selected = check
+        elif not _completed_before(check, selected):
+            # Completion order alone cannot distinguish overlapping attempts.
+            return None
+    return selected
 
 
 def _latest_delivery(comments: list[Mapping[str, Any]], identity: ProviderIdentity) -> tuple[Mapping[str, Any], bool]:
@@ -501,14 +542,38 @@ def _latest_delivery(comments: list[Mapping[str, Any]], identity: ProviderIdenti
     return latest or {}, invalid
 
 
-def _latest_native_check(checks: list[Mapping[str, Any]], name: str | None) -> tuple[Mapping[str, Any], bool]:
+def _check_interval_valid(check: Mapping[str, Any]) -> bool:
+    started = _timestamp(check.get("started_at"))
+    if started is None:
+        return False
+    if check.get("status") == "completed":
+        completed = _timestamp(check.get("completed_at"))
+        return completed is not None and completed >= started
+    return (
+        check.get("status") in ("queued", "pending", "waiting", "requested", "in_progress")
+        and check.get("completed_at") is None
+        and check.get("conclusion") is None
+    )
+
+
+def _latest_native_check(
+    checks: list[Mapping[str, Any]], identity: ProviderIdentity, *, number: int, repository_id: int, head_sha: str
+) -> tuple[Mapping[str, Any], bool]:
+    name = identity["check_name"]
     rows = [
         {**check, "ordering_at": check.get("completed_at") or check.get("started_at")}
         for check in checks
         if name is not None and check.get("name") == name
     ]
-    latest, invalid = _latest_unique(rows, "ordering_at")
-    return latest or {}, invalid
+    if any(not _check_interval_valid(row) for row in rows):
+        return {}, True
+    ordered = _ordered_provider_items(rows, "ordering_at")
+    if ordered is None:
+        return {}, True
+    latest = _select_pull_request_check(
+        ordered, identity, number=number, repository_id=repository_id, head_sha=head_sha
+    )
+    return latest or {}, False
 
 
 def _valid_check_output(output: Any) -> bool:
@@ -523,7 +588,7 @@ def _valid_check_output(output: Any) -> bool:
 def _provider_app_matches(app: Any, identity: ProviderIdentity) -> bool:
     return (
         isinstance(app, Mapping)
-        and app.get("id") == identity["delivery_app_id"]
+        and _same_positive_id(app.get("id"), identity["delivery_app_id"])
         and app.get("slug") == identity["delivery_app_slug"]
     )
 
@@ -559,11 +624,11 @@ def _current_native_check(
     if identity["check_name"] is None:
         return True
     return (
-        check.get("head_sha") == head_sha
-        and _check_matches_pull_request(check, number=number, repository_id=repository_id, head_sha=head_sha)
+        _same_positive_id(
+            _check_pull_request_number(check, identity, repository_id=repository_id, head_sha=head_sha), number
+        )
         and check.get("status") == "completed"
         and check.get("conclusion") == "success"
-        and _provider_app_matches(check.get("app"), identity)
     )
 
 
@@ -585,7 +650,9 @@ def evaluate_provider(
     bot_reviews = [review for review in reviews if _login(review) == login]
     latest, review_invalid = _latest_unique(bot_reviews, "submitted_at")
     delivery, delivery_invalid = _latest_delivery([*issue_comments, *review_comments], identity)
-    native_latest, check_invalid = _latest_native_check(checks, identity["check_name"])
+    native_latest, check_invalid = _latest_native_check(
+        checks, identity, number=number, repository_id=repository_id, head_sha=head_sha
+    )
     latest = latest or {}
     output = native_latest.get("output")
     malformed = any(

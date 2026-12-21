@@ -1238,22 +1238,34 @@ def _association_snapshot(attempts: list[list[Any] | None]) -> dict[str, Any]:
         pytest.param([[_association(number="42")]], False, id="non-numeric"),
         pytest.param([[None]], False, id="malformed"),
         pytest.param([[_association()], []], False, id="later-unbound"),
+        pytest.param([[], [_association()]], False, id="earlier-unbound"),
+        pytest.param([[_association()], [_association(number=43)]], True, id="later-separate-pr"),
+        pytest.param([[_association(number=43)], [_association()]], True, id="earlier-separate-pr"),
+        pytest.param([[_association()], [_association(number=0)]], False, id="invalid-other-number"),
+        pytest.param([[_association()], [_association(number=True)]], False, id="boolean-other-number"),
+        pytest.param([[_association()], [_association(number=43, head_id=124)]], False, id="other-head-repo"),
+        pytest.param([[_association()], [_association(number=43, base_id=124)]], False, id="other-base-repo"),
+        pytest.param([[_association()], [_association(number=43, head_sha=NEW_HEAD)]], False, id="other-head-sha"),
+        pytest.param([[_association()], [_association(number=43), _association()]], False, id="mixed-ownership"),
     ],
 )
 def test_native_check_requires_one_current_pull_request(attempts: list[list[Any] | None], allowed: bool) -> None:
     """The controller and consumer must agree on the live check association."""
+    snapshot = _association_snapshot(attempts)
+    _assert_check_selection(snapshot, allowed)
+
+
+def _assert_check_selection(snapshot: dict[str, Any], allowed: bool, *, malformed: bool = False) -> None:
     platform = load_module("koios_ci_association")
     path = ROOT / "templates/consumer/.github/ci/evaluate_ai_provider.py"
     spec = importlib.util.spec_from_file_location("consumer_association", path)
     assert spec and spec.loader
     consumer = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(consumer)
-    snapshot = _association_snapshot(attempts)
-
     statuses, blockers, pending = platform._evaluate_provider_snapshot(
         snapshot, HEAD, platform.DEFAULT_PROVIDERS, number=42, repository_id=123
     )
-    passed, _, _ = consumer.evaluate_provider(
+    passed, details, _ = consumer.evaluate_provider(
         "coderabbit",
         number=42,
         repository_id=123,
@@ -1267,7 +1279,83 @@ def test_native_check_requires_one_current_pull_request(attempts: list[list[Any]
     assert (statuses["coderabbit"] == "passed", passed) == (allowed, allowed)
     assert statuses["codex"] == "passed"
     assert not pending
-    assert [code for code, _ in blockers] == ([] if allowed else ["coderabbit-evidence-invalid"])
+    expected = "provider-evidence-malformed" if malformed else "coderabbit-evidence-invalid"
+    assert [code for code, _ in blockers] == ([] if allowed else [expected])
+    if allowed:
+        current = [item for item in snapshot["checks"] if item["pull_requests"][0]["number"] == 42]
+        assert details["native_check_id"] == current[-1]["id"]
+
+
+@pytest.mark.parametrize(
+    ("updates", "allowed", "malformed"),
+    [
+        ({"conclusion": "failure"}, True, False),
+        ({"app": {"id": 347564, "slug": "other"}}, False, False),
+        ({"app": {"id": 347564.0, "slug": "coderabbitai"}}, False, False),
+        ({"head_sha": NEW_HEAD}, False, False),
+        ({"id": 31}, False, True),
+        ({"completed_at": "bad-time"}, False, True),
+    ],
+)
+def test_separate_check_still_requires_trusted_identity_and_unique_history(
+    updates: dict[str, Any], allowed: bool, malformed: bool
+) -> None:
+    snapshot = _association_snapshot([[_association()], [_association(number=43)]])
+    snapshot["checks"][1].update(updates)
+    _assert_check_selection(snapshot, allowed, malformed=malformed)
+
+
+def test_separate_check_cannot_replace_the_latest_current_failure() -> None:
+    snapshot = _association_snapshot([[_association()], [_association()]])
+    later = dict(
+        copy.deepcopy(snapshot["checks"][1]),
+        id=101,
+        completed_at="2026-07-27T10:40:00Z",
+        pull_requests=[_association(number=43)],
+    )
+    snapshot["checks"][1]["conclusion"] = "failure"
+    snapshot["checks"].insert(0, later)
+    _assert_check_selection(snapshot, False)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("completed_at", None),
+        ("completed_at", "2026-07-27T09:59:59Z"),
+        ("started_at", "unparseable"),
+        ("started_at", "2026-07-27T10:00:00"),
+        ("status", []),
+    ],
+)
+def test_both_readers_require_a_valid_check_interval(field: str, value: Any) -> None:
+    snapshot = provider_snapshot()
+    snapshot["checks"][0][field] = value
+    _assert_check_selection(snapshot, False, malformed=True)
+
+
+@pytest.mark.parametrize(
+    ("state", "conclusion", "end"),
+    [
+        ("in_progress", None, None),
+        ("completed", "failure", "2026-07-27T10:14:00Z"),
+        ("completed", "success", "2026-07-27T10:30:00Z"),
+    ],
+)
+def test_late_completion_cannot_mask_an_overlapping_retry(state: str, conclusion: str | None, end: str | None) -> None:
+    snapshot = _association_snapshot([[_association()], [_association()]])
+    snapshot["checks"][1].update(
+        started_at="2026-07-27T10:11:00Z", status=state, conclusion=conclusion, completed_at=end
+    )
+    _assert_check_selection(snapshot, False)
+
+
+@pytest.mark.parametrize(("start", "allowed"), [("2026-07-27T10:20:00Z", False), ("2026-07-27T10:21:00Z", True)])
+def test_later_success_requires_a_distinct_attempt(start: str, allowed: bool) -> None:
+    snapshot = _association_snapshot([[_association()], [_association()]])
+    snapshot["checks"][0]["conclusion"] = "failure"
+    snapshot["checks"][1]["started_at"] = start
+    _assert_check_selection(snapshot, allowed)
 
 
 def test_newer_stale_provider_review_never_mints_pass(tmp_path: Path) -> None:

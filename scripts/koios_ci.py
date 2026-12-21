@@ -3056,14 +3056,12 @@ def _parse_provider_timestamp(value: Any) -> datetime | None:
     return parsed
 
 
-def _latest_provider_item(
+def _ordered_provider_items(
     items: list[dict[str, Any]],
     timestamp_key: str,
-) -> tuple[dict[str, Any] | None, bool]:
-    """Select a provider row only from unique positive IDs and aware timestamps."""
+) -> list[dict[str, Any]] | None:
+    """Order the full history before considering pull request ownership."""
 
-    if not items:
-        return None, False
     ordered: list[tuple[datetime, int, dict[str, Any]]] = []
     seen_ids: set[int] = set()
     for item in items:
@@ -3076,10 +3074,19 @@ def _latest_provider_item(
             or item_id in seen_ids
             or timestamp is None
         ):
-            return None, True
+            return None
         seen_ids.add(item_id)
         ordered.append((timestamp, item_id, item))
-    return max(ordered, key=lambda candidate: (candidate[0], candidate[1]))[2], False
+    ordered.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [entry[2] for entry in ordered]
+
+
+def _latest_provider_item(
+    items: list[dict[str, Any]],
+    timestamp_key: str,
+) -> tuple[dict[str, Any] | None, bool]:
+    ordered = _ordered_provider_items(items, timestamp_key)
+    return (ordered[0] if ordered else None), ordered is None
 
 
 def _check_interval_valid(check: dict[str, Any]) -> bool:
@@ -3110,33 +3117,59 @@ def _check_branch_in_repository(branch: Any, repository_id: int, *, head_sha: st
     return isinstance(repo, Mapping) and _same_positive_id(repo.get("id"), repository_id)
 
 
-def _check_matches_pull_request(check: Mapping[str, Any], *, number: int, repository_id: int, head_sha: str) -> bool:
-    """Require one current association for a same-repository native check."""
-    if not isinstance(head_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
-        return False
-    refs = check.get("pull_requests")
-    if not isinstance(refs, list) or len(refs) != 1:
-        return False
-    ref = refs[0]
-    if not isinstance(ref, Mapping) or not _same_positive_id(ref.get("number"), number):
-        return False
-    return _check_branch_in_repository(ref.get("base"), repository_id) and _check_branch_in_repository(
-        ref.get("head"), repository_id, head_sha=head_sha
-    )
-
-
-def _owned_provider_check(
-    check: dict[str, Any], provider: ProviderIdentity, head_sha: str, *, number: int, repository_id: int
-) -> bool:
-    app = check.get("app")
+def _provider_app_matches(app: Any, identity: ProviderIdentity) -> bool:
     return (
-        check.get("head_sha") == head_sha
-        and _check_matches_pull_request(check, number=number, repository_id=repository_id, head_sha=head_sha)
-        and isinstance(app, dict)
-        and type(app.get("id")) is int
-        and app["id"] == provider.app_id
-        and app.get("slug") == provider.app_slug
+        isinstance(app, Mapping)
+        and _same_positive_id(app.get("id"), identity.app_id)
+        and app.get("slug") == identity.app_slug
     )
+
+
+def _check_pull_request_number(
+    check: Mapping[str, Any], identity: ProviderIdentity, *, repository_id: int, head_sha: str
+) -> int | None:
+    """Only a fully authenticated, single association identifies a separate PR."""
+    if not isinstance(head_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+        return None
+    if check.get("head_sha") != head_sha or not _provider_app_matches(check.get("app"), identity):
+        return None
+    refs = check.get("pull_requests")
+    if not isinstance(refs, list) or len(refs) != 1 or not isinstance(refs[0], Mapping):
+        return None
+    ref = refs[0]
+    number = ref.get("number")
+    if type(number) is not int or number < 1:
+        return None
+    if not _check_branch_in_repository(ref.get("base"), repository_id):
+        return None
+    if not _check_branch_in_repository(ref.get("head"), repository_id, head_sha=head_sha):
+        return None
+    return number
+
+
+def _completed_before(earlier: Mapping[str, Any], later: Mapping[str, Any]) -> bool:
+    completed = _parse_provider_timestamp(earlier.get("completed_at"))
+    started = _parse_provider_timestamp(later.get("started_at"))
+    return completed is not None and started is not None and completed < started
+
+
+def _select_pull_request_check(
+    ordered: list[dict[str, Any]], identity: ProviderIdentity, *, number: int, repository_id: int, head_sha: str
+) -> dict[str, Any] | None:
+    """Keep the newest attempt for this PR. Uncertain ownership blocks selection."""
+    selected = None
+    for check in ordered:
+        owner = _check_pull_request_number(check, identity, repository_id=repository_id, head_sha=head_sha)
+        if owner is None:
+            return None
+        if not _same_positive_id(owner, number):
+            continue
+        if selected is None:
+            selected = check
+        elif not _completed_before(check, selected):
+            # Completion order alone cannot distinguish overlapping attempts.
+            return None
+    return selected
 
 
 def _provider_failure(provider: ProviderIdentity, evidence: list[str]) -> tuple[str, str] | None:
@@ -3437,12 +3470,14 @@ def _evaluate_provider_snapshot(
         latest_review, review_ordering_invalid = _latest_provider_item(provider_reviews, "submitted_at")
         latest_delivery, delivery_ordering_invalid = _latest_provider_item(provider_deliveries, "updated_at")
         # Only a provider-owned check may stop the wait before a review
-        # and delivery exist. Retain all same-name rows for the final verdict.
+        # and delivery exist. Validate all same-name rows before selecting by PR.
         if latest_review is None or latest_delivery is None:
             provider_checks = [
                 item
                 for item in provider_checks
-                if _owned_provider_check(item, provider, head_sha, number=number, repository_id=repository_id)
+                if _same_positive_id(
+                    _check_pull_request_number(item, provider, head_sha=head_sha, repository_id=repository_id), number
+                )
             ]
         # A completion without its own valid timestamp cannot be ordered
         # using its start time. Reject ambiguous history before selecting a row.
@@ -3456,8 +3491,8 @@ def _evaluate_provider_snapshot(
             }
             for item in provider_checks
         ]
-        latest_check, check_ordering_invalid = _latest_provider_item(check_rows, "ordering_at")
-        if review_ordering_invalid or delivery_ordering_invalid or check_ordering_invalid:
+        ordered_checks = _ordered_provider_items(check_rows, "ordering_at")
+        if review_ordering_invalid or delivery_ordering_invalid or ordered_checks is None:
             statuses[provider.name] = "blocked"
             blockers.append(
                 (
@@ -3465,6 +3500,12 @@ def _evaluate_provider_snapshot(
                     f"{provider.name} evidence has invalid or duplicate ordering identity",
                 )
             )
+            continue
+        latest_check = _select_pull_request_check(
+            ordered_checks, provider, number=number, repository_id=repository_id, head_sha=head_sha
+        )
+        if ordered_checks and latest_check is None:
+            blockers.append((f"{provider.name}-evidence-invalid", f"{provider.name} check identity is invalid"))
             continue
         if latest_check is not None:
             native_output = latest_check.get("output")
@@ -3483,9 +3524,6 @@ def _evaluate_provider_snapshot(
                         f"{provider.name} native check output is malformed",
                     )
                 )
-                continue
-            if not _owned_provider_check(latest_check, provider, head_sha, number=number, repository_id=repository_id):
-                blockers.append((f"{provider.name}-evidence-invalid", f"{provider.name} check identity is invalid"))
                 continue
             check_text = [native_output[field] or "" for field in ("title", "summary", "text")]
             failure = _provider_failure(provider, check_text)
