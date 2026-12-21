@@ -624,7 +624,9 @@ finishes. A newer attempt of the selected run blocks even if it created no
 jobs. This remains a hard no-cutover blocker until hosted API fixtures prove
 the inventory is complete. After a successful subject and its job checks,
 the finalizer reads the inventory even when the trust gate is disabled.
-An unavailable, inconsistent or superseded inventory produces its specific
+On resume with labels already applied and trust withdrawn, it skips the
+diagnostic read and immediately enters rollback. An unavailable, inconsistent
+or superseded inventory produces its specific
 blocker. A matching read still stops at `latest-run-inventory-unverified`
 until independent verification. No read can enable that gate.
 

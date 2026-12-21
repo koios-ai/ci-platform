@@ -2604,6 +2604,29 @@ def test_resume_hard_blocker_rolls_back_labels_from_pending_attempt(
     assert set(api.removed_labels) == {"ci-final", "ai-review-ready"}
 
 
+def test_withdrawn_inventory_trust_revokes_labels_before_any_diagnostic_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = load_module("koios_ci_withdrawn_inventory")
+    snapshot = provider_snapshot()
+    snapshot["reviews"] = [item for item in snapshot["reviews"] if item["user"]["login"] != "coderabbitai[bot]"]
+    snapshot["issue_comments"] = []
+    api = FakeAPI(snapshot=snapshot)
+    pending = make_finalizer(module, tmp_path, api).finalize(REPOSITORY, 42, timeout_seconds=0)
+    assert pending["phase"] == "awaiting-providers"
+    assert api.live_labels == {"ci-final", "ai-review-ready"}
+
+    def unexpected_read(*args: Any) -> None:
+        pytest.fail("diagnostics delayed label cleanup")
+
+    monkeypatch.setattr(api, "list_same_head_run_inventory", unexpected_read)
+    finalizer = make_finalizer(module, tmp_path, api, latest_run_inventory_verified=False)
+    blocked = finalizer.resume(REPOSITORY, 42, HEAD)
+    assert blocker_codes(blocked) == {"latest-run-inventory-unverified"}
+    assert not blocked["complete"] and not api.live_labels
+    assert set(api.removed_labels) == {"ci-final", "ai-review-ready"}
+
+
 def test_rollback_refuses_repository_identity_drift(tmp_path: Path) -> None:
     """Rollback must not remove labels from a repository recreated at the path."""
     module = load_module("koios_ci_rollback_repository_drift")

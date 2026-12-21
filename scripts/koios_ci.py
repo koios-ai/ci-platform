@@ -1381,16 +1381,18 @@ class Finalizer:
             state["phase"] = "deterministic-blocked"
             return self._finish(state, persist=not state["dry_run"])
 
-        # Observe the real inventory even in a non-authoritative canary. A
-        # consistent read is necessary but never enables the trust gate.
-        inventory_blocker = self._run_inventory_blocker(state, selected, jobs_payload["total_count"])
-        if inventory_blocker:
-            return self._block(state, *inventory_blocker)
+        # A diagnostic read must never delay revocation on resume. When
+        # trust is withdrawn, let _finish roll back applied labels first.
+        applied = any(state["labels"][label] == "applied" for label in FINAL_LABELS)
+        if self.config.latest_run_inventory_verified or not applied:
+            inventory_blocker = self._run_inventory_blocker(state, selected, jobs_payload["total_count"])
+            if inventory_blocker:
+                return self._block(state, *inventory_blocker)
         if not self.config.latest_run_inventory_verified:
             return self._block(
                 state,
                 "latest-run-inventory-unverified",
-                ("the current inventory matches, but its completeness has not been independently verified"),
+                "inventory completeness has not been independently verified",
             )
 
         if not self.config.external_singleflight_verified:
