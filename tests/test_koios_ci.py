@@ -93,6 +93,13 @@ def provider_snapshot(
                     "id": 30 + offset,
                     "name": "CodeRabbit",
                     "head_sha": head_sha,
+                    "pull_requests": [
+                        {
+                            "number": 42,
+                            "base": {"repo": {"id": 123}},
+                            "head": {"repo": {"id": 123}, "sha": head_sha},
+                        }
+                    ],
                     "status": "completed",
                     "conclusion": "success",
                     "app": {"id": app_id, "slug": app_slug},
@@ -1170,9 +1177,13 @@ def test_coderabbit_formal_findings_in_both_evaluators(
     snapshot["reviews"].append(
         dict(first, id=52, user={"login": "other"}, body="### Architecture review (1)\n> ### Outside the diff (1)")
     )
-    statuses, blockers, pending = platform._evaluate_provider_snapshot(snapshot, HEAD, platform.DEFAULT_PROVIDERS)
+    statuses, blockers, pending = platform._evaluate_provider_snapshot(
+        snapshot, HEAD, platform.DEFAULT_PROVIDERS, number=42, repository_id=123
+    )
     passed, _, _ = consumer.evaluate_provider(
         "coderabbit",
+        number=42,
+        repository_id=123,
         head_sha=HEAD,
         reviews=snapshot["reviews"],
         issue_comments=snapshot["issue_comments"],
@@ -1185,6 +1196,84 @@ def test_coderabbit_formal_findings_in_both_evaluators(
     assert not pending
     if not expected:
         assert [code for code, _ in blockers] == ["coderabbit-evidence-invalid"]
+
+
+@pytest.mark.parametrize(
+    ("case", "allowed"),
+    [
+        ("current", True),
+        ("missing", False),
+        ("empty", False),
+        ("wrong-pr", False),
+        ("two-prs", False),
+        ("repeated", False),
+        ("head-moved", False),
+        ("another-base-repository", False),
+        ("another-head-repository", False),
+        ("no-head-repository", False),
+        ("non-numeric", False),
+        ("malformed", False),
+        ("later-unbound", False),
+    ],
+)
+def test_native_check_requires_one_current_pull_request(case: str, allowed: bool) -> None:
+    """The controller and consumer must agree on the live check association."""
+    platform = load_module("koios_ci_association")
+    path = ROOT / "templates/consumer/.github/ci/evaluate_ai_provider.py"
+    spec = importlib.util.spec_from_file_location("consumer_association", path)
+    assert spec and spec.loader
+    consumer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(consumer)
+    snapshot = provider_snapshot()
+    check = snapshot["checks"][0]
+    ref = check["pull_requests"][0]
+    if case == "missing":
+        del check["pull_requests"]
+    elif case == "empty":
+        check["pull_requests"] = []
+    elif case == "wrong-pr":
+        ref["number"] = 43
+    elif case == "two-prs":
+        check["pull_requests"].append({**copy.deepcopy(ref), "number": 43})
+    elif case == "repeated":
+        check["pull_requests"].append(copy.deepcopy(ref))
+    elif case == "head-moved":
+        ref["head"]["sha"] = NEW_HEAD
+    elif case == "another-base-repository":
+        ref["base"]["repo"]["id"] = 124
+    elif case == "another-head-repository":
+        ref["head"]["repo"]["id"] = 124
+    elif case == "no-head-repository":
+        ref["head"]["repo"] = None
+    elif case == "non-numeric":
+        ref["number"] = "42"
+    elif case == "malformed":
+        check["pull_requests"] = [None]
+    elif case == "later-unbound":
+        snapshot["checks"].append(
+            dict(copy.deepcopy(check), id=99, completed_at="2026-07-27T10:30:00Z", pull_requests=[])
+        )
+    else:
+        assert case == "current"
+
+    statuses, blockers, pending = platform._evaluate_provider_snapshot(
+        snapshot, HEAD, platform.DEFAULT_PROVIDERS, number=42, repository_id=123
+    )
+    passed, _, _ = consumer.evaluate_provider(
+        "coderabbit",
+        number=42,
+        repository_id=123,
+        head_sha=HEAD,
+        reviews=snapshot["reviews"],
+        issue_comments=snapshot["issue_comments"],
+        review_comments=snapshot["review_comments"],
+        checks=snapshot["checks"],
+        threads=[],
+    )
+    assert (statuses["coderabbit"] == "passed", passed) == (allowed, allowed)
+    assert statuses["codex"] == "passed"
+    assert not pending
+    assert [code for code, _ in blockers] == ([] if allowed else ["coderabbit-evidence-invalid"])
 
 
 def test_newer_stale_provider_review_never_mints_pass(tmp_path: Path) -> None:

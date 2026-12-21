@@ -72,6 +72,13 @@ def coderabbit_check(
         "id": check_id,
         "name": "CodeRabbit",
         "head_sha": head_sha,
+        "pull_requests": [
+            {
+                "number": 42,
+                "base": {"repo": {"id": 123}},
+                "head": {"repo": {"id": 123}, "sha": head_sha},
+            }
+        ],
         "status": "completed",
         "conclusion": conclusion,
         "app": {"id": app_id, "slug": app_slug},
@@ -79,6 +86,37 @@ def coderabbit_check(
         "completed_at": completed_at,
         "output": {"title": "CodeRabbit", "summary": "Review completed", "text": ""},
     }
+
+
+@pytest.mark.parametrize(("number", "repository_id", "allowed"), [(42, 123, True), (43, 123, False), (42, 124, False)])
+def test_evidence_document_uses_caller_identity(number: int, repository_id: int, allowed: bool) -> None:
+    module = load_module("provider_bound_evidence")
+    snapshot = {
+        "reviews": [
+            review("coderabbitai[bot]", review_id=1),
+            review("chatgpt-codex-connector[bot]", review_id=2, body="PASS"),
+        ],
+        "issue_comments": [delivery("coderabbitai[bot]", comment_id=3, app_id=347564, app_slug="coderabbitai")],
+        "review_comments": [
+            delivery("chatgpt-codex-connector[bot]", comment_id=4, app_id=1144995, app_slug="chatgpt-codex-connector")
+        ],
+        "checks": [coderabbit_check()],
+        "threads": [],
+    }
+    for provider in ("coderabbit", "findings"):
+        document = module.evidence_document(
+            provider,
+            repository="koios-ai/example",
+            repository_id=repository_id,
+            number=number,
+            head_sha=HEAD,
+            base_sha=OLD,
+            source_sha=OLD,
+            evaluator_path=SCRIPT,
+            snapshot=snapshot,
+            codex_hosted_canary_verified=True,
+        )
+        assert document["passed"] is allowed, (provider, document["reason"])
 
 
 def test_coderabbit_requires_latest_current_head_review_and_exact_app() -> None:
@@ -101,6 +139,8 @@ def test_coderabbit_requires_latest_current_head_review_and_exact_app() -> None:
     ]
     passed, details, reason = module.evaluate_provider(
         "coderabbit",
+        number=42,
+        repository_id=123,
         head_sha=HEAD,
         reviews=reviews,
         issue_comments=comments,
@@ -123,6 +163,8 @@ def test_coderabbit_requires_latest_current_head_review_and_exact_app() -> None:
     assert (
         module.evaluate_provider(
             "coderabbit",
+            number=42,
+            repository_id=123,
             head_sha=HEAD,
             reviews=[*reviews, newer_stale],
             issue_comments=comments,
@@ -136,6 +178,8 @@ def test_coderabbit_requires_latest_current_head_review_and_exact_app() -> None:
     assert (
         module.evaluate_provider(
             "coderabbit",
+            number=42,
+            repository_id=123,
             head_sha=HEAD,
             reviews=reviews,
             issue_comments=wrong_app,
@@ -160,6 +204,8 @@ def test_provider_failure_and_usage_messages_are_never_success(message: str) -> 
     module = load_module(f"provider_failure_{message.split()[0]}")
     passed, details, _ = module.evaluate_provider(
         "coderabbit",
+        number=42,
+        repository_id=123,
         head_sha=HEAD,
         reviews=[
             review(
@@ -197,6 +243,8 @@ def test_coderabbit_native_evidence_fails_closed_on_ambiguous_shapes(mutation: s
         checks = [coderabbit_check(app_id=1)]
     passed, _, _ = module.evaluate_provider(
         "coderabbit",
+        number=42,
+        repository_id=123,
         head_sha=HEAD,
         reviews=reviews,
         issue_comments=[
@@ -218,6 +266,8 @@ def test_codex_native_evidence_cannot_mint_a_pass_without_hosted_canary() -> Non
     module = load_module("provider_codex")
     passed, details, _ = module.evaluate_provider(
         "codex",
+        number=42,
+        repository_id=123,
         head_sha=HEAD,
         reviews=[
             review(
@@ -247,6 +297,8 @@ def test_codex_hosted_canary_mode_requires_exact_current_head_and_app_delivery()
     module = load_module("provider_codex_explicit_pass")
     passed, details, reason = module.evaluate_provider(
         "codex",
+        number=42,
+        repository_id=123,
         head_sha=HEAD,
         reviews=[
             review(
@@ -280,6 +332,8 @@ def test_codex_hosted_canary_mode_requires_exact_current_head_and_app_delivery()
     ):
         changed, _, _ = module.evaluate_provider(
             "codex",
+            number=42,
+            repository_id=123,
             head_sha=HEAD,
             reviews=[
                 review(
@@ -362,6 +416,8 @@ def test_unresolved_provider_thread_fails_provider_and_findings(author: str) -> 
     }
     passed, details, _ = module.evaluate_provider(
         "coderabbit",
+        number=42,
+        repository_id=123,
         head_sha=HEAD,
         reviews=[review("coderabbitai[bot]", review_id=1)],
         issue_comments=[
@@ -393,6 +449,8 @@ def test_graphql_login_is_only_negative_evidence() -> None:
 
     passed, details, _ = module.evaluate_provider(
         "coderabbit",
+        number=42,
+        repository_id=123,
         head_sha=HEAD,
         reviews=[review("coderabbitai", review_id=1)],
         issue_comments=[delivery("coderabbitai[bot]", comment_id=2, app_id=347564, app_slug="coderabbitai")],

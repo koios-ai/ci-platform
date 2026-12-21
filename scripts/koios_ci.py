@@ -1900,6 +1900,8 @@ class Finalizer:
                 snapshot,
                 head_sha,
                 self.config.providers,
+                number=number,
+                repository_id=state["key"]["repository_id"],
             )
             state["providers"].update(statuses)
             if not blockers:
@@ -3094,10 +3096,37 @@ def _check_interval_valid(check: dict[str, Any]) -> bool:
     )
 
 
-def _owned_provider_check(check: dict[str, Any], provider: ProviderIdentity, head_sha: str) -> bool:
+def _check_matches_pull_request(check: Mapping[str, Any], *, number: int, repository_id: int, head_sha: str) -> bool:
+    """Require one current association for a same-repository native check."""
+    if not isinstance(head_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+        return False
+    refs = check.get("pull_requests")
+    if not isinstance(refs, list) or len(refs) != 1 or not isinstance(refs[0], Mapping):
+        return False
+    ref = refs[0]
+    if type(number) is not int or number <= 0 or type(ref.get("number")) is not int or ref["number"] != number:
+        return False
+    if type(repository_id) is not int or repository_id <= 0:
+        return False
+    for side in ("base", "head"):
+        branch = ref.get(side)
+        if not isinstance(branch, Mapping):
+            return False
+        repo = branch.get("repo")
+        if not isinstance(repo, Mapping) or type(repo.get("id")) is not int or repo["id"] != repository_id:
+            return False
+        if side == "head" and branch.get("sha") != head_sha:
+            return False
+    return True
+
+
+def _owned_provider_check(
+    check: dict[str, Any], provider: ProviderIdentity, head_sha: str, *, number: int, repository_id: int
+) -> bool:
     app = check.get("app")
     return (
         check.get("head_sha") == head_sha
+        and _check_matches_pull_request(check, number=number, repository_id=repository_id, head_sha=head_sha)
         and isinstance(app, dict)
         and type(app.get("id")) is int
         and app["id"] == provider.app_id
@@ -3191,6 +3220,9 @@ def _evaluate_provider_snapshot(
     snapshot: dict[str, Any],
     head_sha: str,
     providers: tuple[ProviderIdentity, ...],
+    *,
+    number: int,
+    repository_id: int,
 ) -> tuple[dict[str, str], list[tuple[str, str]], bool]:
     statuses = {provider.name: "blocked" for provider in providers}
     if not _external_json_is_bounded(snapshot):
@@ -3402,7 +3434,11 @@ def _evaluate_provider_snapshot(
         # Only a provider-owned check may stop the wait before a review
         # and delivery exist. Retain all same-name rows for the final verdict.
         if latest_review is None or latest_delivery is None:
-            provider_checks = [item for item in provider_checks if _owned_provider_check(item, provider, head_sha)]
+            provider_checks = [
+                item
+                for item in provider_checks
+                if _owned_provider_check(item, provider, head_sha, number=number, repository_id=repository_id)
+            ]
         # A completion without its own valid timestamp cannot be ordered
         # using its start time. Reject ambiguous history before selecting a row.
         if any(not _check_interval_valid(item) for item in provider_checks):
@@ -3443,7 +3479,7 @@ def _evaluate_provider_snapshot(
                     )
                 )
                 continue
-            if not _owned_provider_check(latest_check, provider, head_sha):
+            if not _owned_provider_check(latest_check, provider, head_sha, number=number, repository_id=repository_id):
                 blockers.append((f"{provider.name}-evidence-invalid", f"{provider.name} check identity is invalid"))
                 continue
             check_text = [native_output[field] or "" for field in ("title", "summary", "text")]

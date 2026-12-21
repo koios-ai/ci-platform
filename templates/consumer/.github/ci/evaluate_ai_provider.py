@@ -462,9 +462,35 @@ def _app(value: Mapping[str, Any]) -> Mapping[str, Any]:
     return app if isinstance(app, Mapping) else {}
 
 
+def _check_matches_pull_request(check: Mapping[str, Any], *, number: int, repository_id: int, head_sha: str) -> bool:
+    """Require one current association for a same-repository native check."""
+    if not isinstance(head_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+        return False
+    refs = check.get("pull_requests")
+    if not isinstance(refs, list) or len(refs) != 1 or not isinstance(refs[0], Mapping):
+        return False
+    ref = refs[0]
+    if type(number) is not int or number <= 0 or type(ref.get("number")) is not int or ref["number"] != number:
+        return False
+    if type(repository_id) is not int or repository_id <= 0:
+        return False
+    for side in ("base", "head"):
+        branch = ref.get(side)
+        if not isinstance(branch, Mapping):
+            return False
+        repo = branch.get("repo")
+        if not isinstance(repo, Mapping) or type(repo.get("id")) is not int or repo["id"] != repository_id:
+            return False
+        if side == "head" and branch.get("sha") != head_sha:
+            return False
+    return True
+
+
 def evaluate_provider(
     provider: str,
     *,
+    number: int,
+    repository_id: int,
     head_sha: str,
     reviews: list[Mapping[str, Any]],
     issue_comments: list[Mapping[str, Any]],
@@ -540,6 +566,7 @@ def evaluate_provider(
     check_valid = check_name is None or (
         bool(native_latest)
         and native_latest.get("head_sha") == head_sha
+        and _check_matches_pull_request(native_latest, number=number, repository_id=repository_id, head_sha=head_sha)
         and native_latest.get("status") == "completed"
         and native_latest.get("conclusion") == "success"
         and isinstance(check_app, Mapping)
@@ -612,6 +639,8 @@ def evidence_document(
     if provider in PROVIDERS:
         passed, details, reason = evaluate_provider(
             provider,
+            number=number,
+            repository_id=repository_id,
             head_sha=head_sha,
             reviews=list(snapshot["reviews"]),
             issue_comments=list(snapshot["issue_comments"]),
@@ -623,6 +652,8 @@ def evidence_document(
     else:
         rabbit_passed, rabbit_details, _ = evaluate_provider(
             "coderabbit",
+            number=number,
+            repository_id=repository_id,
             head_sha=head_sha,
             reviews=list(snapshot["reviews"]),
             issue_comments=list(snapshot["issue_comments"]),
@@ -632,6 +663,8 @@ def evidence_document(
         )
         codex_passed, codex_details, _ = evaluate_provider(
             "codex",
+            number=number,
+            repository_id=repository_id,
             head_sha=head_sha,
             reviews=list(snapshot["reviews"]),
             issue_comments=list(snapshot["issue_comments"]),
