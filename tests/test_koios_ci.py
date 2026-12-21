@@ -2643,6 +2643,11 @@ def test_withdrawn_inventory_trust_revokes_labels_before_any_diagnostic_read(
 
     monkeypatch.setattr(api, "list_same_head_run_inventory", unexpected_read)
     finalizer = make_finalizer(module, tmp_path, api, latest_run_inventory_verified=False)
+    path = finalizer._path(REPOSITORY, 42, HEAD)
+    saved = path.read_bytes()
+    repeated = finalizer.finalize(REPOSITORY, 42)
+    assert blocker_codes(repeated) == {"existing-state-requires-resume"}
+    assert not repeated["complete"] and path.read_bytes() == saved
     blocked = finalizer.resume(REPOSITORY, 42, HEAD)
     assert blocker_codes(blocked) == {"latest-run-inventory-unverified"}
     assert not blocked["complete"] and not api.live_labels

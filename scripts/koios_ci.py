@@ -927,6 +927,15 @@ class Finalizer:
             pull_payload,
             dry_run=dry_run,
         )
+        # Reinitializing a saved attempt would discard applied-label evidence.
+        path = self._path(repository, number, state["key"]["head_sha"])
+        if self._expected_state_digests[path] is not None and not dry_run:
+            return self._block(
+                state,
+                "existing-state-requires-resume",
+                "resume the saved exact-head attempt to preserve label ownership",
+                persist=False,
+            )
         return self._execute_serialized(
             state,
             pull_payload,
@@ -1311,6 +1320,35 @@ class Finalizer:
             "conclusion": controller_payload.get("conclusion"),
         }
 
+        blocked = self._check_subject(
+            state,
+            workflow,
+            controller,
+            controller_payload,
+            subject_run_id,
+            subject_run_attempt,
+            rerun_failed=rerun_failed,
+            observe_unverified=observe_unverified,
+        )
+        if blocked is not None:
+            return blocked
+        return self._finalize_verified_subject(
+            state, pull_payload, timeout_seconds=timeout_seconds, poll_seconds=poll_seconds
+        )
+
+    def _check_subject(
+        self,
+        state: dict[str, Any],
+        workflow: WorkflowIdentity,
+        controller: ControllerIdentity,
+        controller_payload: dict[str, Any],
+        subject_run_id: int,
+        subject_run_attempt: int,
+        *,
+        rerun_failed: bool,
+        observe_unverified: bool,
+    ) -> dict[str, Any] | None:
+        repository = state["key"]["repository"]
         selected = self.api.get_workflow_run(
             repository,
             subject_run_id,
@@ -1388,7 +1426,16 @@ class Finalizer:
         )
         if inventory_blocker:
             return self._block(state, *inventory_blocker)
+        return None
 
+    def _finalize_verified_subject(
+        self,
+        state: dict[str, Any],
+        pull_payload: dict[str, Any],
+        *,
+        timeout_seconds: int,
+        poll_seconds: int,
+    ) -> dict[str, Any]:
         if not self.config.external_singleflight_verified:
             return self._block(
                 state,

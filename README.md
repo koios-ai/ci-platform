@@ -630,8 +630,10 @@ controller environment. After source and job checks, status inspects the
 inventory without acquiring the mutation lease. Missing, inconsistent and
 superseded evidence returns a specific blocker. A matching inventory still
 returns `latest-run-inventory-unverified` while the trust gate is disabled.
-In that mode `finalize` and `resume` refuse immediately at the gate without
-a diagnostic read, preserving prompt rollback of already applied labels.
+Use `finalize` for a new attempt. A repeated live finalize refuses to overwrite
+saved state. Use `resume` with the exact head for an existing attempt. When
+inventory trust is withdrawn, resume goes directly to refusal and rollback
+of applied labels without waiting for a diagnostic read.
 
 The new `final-subject-v1.yml` calls the reusable final workflow by immutable
 platform SHA for all five supported profiles and then terminates. The narrowly
