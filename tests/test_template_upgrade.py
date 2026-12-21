@@ -139,11 +139,20 @@ def test_git_objects_are_independent_of_checkout(tmp_path: Path, monkeypatch: py
         upgrade.read_templates(tmp_path, git("rev-parse", "HEAD"))
 
 
+def test_git_executable_requires_absolute_search_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert Path(upgrade._git_executable()).is_absolute()
+    monkeypatch.setenv("PATH", os.pathsep.join(["", ".", "tools"]))
+    with pytest.raises(ValueError, match="absolute search path"):
+        upgrade._git_executable()
+
+
 def test_committed_consumer_transition(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
 
     def git(*args: str) -> str:
-        return subprocess.check_output(["git", *args], cwd=tmp_path, env=env, text=True, timeout=30).strip()
+        return subprocess.check_output(
+            [upgrade._git_executable(), *args], cwd=tmp_path, env=env, text=True, timeout=30
+        ).strip()
 
     git("init", "-q")
     git("config", "core.autocrlf", "false")

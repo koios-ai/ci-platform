@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -40,10 +41,22 @@ def _revision(pin: str) -> str:
     return pin
 
 
+def _git_executable() -> str:
+    """Resolve Git only through absolute entries in the operator's PATH."""
+    for folder in os.get_exec_path():
+        if Path(folder).is_absolute():
+            path = shutil.which(str(Path(folder) / ("git.exe" if os.name == "nt" else "git")))
+            if path is not None:
+                return path
+    raise ValueError("Git unavailable on the absolute search path")
+
+
 def _git(root: Path, *args: str) -> bytes:
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     env["GIT_NO_LAZY_FETCH"] = "1"
-    return subprocess.check_output(["git", "--no-replace-objects", "-C", str(root), *args], env=env, timeout=30)
+    return subprocess.check_output(
+        [_git_executable(), "--no-replace-objects", "-C", str(root), *args], env=env, timeout=30
+    )
 
 
 def _files(root: Path, pin: str, *, consumer: bool) -> dict[str, bytes]:
