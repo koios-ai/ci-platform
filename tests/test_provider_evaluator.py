@@ -350,13 +350,14 @@ def test_top_level_delivery_findings_cannot_mint_provider_or_aggregate_pass(
     assert document["reason"] == "findings-remain-or-provider-incomplete"
 
 
-def test_unresolved_provider_thread_fails_provider_and_findings() -> None:
+@pytest.mark.parametrize("author", ["coderabbitai[bot]", "coderabbitai", "CodeRabbitAI"])
+def test_unresolved_provider_thread_fails_provider_and_findings(author: str) -> None:
     module = load_module("provider_threads")
     thread = {
         "isResolved": False,
         "comments": {
             "pageInfo": {"hasNextPage": False},
-            "nodes": [{"author": {"login": "coderabbitai[bot]"}}],
+            "nodes": [{"author": {"login": author}}],
         },
     }
     passed, details, _ = module.evaluate_provider(
@@ -378,6 +379,29 @@ def test_unresolved_provider_thread_fails_provider_and_findings() -> None:
     assert passed is False
     assert details["unresolved_threads"] == 1
     assert module._all_unresolved_threads([thread]) == 1
+
+
+def test_graphql_login_is_only_negative_evidence() -> None:
+    module = load_module("provider_thread_identity")
+    login = "chatgpt-codex-connector[bot]"
+    reply = {"author": {"login": "chatgpt-codex-connector"}}
+    comments = {"nodes": [{"author": {"login": "other"}}, reply, reply]}
+    thread = {"isResolved": False, "comments": comments}
+    assert module._provider_unresolved_threads([thread], login) == 1
+    assert module._provider_unresolved_threads([thread], "coderabbitai[bot]") == 0
+    assert module._provider_unresolved_threads([{**thread, "isResolved": True}], login) == 0
+
+    passed, details, _ = module.evaluate_provider(
+        "coderabbit",
+        head_sha=HEAD,
+        reviews=[review("coderabbitai", review_id=1)],
+        issue_comments=[delivery("coderabbitai[bot]", comment_id=2, app_id=347564, app_slug="coderabbitai")],
+        review_comments=[],
+        checks=[coderabbit_check()],
+        threads=[],
+    )
+    assert passed is False
+    assert details["review_id"] == 0
 
 
 def test_review_thread_reader_completely_paginates_nested_comments(

@@ -399,18 +399,20 @@ def _text_digest(value: Any) -> str:
 
 
 def _provider_unresolved_threads(threads: list[Mapping[str, Any]], login: str) -> int:
+    # GraphQL Bot.login omits the REST suffix. Only use aliases to block unresolved threads.
+    aliases = {login.casefold(), login.removesuffix("[bot]").casefold()}
     unresolved = 0
     for thread in threads:
         comments = thread.get("comments")
         nodes = comments.get("nodes", []) if isinstance(comments, Mapping) else []
         authors = {
-            str(author.get("login", ""))
+            str(author.get("login", "")).casefold()
             for comment in nodes
             if isinstance(comment, Mapping)
             for author in [comment.get("author")]
             if isinstance(author, Mapping)
         }
-        if thread.get("isResolved") is not True and login in authors:
+        if thread.get("isResolved") is not True and not aliases.isdisjoint(authors):
             unresolved += 1
     return unresolved
 
