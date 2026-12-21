@@ -875,6 +875,42 @@ def test_retry_discovered_after_label_write_revokes_both_labels(
     assert set(api.removed_labels) == {"ci-final", "ai-review-ready"}
 
 
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("consistent", "latest-run-inventory-unverified"),
+        ("stale", "newer-same-head-run-attempt"),
+        ("incomplete", "latest-run-inventory-invalid"),
+        ("unavailable", "latest-run-inventory-unavailable"),
+    ],
+)
+def test_unverified_inventory_is_observed_but_cannot_authorize(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, reason: str
+) -> None:
+    module = load_module("koios_ci_inventory_observation")
+    api = FakeAPI()
+    reads = 0
+
+    def observe(*args: Any) -> dict[str, Any]:
+        nonlocal reads
+        reads += 1
+        rows = api.run_inventory["runs"]
+        if case == "unavailable":
+            raise module.GitHubAPIError("inventory unavailable")
+        if case == "stale":
+            rows.append(dict(rows[0], attempt=2, conclusion="cancelled", total_jobs=0))
+        if case == "incomplete":
+            rows.clear()
+        return api.run_inventory
+
+    monkeypatch.setattr(api, "list_same_head_run_inventory", observe)
+    finalizer = make_finalizer(module, tmp_path, api, latest_run_inventory_verified=False)
+    result = finalizer.finalize(REPOSITORY, 42)
+    assert reads == 1
+    assert blocker_codes(result) == {reason}
+    assert not result["complete"] and not api.labels and not api.reruns
+
+
 def test_inventory_rejects_missing_attempt(tmp_path: Path) -> None:
     module = load_module("koios_ci_missing_attempt")
     api = FakeAPI()

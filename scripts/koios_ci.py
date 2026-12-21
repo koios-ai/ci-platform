@@ -1381,18 +1381,17 @@ class Finalizer:
             state["phase"] = "deterministic-blocked"
             return self._finish(state, persist=not state["dry_run"])
 
+        # Observe the real inventory even in a non-authoritative canary. A
+        # consistent read is necessary but never enables the trust gate.
+        inventory_blocker = self._run_inventory_blocker(state, selected, jobs_payload["total_count"])
+        if inventory_blocker:
+            return self._block(state, *inventory_blocker)
         if not self.config.latest_run_inventory_verified:
             return self._block(
                 state,
                 "latest-run-inventory-unverified",
-                (
-                    "no trusted complete inventory proves the explicit subject is "
-                    "the newest same-repository pull-request/head run"
-                ),
+                ("the current inventory matches, but its completeness has not been independently verified"),
             )
-        inventory_blocker = self._run_inventory_blocker(state, selected, jobs_payload["total_count"])
-        if inventory_blocker:
-            return self._block(state, *inventory_blocker)
 
         if not self.config.external_singleflight_verified:
             return self._block(
