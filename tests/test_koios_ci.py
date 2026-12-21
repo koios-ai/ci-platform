@@ -905,7 +905,8 @@ def test_unverified_inventory_is_observed_but_cannot_authorize(
 
     monkeypatch.setattr(api, "list_same_head_run_inventory", observe)
     finalizer = make_finalizer(module, tmp_path, api, latest_run_inventory_verified=False)
-    result = finalizer.finalize(REPOSITORY, 42)
+    result = finalizer.status(REPOSITORY, 42, HEAD)
+    assert result["dry_run"] and not list(tmp_path.rglob("*.json*"))
     assert reads == 1
     assert blocker_codes(result) == {reason}
     assert not result["complete"] and not api.labels and not api.reruns
@@ -2602,6 +2603,27 @@ def test_resume_hard_blocker_rolls_back_labels_from_pending_attempt(
     assert "wrong-subject-run-attempt" in blocker_codes(blocked)
     assert api.live_labels == set()
     assert set(api.removed_labels) == {"ci-final", "ai-review-ready"}
+
+
+def test_unverified_inventory_diagnostic_never_runs_under_mutation_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = load_module("koios_ci_inventory_lease")
+    api = FakeAPI()
+    finalizer = make_finalizer(module, tmp_path, api, latest_run_inventory_verified=False)
+
+    def unexpected_read(*args: Any) -> None:
+        pytest.fail("diagnostic read under mutation lease")
+
+    monkeypatch.setattr(api, "list_same_head_run_inventory", unexpected_read)
+    for result in (
+        finalizer.finalize(REPOSITORY, 42),
+        finalizer.resume(REPOSITORY, 42, HEAD),
+        finalizer.finalize(REPOSITORY, 42, dry_run=True),
+    ):
+        assert blocker_codes(result) == {"latest-run-inventory-unverified"}
+        assert not result["complete"] and not api.live_labels
+    assert not list(tmp_path.rglob("*.operation.lock"))
 
 
 def test_withdrawn_inventory_trust_revokes_labels_before_any_diagnostic_read(

@@ -622,13 +622,16 @@ dispatch began.
 Overlaps and timestamp ties require a fresh dispatch after outstanding work
 finishes. A newer attempt of the selected run blocks even if it created no
 jobs. This remains a hard no-cutover blocker until hosted API fixtures prove
-the inventory is complete. After a successful subject and its job checks,
-the finalizer reads the inventory even when the trust gate is disabled.
-On resume with labels already applied and trust withdrawn, it skips the
-diagnostic read and immediately enters rollback. An unavailable, inconsistent
-or superseded inventory produces its specific
-blocker. A matching read still stops at `latest-run-inventory-unverified`
-until independent verification. No read can enable that gate.
+the inventory is complete.
+
+For a read-only diagnostic, use `status --repo OWNER/REPO --pr NUMBER
+--head FULL_HEAD_SHA --json` with the same trusted run identities in the
+controller environment. After source and job checks, status inspects the
+inventory without acquiring the mutation lease. Missing, inconsistent and
+superseded evidence returns a specific blocker. A matching inventory still
+returns `latest-run-inventory-unverified` while the trust gate is disabled.
+In that mode `finalize` and `resume` refuse immediately at the gate without
+a diagnostic read, preserving prompt rollback of already applied labels.
 
 The new `final-subject-v1.yml` calls the reusable final workflow by immutable
 platform SHA for all five supported profiles and then terminates. The narrowly

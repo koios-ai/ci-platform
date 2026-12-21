@@ -1037,6 +1037,7 @@ class Finalizer:
             rerun_failed=False,
             timeout_seconds=0,
             poll_seconds=1,
+            observe_unverified=True,
         )
 
     def _execute_serialized(
@@ -1252,6 +1253,7 @@ class Finalizer:
         rerun_failed: bool,
         timeout_seconds: int,
         poll_seconds: int,
+        observe_unverified: bool = False,
     ) -> dict[str, Any]:
         repository = state["key"]["repository"]
         number = state["key"]["pull_request"]
@@ -1381,19 +1383,11 @@ class Finalizer:
             state["phase"] = "deterministic-blocked"
             return self._finish(state, persist=not state["dry_run"])
 
-        # A diagnostic read must never delay revocation on resume. When
-        # trust is withdrawn, let _finish roll back applied labels first.
-        applied = any(state["labels"][label] == "applied" for label in FINAL_LABELS)
-        if self.config.latest_run_inventory_verified or not applied:
-            inventory_blocker = self._run_inventory_blocker(state, selected, jobs_payload["total_count"])
-            if inventory_blocker:
-                return self._block(state, *inventory_blocker)
-        if not self.config.latest_run_inventory_verified:
-            return self._block(
-                state,
-                "latest-run-inventory-unverified",
-                "inventory completeness has not been independently verified",
-            )
+        inventory_blocker = self._initial_inventory_blocker(
+            state, selected, jobs_payload["total_count"], observe_unverified=observe_unverified
+        )
+        if inventory_blocker:
+            return self._block(state, *inventory_blocker)
 
         if not self.config.external_singleflight_verified:
             return self._block(
@@ -1660,6 +1654,23 @@ class Finalizer:
         if source_blocker:
             return source_blocker
         return self._run_inventory_blocker(state, current_subject)
+
+    def _initial_inventory_blocker(
+        self, state: dict[str, Any], selected: dict[str, Any], expected_jobs: int, *, observe_unverified: bool
+    ) -> tuple[str, str] | None:
+        if self.config.latest_run_inventory_verified:
+            return self._run_inventory_blocker(state, selected, expected_jobs)
+
+        # Only status observes an unverified inventory. It holds no mutation
+        # lease and cannot delay rollback by a concurrent finalize or resume.
+        if observe_unverified and state["dry_run"]:
+            blocker = self._run_inventory_blocker(state, selected, expected_jobs)
+            if blocker:
+                return blocker
+        return (
+            "latest-run-inventory-unverified",
+            "inventory completeness has not been independently verified",
+        )
 
     def _run_inventory_blocker(
         self,
