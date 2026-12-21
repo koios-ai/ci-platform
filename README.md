@@ -973,7 +973,12 @@ before their contexts can be required.
 
 The consumer template ships one exact root `.coderabbit.yaml`: assertive,
 label-only review; no draft or incremental review; closed bot exclusions; and
-Autofix plus every other write-capable finishing touch disabled. The integrity
+Autofix plus every other write-capable finishing touch disabled. The
+[review policy](https://www.coderabbit.ai/integrations/schema.v2.json) disables
+automatic approvals, approvals on skipped reviews and author approval commands.
+Do not restore the legacy `request_changes_workflow: true` alias. Verify
+blocking findings through the required checks and unresolved review threads.
+A provider comment cannot substitute for independent approval. The integrity
 validator requires byte-equivalence to that template, preflight classifies any
 change as `critical-ml`, and protected-policy comparison prevents a PR from
 weakening it. CodeRabbit organization/global overrides have higher precedence,
