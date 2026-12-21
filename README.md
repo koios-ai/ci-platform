@@ -844,6 +844,28 @@ comparison does not validate project-specific policies or change the
 single-revision lock enforced by the consumer validator. The protected
 release manifest and its approval process are still outstanding.
 
+To check a proposed one-commit consumer update, append
+`--consumer CLONE BASE HEAD` to the comparison command. Use a trusted local
+clone with complete objects. Obtain the full consumer base commit independently
+from the protected branch and the head commit from the proposed change. Read
+both again before acting on the result. For example, in the trusted platform
+checkout, with the reviewed manifest available outside the consumer tree, run
+
+```sh
+python scripts/template_upgrade.py "$PREVIOUS" "$CANDIDATE" --check "$DIGEST" \
+  --consumer "$CLONE" "$BASE" "$HEAD" < "$MANIFEST"
+```
+
+The check reads committed Git objects without checking out or running consumer
+code. The head must have exactly the supplied base as its sole parent. Each
+lock must select its corresponding revision. Managed workflows, the provider
+evaluator and CodeRabbit configuration must match the rendered bytes at both
+ends. The two project policy files and every unrelated path must stay unchanged.
+Check the policies separately against both readers. For rollback, reverse the
+platform IDs and supply a new forward commit on the current consumer base.
+An offline match proves consistency only with the supplied inputs. It cannot
+establish that a base is current, grant release authority or replace CI.
+
 ### Check the protected policy before upgrading
 
 The Python reader requires the JSON integer `1` for `version` in
