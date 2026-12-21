@@ -1091,6 +1091,8 @@ def test_malformed_unresolved_provider_thread_fails_closed(
         ("**Failed pre-merge checks** (2)", HEAD, None, False),
         ("### Additional findings (1)", HEAD, None, False),
         ("### **Additional findings** (1)", HEAD, None, False),
+        ("**Additional findings (1):**", HEAD, None, False),
+        ("**Additional findings (1)**:", HEAD, None, False),
         ("> ### \u26a0\ufe0f Additional findings (1)", HEAD, None, False),
         ("<h3>Additional findings (15)</h3>", HEAD, None, False),
         ("**Additional findings** (1) were resolved.", HEAD, None, True),

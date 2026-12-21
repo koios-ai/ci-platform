@@ -3138,7 +3138,8 @@ def _has_body_findings(body: str) -> bool:
         label = line.removeprefix("<summary>").lstrip(" *\u26a0\ufe0f")
         # A counted review section can carry findings without an inline thread.
         heading = re.sub(r"^(?:#{1,6} |<h[1-6]> *)", "", label).lstrip(" *\u26a0\ufe0f")
-        if re.fullmatch(r"additional findings[*]* *\([1-9][0-9]*\)[*]*:?(?:</(?:summary|h[1-6])>)?", heading):
+        heading = re.sub(r"</(?:summary|h[1-6])>$", "", heading).rstrip(" *:")
+        if re.fullmatch(r"additional findings[*]* *\([1-9][0-9]*\)", heading):
             return True
         if re.match(r"(?:#{1,6} |<h[1-6]> *)?failed pre-merge checks[*]* *(?:$|[:(]|</(?:summary|h[1-6])>)", label):
             return True
