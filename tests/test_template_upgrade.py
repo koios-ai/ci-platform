@@ -137,3 +137,50 @@ def test_git_objects_are_independent_of_checkout(tmp_path: Path, monkeypatch: py
     git("-c", "user.name=CI", "-c", "user.email=ci@example.invalid", "commit", "-qm", "extra template")
     with pytest.raises(ValueError, match="unexpected template tree entry"):
         upgrade.read_templates(tmp_path, git("rev-parse", "HEAD"))
+
+
+def test_committed_consumer_transition(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", *args], cwd=tmp_path, env=env, text=True, timeout=30).strip()
+
+    git("init", "-q")
+    git("config", "core.autocrlf", "false")
+    git("config", "user.email", "ci@example.invalid")
+    git("config", "user.name", "CI")
+    git("config", "commit.gpgsign", "false")
+    old = sources()
+    new = {**old, ".coderabbit.yaml": old[".coderabbit.yaml"] + b"\n"}
+    raw = upgrade.propose(OLD, old, NEW, new)
+    before = upgrade.compare(raw, digest(raw), OLD, old)
+    after = upgrade.compare(raw, digest(raw), NEW, new)
+
+    def commit(pin: str, files: dict[str, bytes]) -> str:
+        for name, body in files.items():
+            path = tmp_path / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(body)
+        (tmp_path / upgrade.LOCK).write_bytes(json.dumps({"contract_version": 1, "sha": pin}).encode())
+        git("add", ".")
+        git("commit", "-qm", "offline fixture")
+        return git("rev-parse", "HEAD")
+
+    policy = ".github/ci-platform-test-policy.json"
+    base = commit(OLD, {**before, policy: before[policy] + b"\n"})
+    head = commit(NEW, {**after, policy: before[policy] + b"\n"})
+    rollback = commit(OLD, {**before, policy: before[policy] + b"\n"})
+    changed = commit(NEW, after)
+    stale = commit(OLD, {**before, ".coderabbit.yaml": after[".coderabbit.yaml"]})
+    (tmp_path / ".coderabbit.yaml").write_bytes(b"dirty checkout")
+    monkeypatch.setenv("GIT_DIR", str(ROOT / ".git"))
+    upgrade.check_transition(tmp_path, base, head, OLD, NEW, before, after)
+    upgrade.check_transition(tmp_path, head, rollback, NEW, OLD, after, before)
+    with pytest.raises(ValueError, match="outside"):
+        upgrade.check_transition(tmp_path, rollback, changed, OLD, NEW, before, after)
+    with pytest.raises(ValueError, match="template mismatch"):
+        upgrade.check_transition(tmp_path, changed, stale, NEW, OLD, after, before)
+    with pytest.raises(ValueError, match="parent"):
+        upgrade.check_transition(tmp_path, base, changed, OLD, NEW, before, after)
+    with pytest.raises(ValueError, match="lock"):
+        upgrade.check_transition(tmp_path, base, head, NEW, OLD, after, before)
