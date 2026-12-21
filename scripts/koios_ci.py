@@ -3121,12 +3121,39 @@ def _provider_failure(provider: ProviderIdentity, evidence: list[str]) -> tuple[
     return code, f"{provider.name} reported {marker!r}"
 
 
+def _fenced_example_lines(lines: list[str]) -> set[int]:
+    """Recognize only complete Markdown fences, including quoted examples."""
+    examples: set[int] = set()
+    opening: tuple[int, str, int] | None = None
+    for index, raw in enumerate(lines):
+        quote = re.match(r"(?: {0,3}> ?)+", raw)
+        prefix = quote.group() if quote else ""
+        depth = prefix.count(">")
+        if opening and depth < opening[2]:
+            opening = None
+        fence = re.fullmatch(r" {0,3}(`{3,}|~{3,})(.*)", raw[len(prefix) :])
+        if fence is None:
+            continue
+        marker, info = fence.groups()
+        if opening is None:
+            if marker.startswith("~") or "`" not in info:
+                opening = (index, marker, depth)
+        else:
+            start, token, level = opening
+            if depth == level and marker.startswith(token) and not info.strip(" \t"):
+                examples.update(range(start + 1, index))
+                opening = None
+    return examples
+
+
 def _has_body_findings(body: str) -> bool:
     if "actionable-architecture-row" in body.casefold():
         return True
     # Provider sections can be quoted, collapsed, or represented only by
     # a badge. Do not treat a mention in ordinary prose as a section.
-    for raw in body.splitlines():
+    lines = body.splitlines()
+    examples = _fenced_example_lines(lines)
+    for index, raw in enumerate(lines):
         line = " ".join(raw.split()).lstrip("> ")
         if re.match(r"(?:#{1,6} |<h[1-6]> *)(?:architecture review|outside the diff)\b", line, re.IGNORECASE):
             return True
@@ -3136,6 +3163,11 @@ def _has_body_findings(body: str) -> bool:
         ):
             return True
         label = line.removeprefix("<summary>").lstrip(" *\u26a0\ufe0f")
+        # A counted review section can carry findings without an inline thread.
+        heading = re.sub(r"^(?:#{1,6} |<h[1-6]> *)", "", label).lstrip(" *\u26a0\ufe0f")
+        heading = re.sub(r"</(?:summary|h[1-6])>$", "", heading).rstrip(" *:")
+        if index not in examples and re.fullmatch(r"additional findings[*]* *\([1-9][0-9]*\)", heading):
+            return True
         if re.match(r"(?:#{1,6} |<h[1-6]> *)?failed pre-merge checks[*]* *(?:$|[:(]|</(?:summary|h[1-6])>)", label):
             return True
         if re.match(r"outside diff (?:range )?comments *(?:$|[:(\[0-9*]|</summary>)", label):
