@@ -1188,6 +1188,23 @@ def test_ai_review_promoter_rechecks_newest_attempt_around_label_write(
     assert output_path.read_text(encoding="utf-8") == "promoted=true\n"
 
 
+def _promotion_history(change: str, label_written: bool) -> list[dict[str, Any]]:
+    if not label_written or change == "unconfirmed":
+        return []
+    other = {**_ready_event(), "id": 3, "actor": {"login": "maintainer", "type": "User", "id": 123}}
+    if change == "replacement":
+        return [_ready_event(), {**other, "event": "unlabeled", "id": 2}, other]
+    return [other] if change == "foreign" else [_ready_event()]
+
+
+def _promotion_run(run: dict[str, Any], change: str, label_written: bool) -> dict[str, Any]:
+    observed = json.loads(json.dumps(run))
+    if label_written and change == "run":
+        observed["status"] = "completed"
+        observed["conclusion"] = "cancelled"
+    return observed
+
+
 @pytest.mark.parametrize(
     "change", ["run", "base", "history", "replacement", "unconfirmed", "foreign", "after", "interrupted"]
 )
@@ -1226,20 +1243,11 @@ def test_ai_review_promoter_rolls_back_when_post_write_run_validation_fails(
         nonlocal label_written
         del token, ambiguous_write
         if path.endswith("/issues/42/events?per_page=100&page=1"):
-            if not label_written or change == "unconfirmed":
-                return []
-            other = {**_ready_event(), "id": 3, "actor": {"login": "maintainer", "type": "User", "id": 123}}
-            if change == "replacement":
-                return [_ready_event(), {**other, "event": "unlabeled", "id": 2}, other]
-            return [other] if change == "foreign" else [_ready_event()]
+            return _promotion_history(change, label_written)
         if path.endswith("/pulls/42"):
             return json.loads(json.dumps(pull))
         if path.endswith("/actions/runs/456"):
-            observed = json.loads(json.dumps(run))
-            if label_written and change == "run":
-                observed["status"] = "completed"
-                observed["conclusion"] = "cancelled"
-            return observed
+            return _promotion_run(run, change, label_written)
         if path.endswith("/issues/42/labels") and method == "POST":
             assert payload == {"labels": ["ai-review-ready"]}
             pull["labels"].append({"name": "ai-review-ready"})
