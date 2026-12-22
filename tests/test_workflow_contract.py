@@ -779,6 +779,19 @@ def test_pr_head_execution_is_read_only_secret_free_and_without_oidc() -> None:
             }
             assert permissions == {"contents": "read", "pull-requests": "write"}
             continue
+        if job_id in {"codex-evidence", "findings-resolved"}:
+            # These jobs read review evidence and check out nothing but the immutable platform.
+            assert workflow_name.startswith("merge-gate-")
+            assert [step["with"] for step in checkout_steps] == [
+                {
+                    "repository": "${{ job.workflow_repository }}",
+                    "ref": "${{ job.workflow_sha }}",
+                    "path": "platform",
+                    "persist-credentials": False,
+                }
+            ]
+            assert set(permissions.values()) == {"read"} and "id-token" not in permissions
+            continue
         assert permissions == {"contents": "read"}, (workflow_name, job_id, permissions)
         assert "id-token" not in permissions
         serialized = json.dumps(job)

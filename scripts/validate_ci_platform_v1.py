@@ -50,7 +50,6 @@ REQUIRED_JOBS = {
     "security",
     "runtime-evidence",
     "coverage",
-    "coderabbit-evidence",
     "codex-evidence",
     "findings-resolved",
     "merge",
@@ -304,7 +303,10 @@ def _require_provider_recovery(blockers: object) -> None:
             "Codex is the only required review provider. It remains disabled until a hosted canary "
             "proves its exact native review and App delivery shapes and complete resolved-thread "
             "behavior, and then only an exact current native review body of PASS followed by App "
-            "delivery can pass. Synthetic PASS envelopes are forbidden. A missing, pending, stale, "
+            "delivery can pass. Synthetic PASS envelopes are forbidden. The merge gate instead reads the "
+            "live App-owned summary, which must report a completed review of the exact head without "
+            "findings. A draft, a newer run of the same gate or a summary edited by anyone else must "
+            "block. A missing, pending, stale, "
             "rate-limited or ambiguous Codex review must block, and no other service or person can "
             "stand in for it. Before activation, retain authenticated hosted evidence that a blocked "
             "review recovers only through a fresh review of the exact head and that a review of an "
@@ -991,6 +993,70 @@ def validate_profile_contract(root: Path, *, as_of: dt.datetime | None = None) -
         )
 
 
+REVIEW_LANES = ("deterministic", "security", "runtime-evidence", "coverage")
+REVIEW_JOBS: dict[str, tuple[str, str, tuple[str, ...], tuple[str, ...]]] = {
+    "codex-evidence": (
+        "Koios CI / Codex evidence",
+        "Read live Codex evidence for the exact head",
+        ("codex",),
+        (),
+    ),
+    # A re-run keeps results that passed earlier, so the last job reads the review again.
+    "findings-resolved": (
+        "Koios CI / findings resolved",
+        "Recheck the review and require resolved findings",
+        ("codex", "threads"),
+        ("codex-evidence",),
+    ),
+}
+
+
+def expected_review_job(job_id: str) -> dict[str, Any]:
+    """Return the only accepted shape of a job that may hold the read-only token."""
+    name, title, readers, reviews = REVIEW_JOBS[job_id]
+    lanes = [*REVIEW_LANES, *reviews]
+    return {
+        "name": name,
+        "needs": ["fast-scope", "final-candidate", *lanes],
+        "if": " && ".join(
+            [
+                SOURCE_JOB_GUARD,
+                "needs.final-candidate.result == 'success'",
+                "needs.final-candidate.outputs.admitted == 'true'",
+                *[f"needs.{lane}.result == 'success'" for lane in lanes],
+            ]
+        ),
+        "runs-on": "ubuntu-24.04",
+        "timeout-minutes": 5,
+        "permissions": dict.fromkeys(("actions", "contents", "pull-requests"), "read"),
+        "steps": [
+            {
+                "name": "Check out immutable platform source",
+                "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+                "with": {
+                    "repository": "${{ job.workflow_repository }}",
+                    "ref": "${{ job.workflow_sha }}",
+                    "path": "platform",
+                    "persist-credentials": False,
+                },
+            },
+            {
+                "name": "Set up pinned Python",
+                "uses": "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
+                "with": {"python-version": "3.12.13"},
+            },
+            {
+                "name": title,
+                "shell": "bash",
+                "env": {"GITHUB_TOKEN": "${{ github.token }}"},
+                "run": "".join(
+                    f"python -I -B platform/scripts/review_evidence.py --reader {reader}\n" for reader in readers
+                ),
+            },
+        ],
+    }
+
+
 LOCKED_INSTALL = (
     "python -I -m pip --isolated install --disable-pip-version-check --only-binary=:all: "
     "--require-hashes --force-reinstall --requirement "
@@ -1015,226 +1081,260 @@ def validate_toolchain_lock(root: Path) -> None:
             raise ValueError("platform wheel lock differs from direct requirements")
 
 
-def validate_workflow(root: Path) -> None:
-    if not (root / "scripts/merge_gate_policy.py").is_file() or not (root / "scripts/profile_runner.py").is_file():
-        raise ValueError("authoritative merge-gate scripts are missing")
-    validate_toolchain_lock(root)
-    for profile, filename in PROFILE_WORKFLOWS.items():
-        path = root / ".github" / "workflows" / filename
-        workflow = load_yaml(path)
-        events = workflow.get("on")
-        if workflow.get("name") != PROFILE_WORKFLOW_NAMES[profile]:
-            raise ValueError("merge gate has an unstable profile-qualified workflow name")
-        if events != {"pull_request": None, "merge_group": None}:
-            raise ValueError("source-bound merge gate must use only unfiltered pull_request and merge_group")
-        if workflow.get("permissions") != {"contents": "read"}:
-            raise ValueError("merge gate default permissions must be read-only")
-        if workflow.get("env") != {"CI_PLATFORM_PROFILE": profile}:
-            raise ValueError("merge gate profile does not match its immutable source path")
-        if f"merge-gate-v1-{profile}-" not in str(workflow.get("concurrency", {}).get("group", "")):
-            raise ValueError("merge gate concurrency is not profile-scoped")
-        if "cancel-in-progress" in workflow.get("concurrency", {}):
-            raise ValueError("ruleset workflow must not configure cancel-in-progress")
-        jobs = workflow.get("jobs")
-        if not isinstance(jobs, dict) or set(jobs) != REQUIRED_JOBS:
-            raise ValueError("merge gate job topology is not closed")
-        for job_id, job in jobs.items():
-            if not isinstance(job, dict):
-                raise ValueError("merge gate has malformed job")
-            if not source_job_is_suppressed(job.get("if")):
-                raise ValueError(f"merge gate job {job_id} lacks the fail-closed source repository guard")
-        setup_python_steps = [
-            step
-            for job in jobs.values()
-            if isinstance(job, dict)
-            for step in job.get("steps", [])
-            if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/setup-python@")
-        ]
-        if not setup_python_steps or any(
-            step.get("with", {}).get("python-version") != "3.12.13" for step in setup_python_steps
-        ):
-            raise ValueError("merge gate control-plane Python patch version is not immutable")
-        for lane in ("fast-deterministic", "deterministic", "security", "runtime-evidence", "coverage"):
-            installs = [step for step in jobs[lane]["steps"] if str(step.get("name", "")).startswith("Install pinned ")]
-            expected = LOCKED_INSTALL + "platform/" + LINUX_LOCK + "\npython -I -m pip check"
-            if len(installs) != 1 or installs[0] != {
-                "name": {
-                    "fast-deterministic": "Install pinned platform-only fast tools",
-                    "coverage": "Install pinned verifier-only dependencies",
-                    "runtime-evidence": "Install pinned runtime supervisor dependencies",
-                }.get(lane, "Install pinned platform runner dependencies"),
-                "shell": "bash",
-                "run": expected + "\n",
-            }:
-                raise ValueError(f"{lane} requires the locked platform toolchain")
-        selected_profile = jobs["fast-scope"].get("outputs", {}).get("profile")
-        if "strategy" in jobs["deterministic"] or selected_profile != "${{ steps.scope.outputs.profile }}":
-            raise ValueError("merge gate must select one source-owned profile")
-        policy_steps = [
-            step
-            for step in jobs["fast-scope"].get("steps", [])
-            if isinstance(step, dict) and "merge_gate_policy.py" in str(step.get("run", ""))
-        ]
-        if len(policy_steps) != 1:
-            raise ValueError("merge gate does not execute the authoritative policy model")
-        fast_job = jobs["fast-deterministic"]
-        fast_raw = json.dumps(fast_job, sort_keys=True)
-        fast_step_names = [step.get("name") for step in fast_job.get("steps", []) if isinstance(step, dict)]
-        expected_fast_step_names = [
-            "Check out immutable platform source",
-            "Check out exact untrusted target",
-            "Set up pinned Python",
-            "Install pinned platform-only fast tools",
-            "Run bounded format lint and protected manifest validation",
-            "Scan all tracked bytes for secrets",
-            "Fail closed pending protected affected-test supervisor canary",
-        ]
-        forbidden_fast_commands = (
-            "run_isolated_runtime.py",
-            "run_test_policy.py",
-            "python -m bandit",
-            "pip-audit",
-            "target/requirements",
-            "node_modules",
-            "python -m pytest",
-            "invoke-pester",
-        )
-        if (
-            fast_job.get("needs") != "fast-scope"
-            or fast_job.get("if") != f"{SOURCE_JOB_GUARD} && needs.fast-scope.result == 'success'"
-            or "final-candidate" in fast_raw
-            or "profile_runner.py --execute" not in fast_raw
-            or "--lane deterministic" not in fast_raw
-            or "secret_scan.py" not in fast_raw
-            or "pending protected affected-test supervisor canary" not in fast_raw
-            or fast_step_names != expected_fast_step_names
-            or any(command in fast_raw.lower() for command in forbidden_fast_commands)
-        ):
-            raise ValueError("always-on fast deterministic lane is not fail-closed and scope-bound")
-        for job_id in ("deterministic", "security", "runtime-evidence", "coverage"):
-            job = jobs[job_id]
-            if (
-                "final-candidate" not in job.get("needs", [])
-                or "needs.final-candidate.result == 'success'" not in str(job.get("if", ""))
-                or "needs.final-candidate.outputs.admitted == 'true'" not in str(job.get("if", ""))
-            ):
-                raise ValueError("heavy profile execution is not final-candidate gated")
-            steps = job.get("steps", [])
-            platform_steps = [
-                step for step in steps if isinstance(step, dict) and step.get("with", {}).get("path") == "platform"
-            ]
-            if len(platform_steps) != 1 or platform_steps[0].get("with") != {
-                "repository": "${{ job.workflow_repository }}",
-                "ref": "${{ job.workflow_sha }}",
-                "path": "platform",
-                "persist-credentials": False,
-            }:
-                raise ValueError("immutable platform source checkout is not bound to job.workflow_sha")
-            target_steps = [
-                step for step in steps if isinstance(step, dict) and step.get("with", {}).get("path") == "target"
-            ]
-            if len(target_steps) != 1 or target_steps[0].get("with") != {
-                "ref": "${{ needs.fast-scope.outputs.head_sha }}",
-                "fetch-depth": 0,
-                "path": "target",
-                "persist-credentials": False,
-            }:
-                raise ValueError("profile execution target is not bound to the exact event head")
-        runner_steps = [
-            step
-            for step in jobs["deterministic"].get("steps", [])
-            if isinstance(step, dict) and step.get("name") == "Run deterministic profile"
-        ]
-        if (
-            len(runner_steps) != 1
-            or "profile_runner.py --execute" not in str(runner_steps[0].get("run", ""))
-            or "--lane deterministic" not in str(runner_steps[0].get("run", ""))
-        ):
-            raise ValueError("profile execution is not authoritatively wired")
-        security_steps = jobs["security"].get("steps", [])
-        required_security = [
-            step
-            for step in security_steps
-            if isinstance(step, dict) and step.get("name") == "Run required security profile"
-        ]
-        not_applicable_security = [
-            step
-            for step in security_steps
-            if isinstance(step, dict) and step.get("name") == "Record explicit security not-applicable"
-        ]
-        if (
-            len(required_security) != 1
-            or "--lane security" not in str(required_security[0].get("run", ""))
-            or len(not_applicable_security) != 1
-            or "not-applicable" not in str(not_applicable_security[0].get("run", ""))
-        ):
-            raise ValueError("merge gate security applicability handling is incomplete")
-        runtime_raw = json.dumps(jobs["runtime-evidence"], sort_keys=True)
-        coverage_raw = json.dumps(jobs["coverage"], sort_keys=True)
-        if (
-            "run_isolated_runtime.py" not in runtime_raw
-            or "upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a" not in runtime_raw
-            or "/var/run/docker.sock" in runtime_raw
-            or "python -I -B platform/scripts/verify_runtime_evidence.py" not in coverage_raw
-            or "download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c" not in coverage_raw
-            or "pending unforgeable target-supervisor hosted canary" not in coverage_raw
-        ):
-            raise ValueError("isolated runtime evidence is not fresh-verified and fail-closed")
-        terminal = jobs["merge"]
-        if terminal.get("name") != "CI / required" or terminal.get("if") != f"{SOURCE_JOB_GUARD} && always()":
-            raise ValueError("merge gate has no stable fail-closed terminal job")
-        terminal_needs = terminal.get("needs", [])
-        if set(terminal_needs) != REQUIRED_JOBS - {"merge"}:
-            raise ValueError("terminal gate does not consume every admission lane")
-        terminal_steps = terminal.get("steps", [])
-        expected_terminal_assertions = {
-            f"test '${{{{ needs.{job_id}.result }}}}' = success" for job_id in terminal_needs
-        }
-        expected_terminal_assertions.add("test '${{ needs.final-candidate.outputs.admitted }}' = true")
-        if (
-            len(terminal_steps) != 1
-            or not isinstance(terminal_steps[0], dict)
-            or terminal_steps[0].get("name") != "Enforce one stable fail-closed admission result"
-            or terminal_steps[0].get("shell") != "bash"
-            or {line.strip() for line in str(terminal_steps[0].get("run", "")).splitlines() if line.strip()}
-            != expected_terminal_assertions
-        ):
-            raise ValueError("terminal gate aggregation does not reject every non-success result and admitted=false")
-        raw = path.read_text(encoding="utf-8").lower()
-        forbidden_capabilities = (
-            "secrets.",
-            "github.token",
-            "statuses: write",
-            "checks: write",
-            "pull_request_target",
-            "workflow_dispatch",
-            "props.ci_profile",
-        )
-        for forbidden in forbidden_capabilities:
-            if forbidden in raw:
-                raise ValueError(f"untrusted merge gate contains forbidden capability: {forbidden}")
-        for job in jobs.values():
-            if not isinstance(job, dict):
-                raise ValueError("merge gate has malformed job")
-            permissions = job.get("permissions")
-            if not isinstance(permissions, dict) or any(
-                value not in {"read", "none"} for value in permissions.values()
-            ):
-                raise ValueError("untrusted merge gate job has non-read permission")
-            for step in job.get("steps", []):
-                if not isinstance(step, dict) or "uses" not in step:
-                    continue
-                reference = str(step["uses"])
-                if reference.startswith("./"):
-                    raise ValueError("untrusted merge gate may not use local actions")
-                if "@" not in reference or not SHA.fullmatch(reference.rsplit("@", 1)[1]):
-                    raise ValueError("merge gate action is not full-SHA pinned")
+def _affected_test_stop_is_closed(step: dict[str, Any]) -> bool:
+    """Affected-test selection has no authority. Only the full-suite profile may pass without it."""
+    return step.get("if") == "needs.fast-scope.outputs.profile != 'python'" and str(
+        step.get("run", "")
+    ).rstrip().endswith("exit 1")
 
-    generated = generated_workflows(root)
-    for generated_path, expected in generated.items():
-        if not generated_path.is_file() or generated_path.read_text(encoding="utf-8") != expected:
-            raise ValueError(f"generated merge-gate workflow drift: {generated_path.name}")
 
+def _check_gate_header(workflow: dict[str, Any], profile: str) -> None:
+    """Pin the name, triggers, permissions, profile and concurrency."""
+    events = workflow.get("on")
+    if workflow.get("name") != PROFILE_WORKFLOW_NAMES[profile]:
+        raise ValueError("merge gate has an unstable profile-qualified workflow name")
+    if events != {"pull_request": None, "merge_group": None}:
+        raise ValueError("source-bound merge gate must use only unfiltered pull_request and merge_group")
+    if workflow.get("permissions") != {"contents": "read"}:
+        raise ValueError("merge gate default permissions must be read-only")
+    if workflow.get("env") != {"CI_PLATFORM_PROFILE": profile}:
+        raise ValueError("merge gate profile does not match its immutable source path")
+    if f"merge-gate-v1-{profile}-" not in str(workflow.get("concurrency", {}).get("group", "")):
+        raise ValueError("merge gate concurrency is not profile-scoped")
+    if "cancel-in-progress" in workflow.get("concurrency", {}):
+        raise ValueError("ruleset workflow must not configure cancel-in-progress")
+
+
+def _closed_gate_jobs(workflow: dict[str, Any]) -> dict[str, Any]:
+    """Return the closed job set after checking guards and the control-plane Python."""
+    jobs = workflow.get("jobs")
+    if not isinstance(jobs, dict) or set(jobs) != REQUIRED_JOBS:
+        raise ValueError("merge gate job topology is not closed")
+    for job_id, job in jobs.items():
+        if not isinstance(job, dict):
+            raise ValueError("merge gate has malformed job")
+        if not source_job_is_suppressed(job.get("if")):
+            raise ValueError(f"merge gate job {job_id} lacks the fail-closed source repository guard")
+    setup_python_steps = [
+        step
+        for job in jobs.values()
+        if isinstance(job, dict)
+        for step in job.get("steps", [])
+        if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/setup-python@")
+    ]
+    if not setup_python_steps or any(
+        step.get("with", {}).get("python-version") != "3.12.13" for step in setup_python_steps
+    ):
+        raise ValueError("merge gate control-plane Python patch version is not immutable")
+    return jobs
+
+
+def _check_gate_toolchain_and_scope(jobs: dict[str, Any]) -> None:
+    """Require locked tools and one source-owned policy decision."""
+    for lane in ("fast-deterministic", "deterministic", "security", "runtime-evidence", "coverage"):
+        installs = [step for step in jobs[lane]["steps"] if str(step.get("name", "")).startswith("Install pinned ")]
+        expected = LOCKED_INSTALL + "platform/" + LINUX_LOCK + "\npython -I -m pip check"
+        if len(installs) != 1 or installs[0] != {
+            "name": {
+                "fast-deterministic": "Install pinned platform-only fast tools",
+                "coverage": "Install pinned verifier-only dependencies",
+                "runtime-evidence": "Install pinned runtime supervisor dependencies",
+            }.get(lane, "Install pinned platform runner dependencies"),
+            "shell": "bash",
+            "run": expected + "\n",
+        }:
+            raise ValueError(f"{lane} requires the locked platform toolchain")
+    selected_profile = jobs["fast-scope"].get("outputs", {}).get("profile")
+    if "strategy" in jobs["deterministic"] or selected_profile != "${{ steps.scope.outputs.profile }}":
+        raise ValueError("merge gate must select one source-owned profile")
+    policy_steps = [
+        step
+        for step in jobs["fast-scope"].get("steps", [])
+        if isinstance(step, dict) and "merge_gate_policy.py" in str(step.get("run", ""))
+    ]
+    if len(policy_steps) != 1:
+        raise ValueError("merge gate does not execute the authoritative policy model")
+
+
+def _check_fast_lane(fast_job: dict[str, Any]) -> None:
+    """Keep the always-on lane bounded and closed."""
+    fast_raw = json.dumps(fast_job, sort_keys=True)
+    fast_step_names = [step.get("name") for step in fast_job.get("steps", []) if isinstance(step, dict)]
+    expected_fast_step_names = [
+        "Check out immutable platform source",
+        "Check out exact untrusted target",
+        "Set up pinned Python",
+        "Install pinned platform-only fast tools",
+        "Run bounded format lint and protected manifest validation",
+        "Scan all tracked bytes for secrets",
+        "Fail closed pending protected affected-test supervisor canary",
+    ]
+    forbidden_fast_commands = (
+        "run_isolated_runtime.py",
+        "run_test_policy.py",
+        "python -m bandit",
+        "pip-audit",
+        "target/requirements",
+        "node_modules",
+        "python -m pytest",
+        "invoke-pester",
+    )
+    if (
+        fast_job.get("needs") != "fast-scope"
+        or fast_job.get("if") != f"{SOURCE_JOB_GUARD} && needs.fast-scope.result == 'success'"
+        or "final-candidate" in fast_raw
+        or "profile_runner.py --execute" not in fast_raw
+        or "--lane deterministic" not in fast_raw
+        or "secret_scan.py" not in fast_raw
+        or "pending protected affected-test supervisor canary" not in fast_raw
+        or not _affected_test_stop_is_closed(fast_job["steps"][-1])
+        or fast_step_names != expected_fast_step_names
+        or any(command in fast_raw.lower() for command in forbidden_fast_commands)
+    ):
+        raise ValueError("always-on fast deterministic lane is not fail-closed and scope-bound")
+
+
+def _check_heavy_lanes(jobs: dict[str, Any]) -> None:
+    """Bind every quality lane to admission, the platform SHA and the exact head."""
+    for job_id in REVIEW_LANES:
+        job = jobs[job_id]
+        if (
+            "final-candidate" not in job.get("needs", [])
+            or "needs.final-candidate.result == 'success'" not in str(job.get("if", ""))
+            or "needs.final-candidate.outputs.admitted == 'true'" not in str(job.get("if", ""))
+        ):
+            raise ValueError("heavy profile execution is not final-candidate gated")
+        steps = job.get("steps", [])
+        platform_steps = [
+            step for step in steps if isinstance(step, dict) and step.get("with", {}).get("path") == "platform"
+        ]
+        if len(platform_steps) != 1 or platform_steps[0].get("with") != {
+            "repository": "${{ job.workflow_repository }}",
+            "ref": "${{ job.workflow_sha }}",
+            "path": "platform",
+            "persist-credentials": False,
+        }:
+            raise ValueError("immutable platform source checkout is not bound to job.workflow_sha")
+        target_steps = [
+            step for step in steps if isinstance(step, dict) and step.get("with", {}).get("path") == "target"
+        ]
+        if len(target_steps) != 1 or target_steps[0].get("with") != {
+            "ref": "${{ needs.fast-scope.outputs.head_sha }}",
+            "fetch-depth": 0,
+            "path": "target",
+            "persist-credentials": False,
+        }:
+            raise ValueError("profile execution target is not bound to the exact event head")
+    for job_id in REVIEW_JOBS:
+        if jobs[job_id] != expected_review_job(job_id):
+            raise ValueError(f"merge gate job {job_id} is not the closed read-only review reader")
+
+
+def _check_profile_lanes(jobs: dict[str, Any]) -> None:
+    """Require the authoritative deterministic, review and security steps."""
+    runner_steps = [
+        step
+        for step in jobs["deterministic"].get("steps", [])
+        if isinstance(step, dict) and step.get("name") == "Run deterministic profile"
+    ]
+    if (
+        len(runner_steps) != 1
+        or "profile_runner.py --execute" not in str(runner_steps[0].get("run", ""))
+        or "--lane deterministic" not in str(runner_steps[0].get("run", ""))
+    ):
+        raise ValueError("profile execution is not authoritatively wired")
+    security_steps = jobs["security"].get("steps", [])
+    required_security = [
+        step
+        for step in security_steps
+        if isinstance(step, dict) and step.get("name") == "Run required security profile"
+    ]
+    not_applicable_security = [
+        step
+        for step in security_steps
+        if isinstance(step, dict) and step.get("name") == "Record explicit security not-applicable"
+    ]
+    if (
+        len(required_security) != 1
+        or "--lane security" not in str(required_security[0].get("run", ""))
+        or len(not_applicable_security) != 1
+        or "not-applicable" not in str(not_applicable_security[0].get("run", ""))
+    ):
+        raise ValueError("merge gate security applicability handling is incomplete")
+
+
+def _check_runtime_lanes(jobs: dict[str, Any]) -> None:
+    """Require fresh verification of isolated runtime evidence."""
+    runtime_raw = json.dumps(jobs["runtime-evidence"], sort_keys=True)
+    coverage_raw = json.dumps(jobs["coverage"], sort_keys=True)
+    if (
+        "run_isolated_runtime.py" not in runtime_raw
+        or "upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a" not in runtime_raw
+        or "/var/run/docker.sock" in runtime_raw
+        or "python -I -B platform/scripts/verify_runtime_evidence.py" not in coverage_raw
+        or "download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c" not in coverage_raw
+        or "pending unforgeable target-supervisor hosted canary" not in coverage_raw
+    ):
+        raise ValueError("isolated runtime evidence is not fresh-verified and fail-closed")
+
+
+def _check_terminal(terminal: dict[str, Any]) -> None:
+    """Require one terminal job that rejects every non-success result."""
+    if terminal.get("name") != "CI / required" or terminal.get("if") != f"{SOURCE_JOB_GUARD} && always()":
+        raise ValueError("merge gate has no stable fail-closed terminal job")
+    terminal_needs = terminal.get("needs", [])
+    if set(terminal_needs) != REQUIRED_JOBS - {"merge"}:
+        raise ValueError("terminal gate does not consume every admission lane")
+    terminal_steps = terminal.get("steps", [])
+    expected_terminal_assertions = {f"test '${{{{ needs.{job_id}.result }}}}' = success" for job_id in terminal_needs}
+    expected_terminal_assertions.add("test '${{ needs.final-candidate.outputs.admitted }}' = true")
+    if (
+        len(terminal_steps) != 1
+        or not isinstance(terminal_steps[0], dict)
+        or terminal_steps[0].get("name") != "Enforce one stable fail-closed admission result"
+        or terminal_steps[0].get("shell") != "bash"
+        or {line.strip() for line in str(terminal_steps[0].get("run", "")).splitlines() if line.strip()}
+        != expected_terminal_assertions
+    ):
+        raise ValueError("terminal gate aggregation does not reject every non-success result and admitted=false")
+
+
+def _check_gate_capabilities(raw: str, jobs: dict[str, Any]) -> None:
+    """Reject secrets, writes, mutable actions and any token outside the review jobs."""
+    # The closed review jobs above are the only place that may read the job token.
+    if raw.count("github.token") != len(REVIEW_JOBS):
+        raise ValueError("untrusted merge gate contains forbidden capability: github.token")
+    forbidden_capabilities = (
+        "secrets.",
+        "statuses: write",
+        "checks: write",
+        "pull_request_target",
+        "workflow_dispatch",
+        "props.ci_profile",
+        # It would report a failed evidence job to the terminal job as a success.
+        "continue-on-error",
+    )
+    for forbidden in forbidden_capabilities:
+        if forbidden in raw:
+            raise ValueError(f"untrusted merge gate contains forbidden capability: {forbidden}")
+    for job in jobs.values():
+        if not isinstance(job, dict):
+            raise ValueError("merge gate has malformed job")
+        permissions = job.get("permissions")
+        if not isinstance(permissions, dict) or any(value not in {"read", "none"} for value in permissions.values()):
+            raise ValueError("untrusted merge gate job has non-read permission")
+        for step in job.get("steps", []):
+            if not isinstance(step, dict) or "uses" not in step:
+                continue
+            reference = str(step["uses"])
+            if reference.startswith("./"):
+                raise ValueError("untrusted merge gate may not use local actions")
+            if "@" not in reference or not SHA.fullmatch(reference.rsplit("@", 1)[1]):
+                raise ValueError("merge gate action is not full-SHA pinned")
+
+
+def _continuous_steps(root: Path) -> list[Any]:
+    """Return the steps of the single source repository gate."""
     continuous = load_yaml(root / ".github/workflows/continuous-validation.yml")
     continuous_events = continuous.get("on")
     expected_continuous_events = {
@@ -1253,7 +1353,14 @@ def validate_workflow(root: Path) -> None:
     continuous_job = continuous_jobs.get("validation", {})
     if not isinstance(continuous_job, dict) or continuous_job.get("name") != "Koios CI / source validation":
         raise ValueError("continuous validation has no stable source repository job")
-    continuous_steps = continuous_job.get("steps", [])
+    steps = continuous_job.get("steps", [])
+    if not isinstance(steps, list):
+        raise ValueError("continuous validation has no stable source repository job")
+    return steps
+
+
+def _check_continuous_runtime(continuous_steps: list[Any]) -> None:
+    """Require the pinned interpreter, hash-locked tools and structural validation."""
     setup_steps = [
         step for step in continuous_steps if isinstance(step, dict) and step.get("name") == "Set up pinned Python"
     ]
@@ -1288,6 +1395,10 @@ def validate_workflow(root: Path) -> None:
         or "--structural-only" not in str(validate_steps[0].get("run", ""))
     ):
         raise ValueError("continuous validation does not provision its pinned structural runtime")
+
+
+def _check_continuous_commands(continuous_steps: list[Any]) -> None:
+    """Require every substantive source check in both plugin modes."""
     expected_source_commands = {
         "Reject generated workflow drift": "python scripts/generate_merge_gate_profiles.py --root . --check",
         "Validate immutable platform contract": "python scripts/validate_ci_platform_v1.py --root . --structural-only",
@@ -1316,6 +1427,9 @@ def validate_workflow(root: Path) -> None:
     ].get("env") != {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}:
         raise ValueError("continuous validation pytest plugin matrix is incomplete")
 
+
+def _check_source_admission(root: Path) -> None:
+    """Allow no other workflow to run source events in this repository."""
     source_triggers = {"pull_request", "merge_group", "push", "schedule"}
     internal_source_workflow = "continuous-validation.yml"
     workflow_directory = root / ".github" / "workflows"
@@ -1348,6 +1462,10 @@ def validate_workflow(root: Path) -> None:
                 "continuous validation is not the sole source repository admission-capable gate: "
                 f"{candidate_path.name} has an unsuppressed source-triggered job"
             )
+
+
+def _check_legacy_workflows(root: Path) -> None:
+    """Keep the replaced workflows inactive."""
     legacy = load_yaml(root / ".github/workflows/required.yml")
     legacy_events = legacy.get("on")
     legacy_job = legacy.get("jobs", {}).get("required", {})
@@ -1361,6 +1479,36 @@ def validate_workflow(root: Path) -> None:
     reusable = load_yaml(root / ".github/workflows/reusable-final.yml")
     if reusable.get("name") != "LEGACY / inactive reusable final evidence":
         raise ValueError("legacy reusable workflow is not clearly deactivated for v1")
+
+
+def _validate_merge_gate(path: Path, profile: str) -> None:
+    workflow = load_yaml(path)
+    _check_gate_header(workflow, profile)
+    jobs = _closed_gate_jobs(workflow)
+    _check_gate_toolchain_and_scope(jobs)
+    _check_fast_lane(jobs["fast-deterministic"])
+    _check_heavy_lanes(jobs)
+    _check_profile_lanes(jobs)
+    _check_runtime_lanes(jobs)
+    _check_terminal(jobs["merge"])
+    _check_gate_capabilities(path.read_text(encoding="utf-8").lower(), jobs)
+
+
+def validate_workflow(root: Path) -> None:
+    if not (root / "scripts/merge_gate_policy.py").is_file() or not (root / "scripts/profile_runner.py").is_file():
+        raise ValueError("authoritative merge-gate scripts are missing")
+    validate_toolchain_lock(root)
+    for profile, filename in PROFILE_WORKFLOWS.items():
+        _validate_merge_gate(root / ".github" / "workflows" / filename, profile)
+    for generated_path, expected in generated_workflows(root).items():
+        if not generated_path.is_file() or generated_path.read_text(encoding="utf-8") != expected:
+            raise ValueError(f"generated merge-gate workflow drift: {generated_path.name}")
+
+    continuous_steps = _continuous_steps(root)
+    _check_continuous_runtime(continuous_steps)
+    _check_continuous_commands(continuous_steps)
+    _check_source_admission(root)
+    _check_legacy_workflows(root)
 
 
 def validate_quality_map(root: Path) -> None:

@@ -24,7 +24,8 @@ PROFILE_WORKFLOWS = {
     "powershell": ".github/workflows/merge-gate-powershell-v1.yml",
     "critical-ml": ".github/workflows/merge-gate-critical-ml-v1.yml",
 }
-PROVIDER_STATES = {"success", "failure", "pending", "timeout", "missing", "rate-limited"}
+# Later releases add the other profiles. See x-first-release in contract/v1.json.
+RELEASED_PROFILES = {"python"}
 SHA = re.compile(r"^[0-9a-f]{40}$")
 WORKFLOW_REPOSITORY = "koios-ai/ci-platform"
 MAX_CHANGED_PATHS = 5_000
@@ -211,6 +212,23 @@ def dependency_paths(changed_files: Any) -> set[str] | None:
     return paths
 
 
+def _pull_request_blocker(context: dict[str, Any], event: dict[str, Any], profile: str) -> tuple[str, str]:
+    """Return the blocker, if any, and the diagnostic Dependabot digest."""
+    pull_request = event["pull_request"]
+    # Drafts run the quality lanes. The live review readers reject a draft.
+    if type(pull_request.get("draft")) is not bool or event.get("action") == "ready_for_review":
+        return "draft-to-ready-hosted-rerun-canary", ""
+    runtime = _mapping(context.get("runtime", {}), "runtime")
+    if _mentions_dependabot(pull_request.get("user")) or _mentions_dependabot(event.get("sender")) or _bot_run(runtime):
+        digest = _dependabot_scope(context, runtime)
+        if digest is None:
+            return "dependabot-identity-or-scope-unverified", ""
+        return "dependabot-no-secret-finalization", digest
+    if profile not in RELEASED_PROFILES:
+        return "profile-not-in-first-release", ""
+    return "", ""
+
+
 def evaluate(context: dict[str, Any]) -> dict[str, Any]:
     """Evaluate one GitHub event without network calls, secrets, or mutable state."""
     profile = context.get("default_profile")
@@ -219,6 +237,8 @@ def evaluate(context: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("profile selection is not source-owned")
     profile = str(profile)
     _workflow_provenance(context, profile)
+    if "providers" in context or "final_candidate" in context:
+        raise ValueError("review evidence is read live and is never a scope input")
 
     event_name = context.get("event_name")
     if event_name not in {"pull_request", "merge_group"}:
@@ -233,7 +253,6 @@ def evaluate(context: dict[str, Any]) -> dict[str, Any]:
     result: dict[str, Any] = {
         "profile": profile,
         "admitted": False,
-        "provider_results": {},
         "dependabot_scope_digest": "",
         **lanes,
     }
@@ -280,42 +299,8 @@ def evaluate(context: dict[str, Any]) -> dict[str, Any]:
             "concurrency_group": f"merge-gate-v1-{profile}-{repository_id}-pr-{number}",
         }
     )
-    if pull_request.get("draft") is True or event.get("action") == "ready_for_review":
-        result["blocker"] = "draft-to-ready-hosted-rerun-canary"
-        return result
-
-    runtime = _mapping(context.get("runtime", {}), "runtime")
-    if _mentions_dependabot(pull_request.get("user")) or _mentions_dependabot(event.get("sender")) or _bot_run(runtime):
-        digest = _dependabot_scope(context, runtime)
-        if digest is None:
-            result["blocker"] = "dependabot-identity-or-scope-unverified"
-            return result
-        result["dependabot_scope_digest"] = digest
-        result["blocker"] = "dependabot-no-secret-finalization"
-        return result
-
-    final_candidate = context.get("final_candidate")
-    if (
-        not isinstance(final_candidate, dict)
-        or final_candidate.get("admitted") is not True
-        or final_candidate.get("head_sha") != head_sha
-    ):
-        result["blocker"] = "exact-head-finalizer-not-yet-hosted"
-        return result
-    providers = context.get("providers")
-    if not isinstance(providers, dict) or set(providers) != {"coderabbit", "codex"}:
-        result["blocker"] = "provider-native-exact-head-canaries"
-        return result
-    for provider in ("coderabbit", "codex"):
-        state = providers.get(provider)
-        if state not in PROVIDER_STATES:
-            raise ValueError(f"provider {provider} state is malformed")
-        if state != "success":
-            result["blocker"] = f"provider-{provider}-{state}"
-            return result
-    result["provider_results"] = dict(providers)
-    result["admitted"] = True
-    result["blocker"] = ""
+    result["blocker"], result["dependabot_scope_digest"] = _pull_request_blocker(context, event, profile)
+    result["admitted"] = result["blocker"] == ""
     return result
 
 
