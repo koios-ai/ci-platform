@@ -1098,9 +1098,36 @@ def test_interrupted_history_request_is_a_failed_verification(monkeypatch: pytes
         module.paginated_workflow_runs("koios-ai/example", 123, token="redacted")
 
 
+def _promoter_inventory(
+    monkeypatch: pytest.MonkeyPatch,
+    module: ModuleType,
+    pull: dict[str, Any],
+    change: str,
+) -> list[bool]:
+    observed: list[bool] = []
+
+    def request(method: str, path: str, *, token: str, single_page: bool) -> list[dict[str, Any]]:
+        assert method == "GET" and single_page and token == "redacted"
+        assert path == (
+            "/repos/koios-ai/example/pulls?state=open&base=main&sort=created&direction=asc&per_page=100&page=1"
+        )
+        written = {"name": "ai-review-ready"} in pull["labels"]
+        observed.append(written)
+        if written and change == "interrupted":
+            raise ConnectionResetError
+        if change == ("after" if written else "before"):
+            return [pull, {**pull, "number": 43, "draft": True}]
+        return [pull]
+
+    monkeypatch.setattr(module.CORE, "api_request", request)
+    return observed
+
+
+@pytest.mark.parametrize("shared", [False, True])
 def test_ai_review_promoter_rechecks_newest_attempt_around_label_write(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    shared: bool,
 ) -> None:
     module = load_module(
         "promote-ai-review/promote_ai_review.py",
@@ -1145,14 +1172,25 @@ def test_ai_review_promoter_rechecks_newest_attempt_around_label_write(
     )
     monkeypatch.setattr(module.CORE, "assert_newest_prt_attempt", newest)
 
+    inventory = _promoter_inventory(monkeypatch, module, pull, "before" if shared else "stable")
+    if shared:
+        with pytest.raises(ValueError, match="only the current open pull request"):
+            module.main()
+        assert inventory == [False]
+        assert {"name": "ai-review-ready"} not in pull["labels"]
+        assert not output_path.exists()
+        return
     module.main()
+    assert inventory == [False, True]
 
     assert newest_checks == [1, 2, 3]
     assert {"name": "ai-review-ready"} in pull["labels"]
     assert output_path.read_text(encoding="utf-8") == "promoted=true\n"
 
 
-@pytest.mark.parametrize("change", ["run", "base", "history", "replacement", "unconfirmed", "foreign"])
+@pytest.mark.parametrize(
+    "change", ["run", "base", "history", "replacement", "unconfirmed", "foreign", "after", "interrupted"]
+)
 def test_ai_review_promoter_rolls_back_when_post_write_run_validation_fails(
     change: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -1220,11 +1258,15 @@ def test_ai_review_promoter_rolls_back_when_post_write_run_validation_fails(
     )
     monkeypatch.setattr(module.CORE, "assert_newest_prt_attempt", newest)
 
+    inventory = _promoter_inventory(monkeypatch, module, pull, change)
     preserve = change in {"replacement", "unconfirmed", "foreign"}
     with pytest.raises((ValueError, RuntimeError, http.client.IncompleteRead)) as error:
         module.main()
 
     assert newest_checks == ([1, 2] if change == "run" else [1, 2, 3])
+    if change in {"after", "interrupted"}:
+        assert inventory == [False, True]
+        assert "open pull request" in str(error.value)
     if preserve:
         assert "ownership" in str(error.value)
     assert ({"name": "ai-review-ready"} in pull["labels"]) == preserve

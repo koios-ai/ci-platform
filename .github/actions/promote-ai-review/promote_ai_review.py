@@ -529,6 +529,7 @@ def main() -> None:
         token=token,
     )
 
+    CORE.assert_unique_open_head(repository, int(runtime["repository_id"]), number, head_sha, token=token)
     write_started = False
     try:
         write_started = True
@@ -568,6 +569,7 @@ def main() -> None:
             repository=repository,
             token=token,
         )
+        CORE.assert_unique_open_head(repository, int(runtime["repository_id"]), number, head_sha, token=token)
         _confirm_ready_write(repository, number, token=token, before=before)
     except (ValueError, RuntimeError, OSError, http.client.HTTPException):
         if write_started:

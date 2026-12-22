@@ -684,7 +684,12 @@ read back successful, same-run, platform-owned checks, the metadata-only
 immutable platform source, current Actions run, complete workflow history, and
 both checks. It then adds `ai-review-ready`, reads the label back, repeats the
 current-head/run validation and checks the [issue event history](https://docs.github.com/en/rest/issues/events#list-issue-events).
-Newest-attempt validation happens immediately before the label write.
+Before writing the label and again during readback, the promoter checks
+the newest attempt and repeats the publishers' complete open PR inventory.
+A shared head or an incomplete inventory stops promotion. If the label
+was written, the promoter checks ownership before attempting rollback.
+These observations do not cover a later change in PR membership. Recheck
+the PR, revision and lifecycle independently at merge.
 Success and rollback both require exactly one new ready-label transition by
 the GitHub Actions bot compared with the pre-write history. Interrupted
 verification enters rollback. If the event is missing or another writer has
