@@ -391,6 +391,8 @@ jobs:
         shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          PLATFORM_WORKFLOW_SHA: ${{ job.workflow_sha }}
+          PLATFORM_WORKFLOW_PATH: ${{ job.workflow_file_path }}
         run: |
           python -I -B platform/scripts/review_evidence.py --reader codex
 
@@ -420,6 +422,8 @@ jobs:
         shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          PLATFORM_WORKFLOW_SHA: ${{ job.workflow_sha }}
+          PLATFORM_WORKFLOW_PATH: ${{ job.workflow_file_path }}
         run: |
           python -I -B platform/scripts/review_evidence.py --reader codex
           python -I -B platform/scripts/review_evidence.py --reader threads

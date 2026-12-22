@@ -1048,7 +1048,11 @@ def expected_review_job(job_id: str) -> dict[str, Any]:
             {
                 "name": title,
                 "shell": "bash",
-                "env": {"GITHUB_TOKEN": "${{ github.token }}"},
+                "env": {
+                    "GITHUB_TOKEN": "${{ github.token }}",
+                    "PLATFORM_WORKFLOW_SHA": "${{ job.workflow_sha }}",
+                    "PLATFORM_WORKFLOW_PATH": "${{ job.workflow_file_path }}",
+                },
                 "run": "".join(
                     f"python -I -B platform/scripts/review_evidence.py --reader {reader}\n" for reader in readers
                 ),

@@ -24,6 +24,8 @@ PUBLISHER = SCRIPTS.parent / ".github/actions/publish-final-contexts/publish_fin
 SHA = re.compile(r"[0-9a-f]{40}")
 REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}")
 BASE_BRANCH = "main"
+PLATFORM_REPOSITORY = 1319429979
+WORKFLOW_PATH = re.compile(r"\.github/workflows/merge-gate(?:-[a-z]+)*-v1\.yml")
 MAX_BODY = 262_144
 MAX_PAGES = 10
 MAX_EVENT_BYTES = 4 * 1024 * 1024
@@ -79,6 +81,8 @@ class Subject:
     base_sha: str
     run_id: int
     run_attempt: int
+    workflow_sha: str
+    workflow_path: str
 
 
 def _load(name: str, path: Path) -> ModuleType:
@@ -129,6 +133,8 @@ def read_subject(event: Any, environment: Mapping[str, str]) -> Subject:
     name = environment.get("GITHUB_REPOSITORY", "")
     run = environment.get("GITHUB_RUN_ID", "")
     attempt = environment.get("GITHUB_RUN_ATTEMPT", "")
+    workflow_sha = environment.get("PLATFORM_WORKFLOW_SHA", "")
+    workflow_path = environment.get("PLATFORM_WORKFLOW_PATH", "")
     if (
         environment.get("GITHUB_EVENT_NAME") != "pull_request"
         or not REPOSITORY.fullmatch(name)
@@ -140,7 +146,19 @@ def read_subject(event: Any, environment: Mapping[str, str]) -> Subject:
         or not all(re.fullmatch(r"[1-9][0-9]{0,19}", value) for value in (run, attempt))
     ):
         raise EvidenceError("event identity is malformed")
-    return Subject(name, repository["id"], pull["number"], head["sha"], base["sha"], int(run), int(attempt))
+    if not SHA.fullmatch(workflow_sha) or not WORKFLOW_PATH.fullmatch(workflow_path):
+        raise EvidenceError("platform workflow identity is malformed")
+    return Subject(
+        name,
+        repository["id"],
+        pull["number"],
+        head["sha"],
+        base["sha"],
+        int(run),
+        int(attempt),
+        workflow_sha,
+        workflow_path,
+    )
 
 
 def check_pull(subject: Subject, pull: Any) -> None:
@@ -156,6 +174,27 @@ def check_pull(subject: Subject, pull: Any) -> None:
         raise EvidenceError("pull request does not target the protected base")
     if sides["head"].get("sha") != subject.head_sha or sides["base"].get("sha") != subject.base_sha:
         raise EvidenceError("pull request moved after this run started")
+
+
+def check_pinned_workflow(subject: Subject, rules: list[Mapping[str, Any]]) -> None:
+    """Require the live branch rules to pin exactly the platform commit that is running.
+
+    The runner reports only the branch a ruleset workflow was selected from, so
+    a rule without a pin would look the same from inside the job.
+    """
+    required: list[Mapping[str, Any]] = []
+    for rule in rules:
+        if rule.get("type") != "workflows":
+            continue
+        workflows = _mapping(rule.get("parameters"), "workflow rule").get("workflows")
+        if not isinstance(workflows, list) or not all(isinstance(item, Mapping) for item in workflows):
+            raise EvidenceError("workflow rule is malformed")
+        if rule.get("ruleset_source_type") == "Organization":
+            required.extend(item for item in workflows if item.get("repository_id") == PLATFORM_REPOSITORY)
+    if len(required) != 1:
+        raise EvidenceError("the branch rules do not require exactly one platform workflow")
+    if required[0].get("path") != subject.workflow_path or required[0].get("sha") != subject.workflow_sha:
+        raise EvidenceError("the branch rules do not pin the platform commit of this run")
 
 
 def check_shared_head(subject: Subject, pulls: list[Mapping[str, Any]]) -> None:
@@ -392,6 +431,7 @@ class Reader:
     def check_boundary(self, subject: Subject) -> None:
         root = f"/repos/{subject.repository}"
         check_pull(subject, self.get(f"{root}/pulls/{subject.number}"))
+        check_pinned_workflow(subject, self.pages(f"{root}/rules/branches/{BASE_BRANCH}"))
         runs = self.pages(f"{root}/actions/runs?event=pull_request&head_sha={subject.head_sha}", "workflow_runs")
         check_run(subject, self.get(f"{root}/actions/runs/{subject.run_id}"), runs)
         check_shared_head(subject, self.pages(f"{root}/pulls?state=open&sort=created&direction=asc"))

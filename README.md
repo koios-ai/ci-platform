@@ -159,8 +159,8 @@ The property is routing authority only: workflow code never fetches or reads
 custom properties. Hosted readback must prove exactly one expected workflow
 and zero unexpected profile workflows before release.
 
-`scripts/merge_gate_policy.py` validates the closed profile/path pair and
-immutable `workflow_ref`, exact base/head SHA, profile-scoped multipush
+`scripts/merge_gate_policy.py` validates the closed profile/path pair, the
+platform repository and commit, exact base/head SHA, profile-scoped multipush
 cancellation, merge-group behavior, and explicit required/not-applicable
 lanes. It admits only the `python` profile in the first release and rejects
 any caller-supplied review result. If the author, sender or run
@@ -240,8 +240,17 @@ for that head, so re-running an older run cannot hide a newer failure. GitHub
 binds a required workflow's result to the commit, not to the pull request, so
 every reader also blocks while another open pull request has the same head.
 Require resolved conversations in the repository's own branch rules as well,
-because GitHub checks those separately for each pull request. The boundary is
-read again after the evidence. The accepted signals are:
+because GitHub checks those separately for each pull request.
+
+For a ruleset workflow GitHub reports the branch it was selected from as
+`workflow_ref`, even when the rule pins a commit. So the reference cannot show
+whether the rule is pinned. Every reader therefore reads the live rules of
+`main` and requires exactly one organization rule entry for this platform,
+pinned to the path and commit that are running. An unpinned rule, a second
+platform workflow or a ruleset in evaluate mode blocks. After moving the pin,
+start a new run; re-running an older one stays blocked.
+
+The boundary is read again after the evidence. The accepted signals are:
 
 | Reader | Accepted on the exact head | Blocks, among others |
 |---|---|---|

@@ -2297,6 +2297,7 @@ def test_v1_contract_keeps_merge_gate_release_explicitly_not_ready() -> None:
             "unresolved_threads": 0,
             "summary_edited_by_others": "blocked",
             "same_head_in_another_open_pull_request": "blocked",
+            "platform_workflow": "exactly-one-organization-rule-pinned-to-the-running-commit",
             "caller_supplied_results": "rejected",
             "final_attempt": "re-run-failed-jobs-of-the-newest-run-for-the-same-head",
             "hosted_verification": "not-run",

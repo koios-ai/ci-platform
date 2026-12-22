@@ -20,6 +20,7 @@ BASE = "b" * 40
 OLD = "c" * 40
 RUN = 500
 WORKFLOW = {"workflow_id": 9, "path": ".github/workflows/merge-gate-python-v1.yml"}
+PLATFORM_SHA = "d" * 40
 CODEX = 199175422
 BOT = {"__typename": "Bot", "databaseId": CODEX}
 
@@ -90,6 +91,18 @@ class GitHub:
         }
         self.runs = [self.run_row]
         self.other_pulls: list[dict[str, Any]] = [{"number": 6, "head": {"sha": OLD}}]
+        self.required: dict[str, Any] = {
+            "repository_id": 1319429979,
+            "path": WORKFLOW["path"],
+            "ref": "refs/heads/main",
+            "sha": PLATFORM_SHA,
+        }
+        self.rule: dict[str, Any] = {
+            "type": "workflows",
+            "ruleset_source_type": "Organization",
+            "parameters": {"workflows": [self.required]},
+        }
+        self.rules = [{"type": "pull_request"}, self.rule]
         self.reviews: list[dict[str, Any]] = []
         self.comments = [comment(codex_body())]
         self.threads: list[dict[str, Any]] = [{"id": "T1", "isResolved": True}]
@@ -127,6 +140,8 @@ class GitHub:
             self.pull_reads += 1
             self.on_pull(self.pull_reads)
             return copy.deepcopy(self.pull)
+        if path.startswith("/rules/branches/main?"):
+            return self.rules
         if path.startswith("/pulls?state=open&"):
             return [*self.other_pulls, self.pull]
         if path == f"/actions/runs/{RUN}":
@@ -152,7 +167,7 @@ def github(monkeypatch: pytest.MonkeyPatch) -> GitHub:
     return api
 
 
-SUBJECT = reader.Subject(REPO, 42, 7, HEAD, BASE, RUN, 2)
+SUBJECT = reader.Subject(REPO, 42, 7, HEAD, BASE, RUN, 2, PLATFORM_SHA, WORKFLOW["path"])
 
 
 def evaluate(name: str) -> None:
@@ -204,6 +219,49 @@ def test_rerunning_an_older_run_cannot_hide_a_newer_one(github: GitHub, name: st
     github.runs.append({**github.run_row, "id": RUN + 1, "run_number": 6, "conclusion": conclusion})
     with pytest.raises(reader.EvidenceError, match="newer run"):
         evaluate(name)
+
+
+@pytest.mark.parametrize("name", reader.READERS)
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"sha": OLD}, "do not pin"),
+        ({"sha": None}, "do not pin"),
+        ({"path": ".github/workflows/merge-gate-v1.yml"}, "do not pin"),
+        ({"repository_id": 42}, "exactly one"),
+        ({"repository_id": "1319429979"}, "exactly one"),
+    ],
+)
+def test_branch_rules_must_pin_the_running_platform_commit(
+    github: GitHub, name: str, change: dict[str, Any], message: str
+) -> None:
+    """Catches a rule that follows a branch: the job itself cannot tell it from a pinned one."""
+    github.required.update(change)
+    with pytest.raises(reader.EvidenceError, match=message):
+        evaluate(name)
+
+
+def test_branch_rules_must_hold_exactly_one_organization_entry(github: GitHub) -> None:
+    del github.required["sha"]
+    with pytest.raises(reader.EvidenceError, match="do not pin"):
+        evaluate("codex")
+    github.required["sha"] = PLATFORM_SHA
+    second = {**github.required, "path": ".github/workflows/merge-gate-node-v1.yml"}
+    foreign = {**second, "repository_id": 42}
+    github.rule["parameters"] = {"workflows": [github.required, foreign]}
+    evaluate("codex")
+    for rules, message in (
+        ([], "exactly one"),
+        ([github.rule, github.rule], "exactly one"),
+        ([{**github.rule, "parameters": {"workflows": [github.required, second]}}], "exactly one"),
+        ([{**github.rule, "ruleset_source_type": "Repository"}], "exactly one"),
+        ([{**github.rule, "parameters": None}], "malformed"),
+        ([{**github.rule, "parameters": {"workflows": None}}], "malformed"),
+        ([{**github.rule, "parameters": {"workflows": ["x"]}}], "malformed"),
+    ):
+        github.rules = rules
+        with pytest.raises(reader.EvidenceError, match=message):
+            evaluate("codex")
 
 
 @pytest.mark.parametrize("name", reader.READERS)
@@ -377,6 +435,8 @@ ENVIRONMENT = {
     "GITHUB_REPOSITORY_ID": "42",
     "GITHUB_RUN_ID": str(RUN),
     "GITHUB_RUN_ATTEMPT": "2",
+    "PLATFORM_WORKFLOW_SHA": PLATFORM_SHA,
+    "PLATFORM_WORKFLOW_PATH": WORKFLOW["path"],
 }
 
 
@@ -391,6 +451,14 @@ def test_subject_comes_from_the_event_and_run() -> None:
         ("GITHUB_RUN_ATTEMPT", ""),
     ):
         with pytest.raises(reader.EvidenceError, match="event identity"):
+            reader.read_subject(EVENT, {**ENVIRONMENT, name: value})
+    for name, value in (
+        ("PLATFORM_WORKFLOW_SHA", ""),
+        ("PLATFORM_WORKFLOW_SHA", "main"),
+        ("PLATFORM_WORKFLOW_PATH", ""),
+        ("PLATFORM_WORKFLOW_PATH", ".github/workflows/required.yml"),
+    ):
+        with pytest.raises(reader.EvidenceError, match="platform workflow identity"):
             reader.read_subject(EVENT, {**ENVIRONMENT, name: value})
 
 
