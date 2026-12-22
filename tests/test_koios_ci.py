@@ -1430,6 +1430,8 @@ def test_separate_check_cannot_replace_the_latest_current_failure() -> None:
         ("completed_at", "2026-07-27T09:59:59Z"),
         ("started_at", "unparseable"),
         ("started_at", "2026-07-27T10:00:00"),
+        ("completed_at", "2026-07-27Z10:20:00Z"),
+        ("completed_at", "2026-07-27 10:20:00Z"),
         ("status", []),
     ],
 )
@@ -1461,6 +1463,15 @@ def test_later_success_requires_a_distinct_attempt(start: str, allowed: bool) ->
     snapshot["checks"][0]["conclusion"] = "failure"
     snapshot["checks"][1]["started_at"] = start
     _assert_check_selection(snapshot, allowed)
+
+
+def test_newest_attempt_follows_completion_time_instead_of_check_id() -> None:
+    snapshot = _association_snapshot([[_association()], [_association()]])
+    newest = snapshot["checks"][1]
+    newest.update(id=29, started_at="2026-07-27T10:21:00Z")
+    _assert_check_selection(snapshot, True)
+    newest["conclusion"] = "failure"
+    _assert_check_selection(snapshot, False)
 
 
 @pytest.mark.parametrize("state", [[], {}])

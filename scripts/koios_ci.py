@@ -3046,6 +3046,9 @@ def _looks_like_dependabot(pull_payload: dict[str, Any]) -> bool:
 def _parse_provider_timestamp(value: Any) -> datetime | None:
     if not isinstance(value, str) or not value or len(value) > 64:
         return None
+    # datetime.fromisoformat accepts any separator, including a stray Z.
+    if not re.fullmatch(r"[0-9-]{10}T[0-9:]{8}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})", value):
+        return None
     normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
     try:
         parsed = datetime.fromisoformat(normalized)
