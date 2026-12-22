@@ -1205,6 +1205,49 @@ def _promotion_run(run: dict[str, Any], change: str, label_written: bool) -> dic
     return observed
 
 
+class _PromotionRollback:
+    def __init__(self, change: str, pull: dict[str, Any]) -> None:
+        self.change = change
+        self.pull = pull
+        self.run = _live_prt_run()
+        self.newest_checks: list[int] = []
+        self.label_written = False
+
+    def newest(self, *args: Any, **kwargs: Any) -> None:
+        del args, kwargs
+        self.newest_checks.append(len(self.newest_checks) + 1)
+        if self.label_written and self.change == "history":
+            raise http.client.IncompleteRead(b"")
+        if self.label_written and self.change in {"base", "replacement", "unconfirmed", "foreign"}:
+            raise ValueError("live base changed")
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        token: str,
+        payload: dict[str, Any] | None = None,
+        ambiguous_write: bool = False,
+    ) -> Any:
+        del token, ambiguous_write
+        if path.endswith("/issues/42/events?per_page=100&page=1"):
+            return _promotion_history(self.change, self.label_written)
+        if path.endswith("/pulls/42"):
+            return json.loads(json.dumps(self.pull))
+        if path.endswith("/actions/runs/456"):
+            return _promotion_run(self.run, self.change, self.label_written)
+        if path.endswith("/issues/42/labels") and method == "POST":
+            assert payload == {"labels": ["ai-review-ready"]}
+            self.pull["labels"].append({"name": "ai-review-ready"})
+            self.label_written = True
+            return self.pull["labels"]
+        if path.endswith("/issues/42/labels/ai-review-ready") and method == "DELETE":
+            self.pull["labels"] = [item for item in self.pull["labels"] if item["name"] != "ai-review-ready"]
+            return None
+        raise AssertionError((method, path))
+
+
 @pytest.mark.parametrize(
     "change", ["run", "base", "history", "replacement", "unconfirmed", "foreign", "after", "interrupted"]
 )
@@ -1220,58 +1263,22 @@ def test_ai_review_promoter_rolls_back_when_post_write_run_validation_fails(
     output_path = tmp_path / "github-output"
     _set_promoter_environment(monkeypatch, output_path)
     pull = _live_prt_pull()
-    run = _live_prt_run()
-    newest_checks: list[int] = []
-    label_written = False
+    scenario = _PromotionRollback(change, pull)
 
-    def newest(*args: Any, **kwargs: Any) -> None:
-        del args, kwargs
-        newest_checks.append(len(newest_checks) + 1)
-        if label_written and change == "history":
-            raise http.client.IncompleteRead(b"")
-        if label_written and change in {"base", "replacement", "unconfirmed", "foreign"}:
-            raise ValueError("live base changed")
-
-    def fake_api_request(
-        method: str,
-        path: str,
-        *,
-        token: str,
-        payload: dict[str, Any] | None = None,
-        ambiguous_write: bool = False,
-    ) -> Any:
-        nonlocal label_written
-        del token, ambiguous_write
-        if path.endswith("/issues/42/events?per_page=100&page=1"):
-            return _promotion_history(change, label_written)
-        if path.endswith("/pulls/42"):
-            return json.loads(json.dumps(pull))
-        if path.endswith("/actions/runs/456"):
-            return _promotion_run(run, change, label_written)
-        if path.endswith("/issues/42/labels") and method == "POST":
-            assert payload == {"labels": ["ai-review-ready"]}
-            pull["labels"].append({"name": "ai-review-ready"})
-            label_written = True
-            return pull["labels"]
-        if path.endswith("/issues/42/labels/ai-review-ready") and method == "DELETE":
-            pull["labels"] = [item for item in pull["labels"] if item["name"] != "ai-review-ready"]
-            return None
-        raise AssertionError((method, path))
-
-    monkeypatch.setattr(module, "api_request", fake_api_request)
+    monkeypatch.setattr(module, "api_request", scenario.request)
     monkeypatch.setattr(
         module,
         "paginated_check_runs",
         lambda repository, head_sha, *, token: _promoter_checks(),
     )
-    monkeypatch.setattr(module.CORE, "assert_newest_prt_attempt", newest)
+    monkeypatch.setattr(module.CORE, "assert_newest_prt_attempt", scenario.newest)
 
     inventory = _promoter_inventory(monkeypatch, module, pull, change)
     preserve = change in {"replacement", "unconfirmed", "foreign"}
     with pytest.raises((ValueError, RuntimeError, http.client.IncompleteRead)) as error:
         module.main()
 
-    assert newest_checks == ([1, 2] if change == "run" else [1, 2, 3])
+    assert scenario.newest_checks == ([1, 2] if change == "run" else [1, 2, 3])
     if change in {"after", "interrupted"}:
         assert inventory == [False, True]
         assert "open pull request" in str(error.value)

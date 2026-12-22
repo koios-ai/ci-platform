@@ -100,6 +100,33 @@ def test_public_prerelease_manifest_binds_the_publishable_runtime_tree() -> None
     load_validator().validate_publication_boundary(ROOT)
 
 
+@pytest.mark.parametrize("change", ["removed", "weakened", "duplicated", "malformed"])
+def test_publication_requires_independent_merge_identity(tmp_path: Path, change: str) -> None:
+    """A current tree digest cannot replace the independent merge decision."""
+    fixture = copy_publication_fixture(tmp_path)
+    path = fixture / "contract/v1.json"
+    contract = json.loads(path.read_text(encoding="utf-8"))
+    status = contract["x-rollout-status"]
+    blockers = status["blocking_requirements"]
+    (item,) = (b for b in blockers if b["id"] == "same-head-latest-attempt-enforcement")
+    if change == "removed":
+        blockers.remove(item)
+    elif change == "weakened":
+        item["requirement"] = item["requirement"].split(" Before activation,")[0]
+    elif change == "duplicated":
+        blockers.append(item.copy())
+    else:
+        status["blocking_requirements"] = item
+    path.write_text(json.dumps(contract), encoding="utf-8", newline="\n")
+    validator = load_validator()
+    manifest_path = fixture / "contract/public-prerelease-v1.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["artifact_count"], manifest["artifact_tree_sha256"] = validator._publication_tree_attestation(fixture)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="merge-time identity requirement"):
+        validator.validate_publication_boundary(fixture)
+
+
 def test_public_prerelease_manifest_rejects_runtime_drift(tmp_path: Path) -> None:
     """Catches a post-attestation executable edit being treated as an authenticated pre-release."""
     fixture = copy_publication_fixture(tmp_path)

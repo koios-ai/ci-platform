@@ -1070,9 +1070,15 @@ pre-release canary work are authorized:
    merge-gate workflow on `~DEFAULT_BRANCH`. Assign `ci_profile` explicitly;
    do not rely on a default, inheritance, or an empty value. Start all five in
    Evaluate mode and use a named, audited break-glass actor only.
-7. Only after the same gate, require all six contexts in `contract/v1.json`,
-   bound to their observed
-   publishers where GitHub supports source binding.
+7. **Before activation, prove independent enforcement at merge.** The
+   decision must bind the repository, pull request, current lifecycle, base
+   and head revisions and latest attempt. Verify that a different pull
+   request with the same head cannot reuse a result, and that reopening or
+   superseding a run invalidates the previous decision. Missing or stale
+   evidence must prevent merging. Keep activation blocked until the merge
+   authority enforces these conditions. Then require all six contexts in
+   `contract/v1.json`, bound to their observed publishers where supported.
+   A named commit context alone cannot authorize a merge.
 8. Require the strict “branch must be up to date” ruleset setting. Until every
    required context is produced for a synthetic merge-group SHA, this is the
    only hosted rule preventing an unchanged PR head from reusing evidence that

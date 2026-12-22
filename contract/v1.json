@@ -658,7 +658,7 @@
     "blocking_requirements": [
       {
         "id": "same-head-latest-attempt-enforcement",
-        "requirement": "A source-bound ruleset workflow or dedicated external publisher App must prove that newer cancelled or zero-job startup_failure attempts and close-to-reopen or draft-to-ready transitions invalidate older successful manual contexts on the same SHA."
+        "requirement": "A source-bound ruleset workflow or dedicated external publisher App must prove that newer cancelled or zero-job startup_failure attempts and close-to-reopen or draft-to-ready transitions invalidate older successful manual contexts on the same SHA. Before activation, independent enforcement at merge must bind the repository, pull request, current lifecycle, base and head revisions and latest attempt. A named commit context alone cannot authorize a merge, even from a trusted source."
       },
       {
         "id": "untrusted-execution-isolation",
