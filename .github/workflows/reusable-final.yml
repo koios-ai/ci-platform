@@ -368,6 +368,7 @@ jobs:
         run: >-
           python ../platform/scripts/policy_non_regression.py
           --base-sha "$BASE_SHA"
+          --head-sha "$HEAD_SHA"
           --output "$EVIDENCE_DIR/policy-non-regression-summary.json"
       - name: Synchronize repository environment
         if: env.PROFILE != 'baseline'

@@ -146,8 +146,8 @@ The property is routing authority only: workflow code never fetches or reads
 custom properties. Hosted readback must prove exactly one expected workflow
 and zero unexpected profile workflows before release.
 
-`scripts/merge_gate_policy.py` validates the closed profile/path pair and
-immutable `workflow_ref`, exact base/head SHA, profile-scoped multipush
+`scripts/merge_gate_policy.py` validates the closed profile/path pair, the
+platform repository and commit, exact base/head SHA, profile-scoped multipush
 cancellation, merge-group behavior, and explicit required/not-applicable
 lanes. It admits only the `python` profile in the first release and rejects
 any caller-supplied review result. If the author, sender or run
@@ -227,8 +227,33 @@ for that head, so re-running an older run cannot hide a newer failure. GitHub
 binds a required workflow's result to the commit, not to the pull request, so
 every reader also blocks while another open pull request has the same head.
 Require resolved conversations in the repository's own branch rules as well,
-because GitHub checks those separately for each pull request. The boundary is
-read again after the evidence. The accepted signals are:
+because GitHub checks those separately for each pull request.
+
+For a ruleset workflow GitHub reports the branch it was selected from as
+`workflow_ref`, even when the rule pins a commit. So the reference cannot show
+whether the rule is pinned. Every reader therefore reads the live rules of
+`main` and requires exactly one organization rule entry for this platform,
+pinned to the path and commit that are running. An unpinned rule, a second
+platform entry at any level or a ruleset in evaluate mode blocks. After moving the pin,
+start a new run; re-running an older one stays blocked.
+
+The rule readback has limits. The first two stay covered by open release
+blockers for the supported release and the ruleset readback:
+
+- It proves which commit is pinned, not that the commit is an approved
+  release. The maintainer who sets the pin decides that.
+- GitHub returns only active rules and does not tell the job who may bypass
+  them. Check the bypass list in the ruleset itself.
+- A required workflow from another repository only adds a condition, so it
+  does not block.
+- It shows the rules at the time of the read. A rule, a review thread or
+  another pull request can change between the last read and the merge. Require
+  resolved conversations and up-to-date branches in the repository's own rules.
+  They narrow that window but do not close it.
+- The gate does not run `scripts/validate_consumer.py`. That check belongs to
+  the excluded consumer templates.
+
+The boundary is read again after the evidence. The accepted signals are:
 
 | Reader | Accepted on the exact head | Blocks, among others |
 |---|---|---|
@@ -1084,7 +1109,18 @@ native-hook, and test-manifest authority comes from the exact protected-base
 `quality_debt.yml` and test policy. An independent non-regression evaluator
 rejects lower floors, removed roots/sources/critical tests, new exclusions, or
 disabled hooks; protected lint/test/security configuration changes require a
-separately audited platform migration.
+separately audited platform migration. The merge gate runs it in the
+deterministic lane, before any other step uses that checkout. It reads both
+sides from their exact commits. A first `quality_debt.yml` must keep the
+default floors and critical paths. The files on disk must match the committed ones, apart
+from line endings, so that attributes cannot make the tested code differ from
+the reviewed code. A repository without a test policy on its protected base
+stays blocked.
+
+Patch coverage reads the changed Python files and lines from exact Git objects.
+Target attributes and unusual file names cannot take a file out, and lines that
+do not reconcile with both versions of a file stop the verification. So does a
+source encoding in which Python and Git could count lines differently.
 
 The generic frozen pre-v1 consumer fixture intentionally lacks
 `registered_markers` and `protected_support_files`, so cutover remains blocked
@@ -1182,7 +1218,7 @@ pre-release canary work are authorized:
    CodeRabbit policy. Keep old releases supported during the canaries in
    step 11, then retire them deliberately; never accept arbitrary historical
    SHAs.
-5. Require GitHub-authored actions plus the pinned Codecov action, and enforce
+5. Require GitHub-authored actions only for the first release, and enforce
    full-length action SHAs.
 6. After every blocker in `x-first-release.required_before_release` is removed
    and re-audited, create only the `python` organization required-workflow

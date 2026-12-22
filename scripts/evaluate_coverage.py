@@ -11,6 +11,7 @@ import pathlib
 import re
 import subprocess
 import tempfile
+import tokenize
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping
 from typing import Any, NamedTuple
@@ -76,7 +77,7 @@ def _coverage_policy(value: Any) -> CoveragePolicy:
         "coverage.diff_floor",
     )
     critical_floor = 95.0
-    critical_paths = DEFAULT_CRITICAL_PATHS
+    critical_paths = tuple(_normalise_path(item) for item in DEFAULT_CRITICAL_PATHS)
     if "critical_patch" in coverage:
         critical = coverage["critical_patch"]
         if not isinstance(critical, Mapping):
@@ -392,33 +393,117 @@ def evaluate_report(
     }
 
 
+def _changed_entries(base: str, head: str) -> list[tuple[str, bytes | None, bytes]]:
+    """List every Python file that the head adds or changes, as (path, old blob, new blob)."""
+    ancestors = _source_git("merge-base", "--all", base, head).split()
+    if len(ancestors) != 1:
+        raise ValueError("changed files need exactly one merge base")
+    raw = _source_git("diff-tree", "-r", "-z", "-M", "--raw", "--no-abbrev", ancestors[0].decode("ascii"), head)
+    fields = raw.split(b"\0")
+    if fields.pop() != b"":
+        raise ValueError("changed file inventory is truncated")
+    entries: list[tuple[str, bytes | None, bytes]] = []
+    position = 0
+    while position < len(fields):
+        header = re.fullmatch(rb":(\d{6}) (\d{6}) ([0-9a-f]{40}) ([0-9a-f]{40}) ([ADMT]|R\d{3})", fields[position])
+        if header is None:
+            raise ValueError("changed file inventory is malformed")
+        _, mode, old, new, status = header.groups()
+        names = fields[position + 1 : position + (3 if status[:1] == b"R" else 2)]
+        position += 1 + len(names)
+        path = names[-1].decode("utf-8")
+        if status == b"D" or not path.endswith(".py"):
+            continue
+        if mode not in {b"100644", b"100755"} or "\\" in path:
+            raise ValueError("changed Python paths require ordinary tracked files")
+        # Text that only now becomes a Python file is new code in full.
+        fresh = status == b"A" or not names[0].endswith(b".py") or fields[position - len(names) - 1][1:4] != b"100"
+        entries.append((path, None if fresh else old, new))
+    return entries
+
+
+def _lines(source: bytes) -> list[bytes]:
+    """Split like Git: a final newline ends the last line and starts no new one."""
+    lines = source.split(b"\n")
+    return lines[:-1] if lines[-1] == b"" else lines
+
+
+def _check_line_numbering(source: bytes) -> None:
+    """Require Python and Git to number the lines of this file alike.
+
+    Python also ends a line at a lone carriage return, and it decodes the file
+    first. Some encodings then yield line breaks that Git does not see.
+    """
+    if b"\r" in source.replace(b"\r\n", b""):
+        raise ValueError("changed Python file has ambiguous line endings")
+    try:
+        encoding, _ = tokenize.detect_encoding(io.BytesIO(source).readline)
+    except SyntaxError as error:
+        raise ValueError("changed Python file has an unreadable encoding") from error
+    if encoding.lower() not in {"utf-8", "utf-8-sig", "ascii", "us-ascii", "iso-8859-1"}:
+        raise ValueError("changed Python file needs UTF-8, ASCII or Latin-1 encoding")
+
+
+def _changed_lines(old: bytes, new: bytes, old_id: bytes, new_id: bytes) -> set[int]:
+    """Compare two exact blobs, then prove that all other lines are unchanged."""
+    before, after = _lines(old), _lines(new)
+    # Blobs have no path here, and --text overrides any attribute of the target.
+    command = ("diff", "--unified=0", "--text", "--no-ext-diff", "--no-textconv", "--no-color")
+    diff = _source_git(*command, old_id.decode("ascii"), new_id.decode("ascii"))
+    removed: set[int] = set()
+    added: set[int] = set()
+    for line in diff.split(b"\n"):
+        if not line.startswith(b"@@"):
+            continue
+        match = re.match(rb"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
+        if match is None:
+            raise ValueError("changed line range is malformed")
+        for target, start, count in ((removed, match[1], match[2]), (added, match[3], match[4])):
+            target.update(range(int(start), int(start) + int(count or b"1")))
+    kept_before = [line for number, line in enumerate(before, 1) if number not in removed]
+    kept_after = [line for number, line in enumerate(after, 1) if number not in added]
+    if kept_before != kept_after:
+        raise ValueError("changed lines do not reconcile with the exact files")
+    return added
+
+
+def _blobs(identifiers: list[bytes]) -> dict[bytes, bytes]:
+    request = b"".join(item + b"\n" for item in identifiers)
+    sizes = [int(size) for size in _source_git("cat-file", "--batch-check=%(objectsize)", objects=request).split()]
+    if len(sizes) != len(identifiers) or len(sizes) > 20_000 or sum(sizes) > 50_000_000:
+        raise ValueError("changed Python files exceed verification limits")
+    stream = io.BytesIO(_source_git("cat-file", "--batch", objects=request))
+    result: dict[bytes, bytes] = {}
+    for identifier in identifiers:
+        header = stream.readline().split()
+        if len(header) != 3 or header[:2] != [identifier, b"blob"]:
+            raise ValueError("changed Python file is unreadable")
+        result[identifier] = stream.read(int(header[2]))
+        if stream.read(1) != b"\n":
+            raise ValueError("changed Python file is truncated")
+    return result
+
+
 def changed_python_lines(base_sha: str, head_sha: str) -> dict[str, set[int]]:
+    """Map every added or changed Python file to its new line numbers.
+
+    Paths and contents come from exact Git objects. Neither the target's
+    attributes nor unusual file names can take a file or a line out.
+    """
     if not re.fullmatch(r"[0-9a-f]{40}", base_sha) or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
         raise ValueError("base/head SHA is malformed")
-    diff = subprocess.check_output(
-        [
-            "git",
-            "diff",
-            "--unified=0",
-            "--no-ext-diff",
-            f"{base_sha}...{head_sha}",
-            "--",
-            "*.py",
-        ],
-        text=True,
-    )
+    entries = _changed_entries(base_sha, head_sha)
+    blobs = _blobs(sorted({item for _, old, new in entries for item in (old, new) if item is not None}))
     changed: dict[str, set[int]] = {}
-    current: str | None = None
-    for line in diff.splitlines():
-        if line.startswith("+++ b/"):
-            current = _normalise_path(line[6:])
-            changed.setdefault(current, set())
-        elif current and line.startswith("@@"):
-            match = re.search(r"\+(\d+)(?:,(\d+))?", line)
-            if match:
-                start = int(match.group(1))
-                count = int(match.group(2) or "1")
-                changed[current].update(range(start, start + count))
+    for path, old, new in entries:
+        source = blobs[new]
+        _check_line_numbering(source)
+        if old is None:
+            lines = set(range(1, len(_lines(source)) + 1))
+        else:
+            lines = _changed_lines(blobs[old], source, old, new) if old != new else set()
+        if changed.setdefault(path, lines) is not lines:
+            raise ValueError("changed file inventory repeats a path")
     return changed
 
 
@@ -646,7 +731,6 @@ def main() -> None:
     if not isinstance(report, Mapping):
         raise ValueError("coverage JSON root must be a mapping")
     changed = changed_python_lines(arguments.base_sha, arguments.head_sha)
-    existing = {path for path in changed if pathlib.Path(path).is_file() and path.endswith(".py")}
     policy = load_policy_from_base(pathlib.Path.cwd(), arguments.base_sha)
     if arguments.profile == "baseline":
         summary = {
@@ -664,7 +748,7 @@ def main() -> None:
         summary = evaluate_report(
             report,
             changed_lines=changed,
-            existing_python_paths=existing,
+            existing_python_paths=set(changed),
             policy=policy,
         )
         if arguments.profile in {"python", "critical-ml"}:

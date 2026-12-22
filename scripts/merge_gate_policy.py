@@ -28,6 +28,7 @@ PROFILE_WORKFLOWS = {
 RELEASED_PROFILES = {"python"}
 SHA = re.compile(r"^[0-9a-f]{40}$")
 WORKFLOW_REPOSITORY = "koios-ai/ci-platform"
+WORKFLOW_BRANCH = re.compile(r"refs/heads/[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}")
 MAX_CHANGED_PATHS = 5_000
 MAX_DIFF_BYTES = 2_000_000
 MAX_GIT_DIAGNOSTIC_BYTES = 8_192
@@ -88,16 +89,24 @@ def _mapping(value: Any, name: str) -> dict[str, Any]:
 
 
 def _workflow_provenance(context: dict[str, Any], profile: str) -> None:
+    """Bind repository, path and commit.
+
+    For a ruleset workflow GitHub reports the branch it was selected from, even
+    when the rule pins a commit. The reference therefore cannot prove the pin:
+    review_evidence.py reads the live branch rules for that.
+    """
     sha = context.get("workflow_sha")
     if not isinstance(sha, str) or not SHA.fullmatch(sha):
         raise ValueError("workflow SHA is malformed")
     expected_path = PROFILE_WORKFLOWS[profile]
+    source, _, revision = str(context.get("workflow_ref")).partition("@")
     if (
         context.get("workflow_repository") != WORKFLOW_REPOSITORY
         or context.get("workflow_file_path") != expected_path
-        or context.get("workflow_ref") != f"{WORKFLOW_REPOSITORY}/{expected_path}@{sha}"
+        or source != f"{WORKFLOW_REPOSITORY}/{expected_path}"
+        or (revision != sha and not WORKFLOW_BRANCH.fullmatch(revision))
     ):
-        raise ValueError("workflow provenance is not immutable or does not match profile")
+        raise ValueError("workflow provenance is malformed or does not match profile")
 
 
 def _mentions_dependabot(identity: Any) -> bool:
@@ -175,6 +184,7 @@ def _dependabot_scope(context: dict[str, Any], runtime: dict[str, Any]) -> str |
             "event_name": "pull_request",
             "action": event["action"],
             "workflow_ref": context["workflow_ref"],
+            "workflow_sha": context["workflow_sha"],
             "run_id": runtime["GITHUB_RUN_ID"],
             "run_attempt": runtime["GITHUB_RUN_ATTEMPT"],
             "actor": runtime["GITHUB_ACTOR"],

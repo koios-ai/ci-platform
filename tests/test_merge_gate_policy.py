@@ -73,11 +73,36 @@ def pull_request_context(**overrides: object) -> dict[str, object]:
 def test_policy_rejects_mutable_source_and_profile_downgrade() -> None:
     """Catches target-controlled workflow provenance or profile input weakening the gate."""
     module = load_policy()
-    mutable = pull_request_context(workflow_ref="koios-ai/ci-platform/.github/workflows/merge-gate-node-v1.yml@main")
-    with pytest.raises(ValueError, match="workflow"):
-        module.evaluate(mutable)
+    source = "koios-ai/ci-platform/.github/workflows/merge-gate-node-v1.yml"
+    for reference in (
+        f"{source}@main",
+        f"{source}@refs/tags/v1",
+        f"{source}@refs/pull/1/merge",
+        f"{source}@refs/heads/",
+        f"{source}@refs/heads/main\n",
+        f"{source}@refs/heads/a@refs/heads/main",
+        f"{source}@{HEAD_SHA}",
+        source,
+        f"koios-ai/example/.github/workflows/merge-gate-node-v1.yml@{PLATFORM_SHA}",
+        "koios-ai/ci-platform/.github/workflows/merge-gate-v1.yml@refs/heads/main",
+        None,
+    ):
+        with pytest.raises(ValueError, match="workflow"):
+            module.evaluate(pull_request_context(workflow_ref=reference))
     with pytest.raises(ValueError, match="profile"):
         module.evaluate(pull_request_context(requested_profile="baseline"))
+
+
+@pytest.mark.parametrize("branch", ["main", "claude/topic-1"])
+def test_policy_accepts_the_reference_github_reports_for_a_ruleset_workflow(branch: str) -> None:
+    """Catches the gate rejecting every hosted run because GitHub names the branch, not the pin."""
+    context = pull_request_context(default_profile="python")
+    source = context["workflow_ref"].partition("@")[0]
+    context["workflow_ref"] = f"{source}@refs/heads/{branch}"
+    assert load_policy().evaluate(context)["admitted"] is True
+    context["workflow_sha"] = "main"
+    with pytest.raises(ValueError, match="workflow SHA"):
+        load_policy().evaluate(context)
 
 
 def test_policy_explicitly_rejects_fork_pull_requests() -> None:
@@ -258,7 +283,11 @@ def test_bot_digest_separates_events_attempts_and_platform_revisions() -> None:
     context["workflow_sha"] = "d" * 40
     context["workflow_ref"] = context["workflow_ref"].replace(PLATFORM_SHA, context["workflow_sha"])
     seen.add(digest(context))
-    assert len(seen) == 6
+    context["workflow_ref"] = context["workflow_ref"].partition("@")[0] + "@refs/heads/main"
+    seen.add(digest(context))
+    context["workflow_sha"] = "e" * 40
+    seen.add(digest(context))
+    assert len(seen) == 8
     context["event"]["action"] = "closed"
     assert not module.evaluate(context)["dependabot_scope_digest"]
     context["event"]["action"] = "synchronize"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -13,7 +14,7 @@ from collections.abc import Mapping
 from typing import Any
 
 import yaml
-from evaluate_coverage import CoveragePolicy, load_policy_bytes
+from evaluate_coverage import CoveragePolicy, load_policy, load_policy_bytes
 from test_policy import (
     canonical_policy_digest,
     parse_policy_bytes,
@@ -95,6 +96,29 @@ def _load_yaml_mapping(raw: bytes, name: str) -> dict[str, Any]:
     return {str(key): item for key, item in value.items()}
 
 
+def _git(root: pathlib.Path, *arguments: str) -> bytes:
+    environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    result = subprocess.run(
+        ["git", "--no-replace-objects", *arguments], cwd=root, check=False, capture_output=True, env=environment
+    )
+    if result.returncode != 0:
+        raise ValueError("the exact Git objects of this pull request are unavailable")
+    return result.stdout
+
+
+def _tree(root: pathlib.Path, sha: str, *paths: str) -> dict[str, tuple[str, str]]:
+    """Map the tracked paths of one exact commit to their mode and object."""
+    if not FULL_SHA.fullmatch(sha):
+        raise ValueError("protected-base or head SHA is malformed")
+    entries: dict[str, tuple[str, str]] = {}
+    recursive = () if paths else ("-r",)
+    for record in _git(root, "ls-tree", "-z", "--full-tree", *recursive, sha, "--", *paths).split(b"\0")[:-1]:
+        header, name = record.split(b"\t", 1)
+        mode, _, oid = header.decode("ascii").split()
+        entries[os.fsdecode(name)] = (mode, oid)
+    return entries
+
+
 def _git_blob(
     root: pathlib.Path,
     sha: str,
@@ -102,38 +126,46 @@ def _git_blob(
     *,
     required: bool,
 ) -> bytes | None:
-    if not FULL_SHA.fullmatch(sha):
-        raise ValueError("protected-base SHA is malformed")
-    result = subprocess.run(
-        ["git", "show", f"{sha}:{relative}"],
-        cwd=root,
-        check=False,
-        capture_output=True,
-    )
-    if result.returncode == 0:
-        if len(result.stdout) > MAX_POLICY_BYTES:
-            raise ValueError(f"protected {relative} exceeds the policy size limit")
-        return result.stdout
-    if required:
-        raise ValueError(f"protected base has no readable {relative}")
-    return None
+    """Read one policy file from an exact commit, never from the checkout.
 
-
-def _head_blob(
-    root: pathlib.Path,
-    relative: str,
-    *,
-    required: bool,
-) -> bytes | None:
-    path = root / pathlib.PurePosixPath(relative)
-    if not path.is_file():
+    Attributes of the target can change what a checkout writes to disk.
+    """
+    entry = _tree(root, sha, relative).get(relative)
+    if entry is None:
         if required:
-            raise ValueError(f"pull-request head has no {relative}")
+            raise ValueError(f"commit {sha[:12]} has no readable {relative}")
         return None
-    raw = path.read_bytes()
-    if len(raw) > MAX_POLICY_BYTES:
-        raise ValueError(f"head {relative} exceeds the policy size limit")
-    return raw
+    mode, oid = entry
+    if mode not in {"100644", "100755"}:
+        raise ValueError(f"{relative} must be an ordinary tracked file")
+    if int(_git(root, "cat-file", "-s", oid)) > MAX_POLICY_BYTES:
+        raise ValueError(f"{relative} exceeds the policy size limit")
+    return _git(root, "cat-file", "blob", oid)
+
+
+def validate_checkout(root: pathlib.Path, head_sha: str) -> None:
+    """Require the files on disk to be the committed ones.
+
+    Later steps test, scan and lint the checkout, while reviewers and the next
+    protected base see the commit. Only a line ending may differ.
+    """
+    if _git(root, "rev-parse", "HEAD").decode("ascii").strip() != head_sha:
+        raise ValueError("the checkout is not the exact pull-request head")
+    for relative, (mode, oid) in _tree(root, head_sha).items():
+        path = root / relative
+        if mode == "160000":
+            continue
+        if mode == "120000":
+            raw = os.fsencode(os.readlink(path)) if path.is_symlink() else None
+        else:
+            raw = path.read_bytes() if path.is_file() and not path.is_symlink() else None
+        if raw is None:
+            raise ValueError(f"checkout differs from the commit: {relative!r}")
+        if hashlib.sha1(b"blob %d\0" % len(raw) + raw, usedforsecurity=False).hexdigest() == oid:
+            continue
+        committed = _git(root, "cat-file", "blob", oid)
+        if raw.replace(b"\r\n", b"\n") != committed.replace(b"\r\n", b"\n"):
+            raise ValueError(f"checkout differs from the commit: {relative!r}")
 
 
 def _set_non_regression(
@@ -276,20 +308,22 @@ def _protected_pyproject_tools(raw: bytes | None) -> Mapping[str, Any] | None:
 def validate_protected_configs(
     root: pathlib.Path,
     base_sha: str,
+    head_sha: str,
 ) -> list[str]:
     checked: list[str] = []
     for relative in sorted(EXACT_PROTECTED_CONFIGS):
         base = _git_blob(root, base_sha, relative, required=False)
-        head = _head_blob(root, relative, required=False)
+        head = _git_blob(root, head_sha, relative, required=False)
         if base != head:
             raise ValueError(
                 f"protected CI/tool configuration changed without an audited platform migration: {relative}"
             )
         if base is not None:
             checked.append(relative)
+    # A file without protected tool sections counts like no file at all.
     base_pyproject = _protected_pyproject_tools(_git_blob(root, base_sha, "pyproject.toml", required=False))
-    head_pyproject = _protected_pyproject_tools(_head_blob(root, "pyproject.toml", required=False))
-    if base_pyproject != head_pyproject:
+    head_pyproject = _protected_pyproject_tools(_git_blob(root, head_sha, "pyproject.toml", required=False))
+    if (base_pyproject or {}) != (head_pyproject or {}):
         raise ValueError("protected pyproject.toml tool configuration changed")
     if base_pyproject is not None:
         checked.append("pyproject.toml:[tool]")
@@ -300,11 +334,13 @@ def validate_repository_policy(
     *,
     root: pathlib.Path,
     base_sha: str,
+    head_sha: str,
     output: pathlib.Path,
 ) -> dict[str, Any]:
     root = root.resolve()
+    validate_checkout(root, head_sha)
     base_test = _git_blob(root, base_sha, TEST_POLICY_PATH, required=True)
-    head_test = _head_blob(root, TEST_POLICY_PATH, required=True)
+    head_test = _git_blob(root, head_sha, TEST_POLICY_PATH, required=True)
     assert base_test is not None and head_test is not None
     base_test_digest, head_test_digest = validate_test_policy_non_regression(
         base_test,
@@ -313,10 +349,12 @@ def validate_repository_policy(
     )
 
     base_quality = _git_blob(root, base_sha, QUALITY_DEBT_PATH, required=False)
-    head_quality = _head_blob(root, QUALITY_DEBT_PATH, required=False)
+    head_quality = _git_blob(root, head_sha, QUALITY_DEBT_PATH, required=False)
     if base_quality is None:
         if head_quality is not None:
-            load_policy_bytes(head_quality)
+            # Without the file the platform defaults apply, so a first file must not fall below them.
+            _load_yaml_mapping(head_quality, "head quality_debt.yml")
+            validate_coverage_non_regression(load_policy(None), load_policy_bytes(head_quality))
         base_quality_digest = hashlib.sha256(b"absent\n").hexdigest()
         head_quality_digest = hashlib.sha256(head_quality if head_quality is not None else b"absent\n").hexdigest()
     else:
@@ -329,11 +367,12 @@ def validate_repository_policy(
 
     summary = {
         "base_sha": base_sha,
+        "head_sha": head_sha,
         "base_test_policy_digest": base_test_digest,
         "head_test_policy_digest": head_test_digest,
         "base_quality_debt_digest": base_quality_digest,
         "head_quality_debt_digest": head_quality_digest,
-        "protected_configs": validate_protected_configs(root, base_sha),
+        "protected_configs": validate_protected_configs(root, base_sha, head_sha),
         "status": "passed",
     }
     output = output.resolve()
@@ -348,11 +387,13 @@ def validate_repository_policy(
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--base-sha", required=True)
+    parser.add_argument("--head-sha", required=True)
     parser.add_argument("--output", type=pathlib.Path, required=True)
     arguments = parser.parse_args()
     validate_repository_policy(
         root=pathlib.Path.cwd(),
         base_sha=arguments.base_sha,
+        head_sha=arguments.head_sha,
         output=arguments.output,
     )
 

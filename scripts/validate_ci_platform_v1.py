@@ -1048,7 +1048,11 @@ def expected_review_job(job_id: str) -> dict[str, Any]:
             {
                 "name": title,
                 "shell": "bash",
-                "env": {"GITHUB_TOKEN": "${{ github.token }}"},
+                "env": {
+                    "GITHUB_TOKEN": "${{ github.token }}",
+                    "PLATFORM_WORKFLOW_SHA": "${{ job.workflow_sha }}",
+                    "PLATFORM_WORKFLOW_PATH": "${{ job.workflow_file_path }}",
+                },
                 "run": "".join(
                     f"python -I -B platform/scripts/review_evidence.py --reader {reader}\n" for reader in readers
                 ),
@@ -1230,8 +1234,27 @@ def _check_heavy_lanes(jobs: dict[str, Any]) -> None:
             raise ValueError(f"merge gate job {job_id} is not the closed read-only review reader")
 
 
+POLICY_NON_REGRESSION_STEP = {
+    "name": "Enforce protected-base CI policy non-regression",
+    "shell": "bash",
+    "working-directory": "target",
+    "env": {
+        "BASE_SHA": "${{ needs.fast-scope.outputs.base_sha }}",
+        "HEAD_SHA": "${{ needs.fast-scope.outputs.head_sha }}",
+    },
+    "run": (
+        "python -E -s -B ../platform/scripts/policy_non_regression.py "
+        '--base-sha "$BASE_SHA" --head-sha "$HEAD_SHA" '
+        '--output "$RUNNER_TEMP/ci-platform-policy/non-regression-summary.json"'
+    ),
+}
+
+
 def _check_profile_lanes(jobs: dict[str, Any]) -> None:
     """Require the authoritative deterministic, review and security steps."""
+    # It must run before anything from the target can touch the checkout.
+    if jobs["deterministic"].get("steps", [])[4:5] != [POLICY_NON_REGRESSION_STEP]:
+        raise ValueError("deterministic lane does not enforce the protected-base policy floor")
     runner_steps = [
         step
         for step in jobs["deterministic"].get("steps", [])
@@ -1263,6 +1286,16 @@ def _check_profile_lanes(jobs: dict[str, Any]) -> None:
         raise ValueError("merge gate security applicability handling is incomplete")
 
 
+COMPLETION_STOP_STEP = {
+    "name": "Fail closed pending unforgeable target-supervisor hosted canary",
+    "shell": "bash",
+    "run": (
+        'echo "Runtime bytes are diagnostic only until the target UID cannot forge test completion evidence." >&2\n'
+        "exit 1\n"
+    ),
+}
+
+
 def _check_runtime_lanes(jobs: dict[str, Any]) -> None:
     """Require fresh verification of isolated runtime evidence."""
     runtime_raw = json.dumps(jobs["runtime-evidence"], sort_keys=True)
@@ -1273,9 +1306,10 @@ def _check_runtime_lanes(jobs: dict[str, Any]) -> None:
         or "/var/run/docker.sock" in runtime_raw
         or "python -I -B platform/scripts/verify_runtime_evidence.py" not in coverage_raw
         or "download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c" not in coverage_raw
-        or "pending unforgeable target-supervisor hosted canary" not in coverage_raw
     ):
         raise ValueError("isolated runtime evidence is not fresh-verified and fail-closed")
+    if jobs["coverage"].get("steps", [])[-1:] != [COMPLETION_STOP_STEP]:
+        raise ValueError("coverage lane does not end with the unconditional completion stop")
 
 
 def _check_terminal(terminal: dict[str, Any]) -> None:
