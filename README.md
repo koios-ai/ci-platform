@@ -409,9 +409,12 @@ or overlapping attempts block that revision. Correct the source of the
 ambiguous evidence and review a new revision. Retrying the same commit
 cannot repair its history.
 
-Before reporting success and during readback, the AI publisher checks that
-only the current open pull request targets `main` with that head. This
-includes drafts. A later change can invalidate this observation. A trusted
+The AI and final context publishers check for other open pull requests
+using the same head on `main`. Each check reads one complete response including
+drafts. At 100 or more open pull requests targeting that branch, or if the
+response indicates pagination or a partial result, publication of success
+stops. Both publishers repeat the check after writing and after readback.
+A later change can invalidate this observation. A trusted
 merge decision must still bind the pull request, its current lifecycle and
 the revision being admitted. A named commit check alone cannot do this.
 

@@ -1622,22 +1622,25 @@ def test_publisher_accepts_live_prt_head_shape_and_binds_protected_base() -> Non
     "case",
     ["stable", "missing", "draft", "fork", "duplicate", "changed", "bad-number", "bad-head", "bad-base", "incomplete"],
 )
-def test_unique_open_head_reads_all_pages(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
-    module = load_module("publish-ai-context/publish_ai_context.py", "ai_open_heads")
+def test_unique_open_head_requires_single_complete_page(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    module = load_module("publish-final-contexts/publish_final_contexts.py", "single_open_heads")
     pull = _live_prt_pull()
-    rows = [{**pull, "number": n, "head": {**pull["head"], "sha": BASE_SHA}} for n in range(101, 201)]
+    rows = [
+        {**pull, "number": n, "head": {**pull["head"], "sha": BASE_SHA}}
+        for n in range(101, 199 if case == "stable" else 102)
+    ]
     last = _live_prt_pull()
-    second: Any = [last]
+    tail: Any = [last]
     if case == "missing":
-        second = []
+        tail = []
     elif case in {"draft", "fork"}:
         sibling = _live_prt_pull()
         sibling.update(number=201, draft=case == "draft")
         if case == "fork":
             sibling["head"]["repo"] = {"id": 789}
-        second.append(sibling)
+        tail.append(sibling)
     elif case == "duplicate":
-        second.append(rows[0])
+        tail.append(rows[0])
     elif case == "changed":
         last["head"]["sha"] = BASE_SHA
     elif case == "bad-number":
@@ -1647,25 +1650,98 @@ def test_unique_open_head_reads_all_pages(monkeypatch: pytest.MonkeyPatch, case:
     elif case == "bad-base":
         last["base"]["repo"]["id"] = 123.0
     elif case == "incomplete":
-        second = {"message": "unavailable"}
+        tail = {"message": "unavailable"}
     pages: list[str] = []
 
-    def request(method: str, path: str, *, token: str) -> Any:
-        assert method == "GET" and token == "redacted"
+    def request(method: str, path: str, *, token: str, single_page: bool) -> Any:
+        assert method == "GET" and token == "redacted" and single_page
         pages.append(path)
         assert path == (
-            "/repos/koios-ai/example/pulls?state=open&base=main"
-            f"&sort=created&direction=asc&per_page=100&page={len(pages)}"
+            "/repos/koios-ai/example/pulls?state=open&base=main&sort=created&direction=asc&per_page=100&page=1"
         )
-        return rows if len(pages) == 1 else second
+        return rows + tail if isinstance(tail, list) else tail
 
-    monkeypatch.setattr(module.CORE, "api_request", request)
+    monkeypatch.setattr(module, "api_request", request)
     if case == "stable":
-        module._assert_unique_open_head("koios-ai/example", 123, 42, SHA, token="redacted")
+        module.assert_unique_open_head("koios-ai/example", 123, 42, SHA, token="redacted")
     else:
         with pytest.raises((ValueError, RuntimeError), match="open pull request"):
-            module._assert_unique_open_head("koios-ai/example", 123, 42, SHA, token="redacted")
-    assert len(pages) == 2
+            module.assert_unique_open_head("koios-ai/example", 123, 42, SHA, token="redacted")
+    assert len(pages) == 1
+
+
+@pytest.mark.parametrize("count", [100, 101])
+def test_full_open_pull_request_page_is_never_followed(monkeypatch: pytest.MonkeyPatch, count: int) -> None:
+    module = load_module("publish-final-contexts/publish_final_contexts.py", "moving_open_heads")
+    pull = _live_prt_pull()
+    sibling = {**pull, "number": 203, "draft": True}
+    others = [{**pull, "number": n, "head": {**pull["head"], "sha": BASE_SHA}} for n in range(101, 100 + count)]
+    inventory = [pull, *others, sibling]
+    paths: list[str] = []
+
+    def request(method: str, path: str, *, token: str, single_page: bool) -> Any:
+        assert method == "GET" and token == "redacted" and single_page
+        paths.append(path)
+        # A concurrent close moves the sibling behind the offset for page two.
+        page = inventory[:count]
+        del inventory[1]
+        return page
+
+    monkeypatch.setattr(module, "api_request", request)
+    with pytest.raises(RuntimeError, match="at capacity"):
+        module.assert_unique_open_head("koios-ai/example", 123, 42, SHA, token="redacted")
+    assert len(paths) == 1 and paths[0].endswith("&page=1") and sibling in inventory
+
+
+@pytest.mark.parametrize(
+    ("status", "fields"),
+    [
+        (200, ()),
+        (206, ()),
+        (200, None),
+        (200, (("Link", ""),)),
+        (200, (("link", "broken"), ("Link", "incomplete"))),
+        (200, (("LINK", '<https://api.github.com/next>; rel="next"'),)),
+        (200, (("content-range", "items 0-0/2"),)),
+    ],
+)
+def test_complete_open_inventory_response(
+    monkeypatch: pytest.MonkeyPatch, status: int, fields: tuple[tuple[str, str], ...] | None
+) -> None:
+    module = load_module("publish-final-contexts/publish_final_contexts.py", "complete_inventory")
+
+    class InventoryResponse:
+        def __init__(self, url: str) -> None:
+            self.url = url
+            self.status = status
+            if fields is not None:
+                self.headers = Message()
+                for key, value in fields:
+                    self.headers.add_header(key, value)
+
+        def __enter__(self) -> InventoryResponse:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            del args
+
+        def geturl(self) -> str:
+            return self.url
+
+        def read(self) -> bytes:
+            return json.dumps([_live_prt_pull()]).encode()
+
+    class InventoryOpener:
+        def open(self, request: Any, timeout: int) -> InventoryResponse:
+            del timeout
+            return InventoryResponse(request.full_url)
+
+    monkeypatch.setattr(module, "_opener", InventoryOpener)
+    if status == 200 and fields == ():
+        module.assert_unique_open_head("koios-ai/example", 123, 42, SHA, token="redacted")
+    else:
+        with pytest.raises(RuntimeError, match="open pull request"):
+            module.assert_unique_open_head("koios-ai/example", 123, 42, SHA, token="redacted")
 
 
 @pytest.mark.parametrize("ai", [False, True])
@@ -1680,17 +1756,31 @@ def test_publishers_recheck_live_main_around_write(
 
 
 @pytest.mark.parametrize(
-    "phase", ["before-write", "after-write", "readback", "interrupted", "read-error", "read-shape"]
+    "phase",
+    [
+        "before-write",
+        "after-write",
+        "readback",
+        "interrupted",
+        "read-error",
+        "read-shape",
+        "full-before-write",
+        "full-after-write",
+        "full-readback",
+    ],
 )
-def test_ai_publisher_rechecks_open_head_around_write(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, phase: str
+@pytest.mark.parametrize("ai", [False, True])
+def test_publishers_recheck_open_head_around_write(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ai: bool, phase: str
 ) -> None:
-    _exercise_publication(monkeypatch, tmp_path, True, "shared-" + phase)
+    _exercise_publication(monkeypatch, tmp_path, ai, "shared-" + phase)
 
 
 def _open_publication_pulls(pull: dict[str, Any], phase: str, stage: str) -> list[dict[str, Any]]:
     if phase == "shared-interrupted" and stage == "after-write":
         raise ConnectionResetError
+    if phase == "shared-full-" + stage:
+        return [pull, *[{**pull, "number": n, "head": {**pull["head"], "sha": BASE_SHA}} for n in range(101, 200)]]
     if phase == "shared-" + stage:
         return [pull, {**pull, "number": 43, "draft": True}]
     return [pull]
@@ -1720,21 +1810,22 @@ def _assert_publication_outcome(module: ModuleType, output: Path, phase: str, wr
     else:
         expected = "open pull request" if phase.startswith("shared-") else r"live base|pull request base changed"
         if phase == "shared-read-shape":
-            expected = "malformed AI check readback"
+            expected = r"malformed (?:AI )?check readback"
         with pytest.raises((ValueError, RuntimeError), match=expected):
             module.main()
         assert not output.exists()
         assert writes == (
-            [] if phase in {"initial", "before-write", "shared-before-write"} else ["success", "cancelled"]
+            []
+            if phase in {"initial", "before-write", "shared-before-write", "shared-full-before-write"}
+            else ["success", "cancelled"]
         )
 
 
 class _PublicationAPI:
     """Record the publisher's requests and move the fixture at the selected boundary."""
 
-    def __init__(self, phase: str, ai: bool, app: dict[str, Any]) -> None:
+    def __init__(self, phase: str, app: dict[str, Any]) -> None:
         self.phase = phase
-        self.ai = ai
         self.pull = _live_prt_pull()
         self.run = _live_prt_run()
         self.writes: list[str] = []
@@ -1746,7 +1837,7 @@ class _PublicationAPI:
         return []
 
     def _read(self, path: str) -> Any:
-        if self.ai and path.startswith("/repos/koios-ai/example/pulls?"):
+        if path.startswith("/repos/koios-ai/example/pulls?"):
             return _open_publication_pulls(self.pull, self.phase, self.stage)
         if path.endswith("/pulls/42"):
             if self.phase == "changed-pull" and self.stage == "after-write":
@@ -1784,7 +1875,7 @@ def _exercise_publication(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ai: b
     core = module.CORE if ai else module
     output = tmp_path / "github-output"
     _set_promoter_environment(monkeypatch, output)
-    api = _PublicationAPI(phase, ai, core.GITHUB_ACTIONS_APP)
+    api = _PublicationAPI(phase, core.GITHUB_ACTIONS_APP)
     if ai:
         api.pull["labels"].append({"name": "ai-review-ready"})
         api.run.update(path=".github/workflows/coderabbit-final.yml", referenced_workflows=[])

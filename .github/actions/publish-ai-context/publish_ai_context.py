@@ -404,53 +404,6 @@ def _fetch_pull(
     return pull
 
 
-def _listed_pull_identity(row: Any, repository_id: int) -> tuple[int, str]:
-    if not isinstance(row, Mapping) or row.get("state") != "open":
-        raise RuntimeError("invalid open pull request")
-    number, base, head = row.get("number"), row.get("base"), row.get("head")
-    if type(number) is not int or number < 1:
-        raise RuntimeError("invalid open pull request number")
-    if not isinstance(base, Mapping) or base.get("ref") != DEFAULT_BRANCH:
-        raise RuntimeError("invalid open pull request base")
-    repo = base.get("repo")
-    repo_id = repo.get("id") if isinstance(repo, Mapping) else None
-    if type(repo_id) is not int or repo_id != repository_id:
-        raise RuntimeError("invalid open pull request repository")
-    sha = head.get("sha") if isinstance(head, Mapping) else None
-    if not isinstance(sha, str) or not FULL_SHA.fullmatch(sha) or sha == "0" * 40:
-        raise RuntimeError("invalid open pull request head")
-    return number, sha
-
-
-def _assert_unique_open_head(repository: str, repository_id: int, number: int, head_sha: str, *, token: str) -> None:
-    """A named commit check does not distinguish PRs. Include drafts in the inventory."""
-    seen: set[int] = set()
-    for page in range(1, 101):
-        try:
-            rows = CORE.api_request(
-                "GET",
-                f"/repos/{repository}/pulls?state=open&base={DEFAULT_BRANCH}"
-                f"&sort=created&direction=asc&per_page=100&page={page}",
-                token=token,
-            )
-        except (OSError, http.client.HTTPException) as exc:
-            raise RuntimeError("open pull request inventory interrupted") from exc
-        if not isinstance(rows, list) or len(rows) > 100:
-            raise RuntimeError("invalid open pull request page")
-        for row in rows:
-            candidate, sha = _listed_pull_identity(row, repository_id)
-            if candidate in seen:
-                raise RuntimeError("duplicate open pull request")
-            seen.add(candidate)
-            if (candidate == number) != (sha == head_sha):
-                raise ValueError("the head must identify only the current open pull request")
-        if len(rows) < 100:
-            if number not in seen:
-                raise ValueError("current pull request missing from open pull request inventory")
-            return
-    raise RuntimeError("open pull request inventory exceeded the page limit")
-
-
 def _validate_current_run(
     run: Mapping[str, Any],
     *,
@@ -578,7 +531,7 @@ def main() -> None:
 
     def check_scope() -> None:
         if conclusion == "success":
-            _assert_unique_open_head(repository, int(runtime["repository_id"]), number, head_sha, token=token)
+            CORE.assert_unique_open_head(repository, int(runtime["repository_id"]), number, head_sha, token=token)
 
     check_id = CORE._upsert_check(
         repository, payload, workflow_sha=runtime["workflow_sha"], token=token, before_write=check_scope

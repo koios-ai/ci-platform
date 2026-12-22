@@ -18,6 +18,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
+from email.message import Message
 from typing import Any
 
 FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -776,6 +777,18 @@ def _opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(_NoRedirect)
 
 
+def _require_single_page(response: Any) -> None:
+    headers = getattr(response, "headers", None)
+    if (
+        response.status != 200
+        or not isinstance(headers, Message)
+        or headers.defects
+        or "Link" in headers
+        or "Content-Range" in headers
+    ):
+        raise RuntimeError("open pull request inventory must fit in one complete response")
+
+
 def api_request(
     method: str,
     path: str,
@@ -783,6 +796,7 @@ def api_request(
     token: str,
     payload: Mapping[str, Any] | None = None,
     ambiguous_write: bool = False,
+    single_page: bool = False,
 ) -> Any:
     if (
         not path.startswith("/")
@@ -811,6 +825,8 @@ def api_request(
             status = getattr(response, "status", None)
             if isinstance(status, bool) or not isinstance(status, int) or not 200 <= status < 300:
                 raise RuntimeError("GitHub API returned a malformed HTTP status")
+            if single_page:
+                _require_single_page(response)
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as error:
         if ambiguous_write and method in {"POST", "PATCH"} and (error.code in {408, 425, 429} or error.code >= 500):
@@ -1316,6 +1332,50 @@ def _is_effective_prt_candidate(run: Mapping[str, Any]) -> bool:
     return True
 
 
+def _listed_pull_identity(row: Any, repository_id: int) -> tuple[int, str]:
+    if not isinstance(row, Mapping) or row.get("state") != "open":
+        raise RuntimeError("invalid open pull request")
+    number, base, head = row.get("number"), row.get("base"), row.get("head")
+    if type(number) is not int or number < 1:
+        raise RuntimeError("invalid open pull request number")
+    if not isinstance(base, Mapping) or base.get("ref") != DEFAULT_BRANCH:
+        raise RuntimeError("invalid open pull request base")
+    repo = base.get("repo")
+    repo_id = repo.get("id") if isinstance(repo, Mapping) else None
+    if type(repo_id) is not int or repo_id != repository_id:
+        raise RuntimeError("invalid open pull request repository")
+    sha = head.get("sha") if isinstance(head, Mapping) else None
+    if not isinstance(sha, str) or not FULL_SHA.fullmatch(sha) or sha == "0" * 40:
+        raise RuntimeError("invalid open pull request head")
+    return number, sha
+
+
+def assert_unique_open_head(repository: str, repository_id: int, number: int, head_sha: str, *, token: str) -> None:
+    """Include drafts. Separate page reads cannot establish a consistent inventory."""
+    try:
+        rows = api_request(
+            "GET",
+            f"/repos/{repository}/pulls?state=open&base={DEFAULT_BRANCH}"
+            "&sort=created&direction=asc&per_page=100&page=1",
+            token=token,
+            single_page=True,
+        )
+    except (OSError, http.client.HTTPException) as exc:
+        raise RuntimeError("open pull request inventory interrupted") from exc
+    if not isinstance(rows, list) or len(rows) >= 100:
+        raise RuntimeError("open pull request inventory incomplete or at capacity")
+    seen: set[int] = set()
+    for row in rows:
+        candidate, sha = _listed_pull_identity(row, repository_id)
+        if candidate in seen:
+            raise RuntimeError("duplicate open pull request")
+        seen.add(candidate)
+        if (candidate == number) != (sha == head_sha):
+            raise ValueError("the head must identify only the current open pull request")
+    if number not in seen:
+        raise ValueError("current pull request missing from open pull request inventory")
+
+
 def _assert_live_base(repository: str, workflow_sha: str, *, token: str) -> None:
     """The protected workflow must still be running from the actual branch tip."""
     if not isinstance(workflow_sha, str) or not FULL_SHA.fullmatch(workflow_sha) or workflow_sha == "0" * 40:
@@ -1582,48 +1642,38 @@ def main() -> None:
         repository=repository,
         token=token,
     )
-    check_id = _upsert_check(repository, payload, workflow_sha=runtime["workflow_sha"], token=token)
-    try:
-        pull = _fetch_pull(repository, number, head_sha, token=token)
+
+    def check_scope() -> None:
+        if conclusion == "success":
+            assert_unique_open_head(repository, int(runtime["repository_id"]), number, head_sha, token=token)
+
+    def verify_current() -> None:
+        current = _fetch_pull(repository, number, head_sha, token=token)
         assert_newest_prt_attempt(
             run,
-            pull=pull,
+            pull=current,
             workflow_sha=runtime["workflow_sha"],
             repository=repository,
             token=token,
         )
-    except (ValueError, RuntimeError):
-        _cancel_written_check(
-            repository,
-            check_id,
-            payload,
-            token=token,
-        )
-        raise
-    readback = api_request(
-        "GET",
-        f"/repos/{repository}/check-runs/{check_id}",
-        token=token,
+        check_scope()
+
+    check_id = _upsert_check(
+        repository, payload, workflow_sha=runtime["workflow_sha"], token=token, before_write=check_scope
     )
-    if not isinstance(readback, Mapping):
-        raise RuntimeError("GitHub returned malformed check readback")
-    validate_written_check(readback, payload)
     try:
-        pull = _fetch_pull(repository, number, head_sha, token=token)
-        assert_newest_prt_attempt(
-            run,
-            pull=pull,
-            workflow_sha=runtime["workflow_sha"],
-            repository=repository,
+        verify_current()
+        readback = api_request(
+            "GET",
+            f"/repos/{repository}/check-runs/{check_id}",
             token=token,
         )
-    except (ValueError, RuntimeError):
-        _cancel_written_check(
-            repository,
-            check_id,
-            payload,
-            token=token,
-        )
+        if not isinstance(readback, Mapping) or readback.get("id") != check_id:
+            raise RuntimeError("GitHub returned malformed check readback")
+        validate_written_check(readback, payload)
+        verify_current()
+    except (ValueError, RuntimeError, OSError, http.client.HTTPException):
+        _cancel_written_check(repository, check_id, payload, token=token)
         raise
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         output.write("published=true\n")
