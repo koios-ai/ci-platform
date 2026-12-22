@@ -268,6 +268,8 @@ def test_branch_rules_must_hold_exactly_one_organization_entry(github: GitHub) -
         ([github.rule, github.rule], "exactly one"),
         ([{**github.rule, "parameters": {"workflows": [github.required, second]}}], "exactly one"),
         ([{**github.rule, "ruleset_source_type": "Repository"}], "exactly one"),
+        ([github.rule, {**github.rule, "ruleset_source_type": "Repository"}], "exactly one"),
+        ([github.rule, {**github.rule, "ruleset_source_type": "Enterprise"}], "exactly one"),
         ([{**github.rule, "ruleset_source_type": "organization"}], "malformed"),
         ([{**github.rule, "type": None}], "malformed"),
         ([{**github.rule, "parameters": None}], "malformed"),
@@ -287,6 +289,17 @@ def test_a_short_page_is_not_the_end_of_a_list(github: GitHub, name: str) -> Non
     github.rules.append(github.rule)
     with pytest.raises(reader.EvidenceError, match="exactly one"):
         evaluate(name)
+
+
+@pytest.mark.parametrize(("rules", "accepted"), [(reader.MAX_PAGES, True), (reader.MAX_PAGES + 1, False)])
+def test_every_allowed_page_counts(github: GitHub, rules: int, accepted: bool) -> None:
+    github.page_size = 1
+    github.rules = [*[{"type": "deletion"}] * (rules - 1), github.rule]
+    if accepted:
+        evaluate("codex")
+    else:
+        with pytest.raises(reader.EvidenceError, match="page limit"):
+            evaluate("codex")
 
 
 @pytest.mark.parametrize("name", reader.READERS)

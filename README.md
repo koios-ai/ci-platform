@@ -234,7 +234,7 @@ For a ruleset workflow GitHub reports the branch it was selected from as
 whether the rule is pinned. Every reader therefore reads the live rules of
 `main` and requires exactly one organization rule entry for this platform,
 pinned to the path and commit that are running. An unpinned rule, a second
-platform workflow or a ruleset in evaluate mode blocks. After moving the pin,
+platform entry at any level or a ruleset in evaluate mode blocks. After moving the pin,
 start a new run; re-running an older one stays blocked.
 
 The rule readback has limits. The first two stay covered by open release
@@ -244,11 +244,12 @@ blockers for the supported release and the ruleset readback:
   release. The maintainer who sets the pin decides that.
 - GitHub returns only active rules and does not tell the job who may bypass
   them. Check the bypass list in the ruleset itself.
-- Another required workflow next to the platform's only adds a condition, so
-  it does not block.
-- A rule, a review thread or another pull request can change after the last
-  read. Resolved conversations and up-to-date branches in the repository's own
-  rules cover the time until the merge.
+- A required workflow from another repository only adds a condition, so it
+  does not block.
+- It shows the rules at the time of the read. A rule, a review thread or
+  another pull request can change between the last read and the merge. Require
+  resolved conversations and up-to-date branches in the repository's own rules.
+  They narrow that window but do not close it.
 - The gate does not run `scripts/validate_consumer.py`. That check belongs to
   the excluded consumer templates.
 
@@ -1109,13 +1110,17 @@ native-hook, and test-manifest authority comes from the exact protected-base
 rejects lower floors, removed roots/sources/critical tests, new exclusions, or
 disabled hooks; protected lint/test/security configuration changes require a
 separately audited platform migration. The merge gate runs it in the
-deterministic lane, on the exact head, before any other step uses that
-checkout. A repository without a test policy on its protected base stays
-blocked.
+deterministic lane, before any other step uses that checkout. It reads both
+sides from their exact commits. A first `quality_debt.yml` must keep the
+default floors and critical paths. The files on disk must match the committed ones, apart
+from line endings, so that attributes cannot make the tested code differ from
+the reviewed code. A repository without a test policy on its protected base
+stays blocked.
 
 Patch coverage reads the changed Python files and lines from exact Git objects.
 Target attributes and unusual file names cannot take a file out, and lines that
-do not reconcile with both versions of a file stop the verification.
+do not reconcile with both versions of a file stop the verification. So does a
+source encoding in which Python and Git could count lines differently.
 
 The generic frozen pre-v1 consumer fixture intentionally lacks
 `registered_markers` and `protected_support_files`, so cutover remains blocked

@@ -213,25 +213,133 @@ def test_npm_scope_changes_require_a_migration(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setattr(
         module,
         "_git_blob",
-        lambda root, sha, path, required: original if path == name and change != "add" else None,
+        lambda root, sha, path, required: contents[sha] if path == name else None,
     )
-    if change != "delete":
-        (tmp_path / name).parent.mkdir()
-        (tmp_path / name).write_bytes(b"version = 1\n[targets]\n")
+    contents = {
+        "d" * 40: None if change == "add" else original,
+        "e" * 40: None if change == "delete" else b"version = 1\n[targets]\n",
+    }
     with pytest.raises(ValueError, match="audited platform migration"):
-        module.validate_protected_configs(tmp_path, "d" * 40)
+        module.validate_protected_configs(tmp_path, "d" * 40, "e" * 40)
 
 
-def test_head_policy_behind_a_symbolic_link_is_rejected(tmp_path: Path) -> None:
-    module = load_module("policy_non_regression_symlink")
-    root = tmp_path.resolve()
-    (root / "real").mkdir()
-    (root / "real" / "ci-platform-test-policy.json").write_text("{}", encoding="utf-8")
-    (root / ".github").symlink_to("real")
-    (root / "ruff.toml").symlink_to("real/ci-platform-test-policy.json")
-    for relative in (module.TEST_POLICY_PATH, "ruff.toml"):
-        with pytest.raises(ValueError, match="symbolic link"):
-            module._head_blob(root, relative, required=False)
+FLOORS = "coverage:\n  global_floor: {0}\n  diff_floor: {1}\n  critical_patch: {{target: {1}, paths: {2}}}\n"
+
+
+class Target:
+    """A real repository checkout next to the platform, driven like the hosted gate."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.root = tmp_path / "target"
+        (self.root / ".github").mkdir(parents=True)
+        materialize(self.root)
+        self.write(".github/ci-platform-test-policy.json", json.dumps(sample_policy()))
+        clean = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        self.environment = {**clean, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+        self.git("init", "--quiet")
+        self.output = tmp_path / "runner/summary.json"
+
+    def write(self, name: str, content: str | bytes) -> None:
+        raw = content.encode() if isinstance(content, str) else content
+        (self.root / name).write_bytes(raw)
+
+    def git(self, *arguments: str) -> str:
+        command = ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.invalid", *arguments]
+        return subprocess.check_output(command, cwd=self.root, text=True, env=self.environment).strip()
+
+    def commit(self) -> str:
+        """Commit, then check out again so that the target's attributes apply."""
+        self.git("add", "--all")
+        self.git("commit", "--quiet", "--allow-empty", "-m", "x")
+        self.git("rm", "-r", "--quiet", "--cached", ".")
+        self.git("reset", "--quiet", "--hard")
+        return self.git("rev-parse", "HEAD")
+
+    def compare(self, base: str, head: str) -> subprocess.CompletedProcess[str]:
+        command = [sys.executable, "-E", "-s", "-B", str(SCRIPT), "--base-sha", base, "--head-sha", head]
+        return subprocess.run(
+            [*command, "--output", str(self.output)],
+            cwd=self.root,
+            check=False,
+            capture_output=True,
+            text=True,
+            env=self.environment,
+        )
+
+
+@pytest.fixture
+def target(tmp_path: Path) -> Target:
+    return Target(tmp_path)
+
+
+@pytest.mark.parametrize(("floors", "accepted"), [((0, 0), False), ((49, 95), False), ((50, 95), True)])
+def test_a_first_quality_file_must_not_fall_below_the_defaults(
+    target: Target, floors: tuple[int, int], accepted: bool
+) -> None:
+    base = target.commit()
+    paths = load_module("policy_non_regression_defaults").load_policy(None).critical_paths
+    target.write("quality_debt.yml", FLOORS.format(*floors, json.dumps(paths)))
+    result = target.compare(base, target.commit())
+    assert (result.returncode == 0) is accepted, result.stderr
+    assert accepted or "decreased from" in result.stderr
+
+
+@pytest.mark.parametrize(("tool", "accepted"), [("", True), ("[tool.example]\n", True), ("[tool.ruff]\n", False)])
+def test_a_first_pyproject_may_hold_only_unprotected_sections(target: Target, tool: str, accepted: bool) -> None:
+    base = target.commit()
+    target.write("pyproject.toml", '[project]\nname = "example"\n' + tool)
+    result = target.compare(base, target.commit())
+    assert (result.returncode == 0) is accepted, result.stderr
+
+
+@pytest.mark.parametrize("name", ["quality_debt.yml", "ruff.toml", ".github/ci-platform-test-policy.json"])
+def test_policy_files_must_be_ordinary_files(target: Target, name: str) -> None:
+    base = target.commit()
+    (target.root / name).unlink(missing_ok=True)
+    (target.root / name).symlink_to("elsewhere")
+    result = target.compare(base, target.commit())
+    assert result.returncode != 0
+    assert "ordinary tracked file" in result.stderr
+
+
+@pytest.mark.parametrize("name", ["quality_debt.yml", "tests/test_leakage.py", "src/data.txt"])
+def test_a_checkout_that_differs_from_the_commit_is_rejected(target: Target, name: str) -> None:
+    """Attributes can make the tested files differ from the reviewed ones."""
+    base = target.commit()
+    target.write(".gitattributes", f"{name} working-tree-encoding=UTF-16LE\n")
+    target.write(name, "# text\n".encode("utf-16-le"))
+    head = target.commit()
+    assert target.git("show", f"HEAD:{name}") == "# text"
+    result = target.compare(base, head)
+    assert result.returncode != 0
+    assert "checkout differs from the commit" in result.stderr
+
+
+def test_line_ending_attributes_links_and_odd_names_stay_allowed(target: Target) -> None:
+    base = target.commit()
+    target.write(".gitattributes", "*.ps1 text eol=crlf\n")
+    target.write("run.ps1", "one\ntwo\n")
+    target.write("gr\u00f6\u00dfe \t.txt", "x")
+    (target.root / "link").symlink_to("run.ps1")
+    head = target.commit()
+    assert (target.root / "run.ps1").read_bytes() == b"one\r\ntwo\r\n"
+    result = target.compare(base, head)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("change", ["edited", "missing", "other-commit"])
+def test_the_checkout_must_be_the_exact_head(target: Target, change: str) -> None:
+    base = target.commit()
+    head = target.commit()
+    if change == "edited":
+        target.write("tests/conftest.py", "# other\n")
+    elif change == "missing":
+        (target.root / "tests/conftest.py").unlink()
+    else:
+        head = base
+    result = target.compare(base, head)
+    assert result.returncode != 0
+    assert "exact pull-request head" in result.stderr or "differs from the commit" in result.stderr
 
 
 @pytest.mark.parametrize("gate", sorted((ROOT / ".github/workflows").glob("merge-gate*-v1.yml")), ids=lambda p: p.stem)
@@ -264,34 +372,22 @@ def test_every_gate_enforces_the_policy_floor_first(gate: Path, mutation: str) -
 
 
 @pytest.mark.parametrize("weaken", [False, True])
-def test_gate_command_compares_the_head_with_the_protected_base(tmp_path: Path, weaken: bool) -> None:
+def test_gate_command_compares_the_head_with_the_protected_base(target: Target, tmp_path: Path, weaken: bool) -> None:
     """Run the exact command of the generated Python gate against a real checkout."""
-    target = tmp_path / "target"
-    (target / ".github").mkdir(parents=True)
     (tmp_path / "platform").symlink_to(ROOT)
-    materialize(target)
-    policy = sample_policy()
-    environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
-
-    def commit() -> str:
-        (target / ".github/ci-platform-test-policy.json").write_text(json.dumps(policy), encoding="utf-8")
-        for arguments in (
-            ["init", "--quiet"],
-            ["add", "."],
-            ["-c", "user.name=CI", "-c", "user.email=ci@example.invalid", "commit", "-qm", "x", "--allow-empty"],
-        ):
-            subprocess.run(["git", *arguments], cwd=target, check=True, env=environment)
-        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=target, text=True, env=environment).strip()
-
-    base = commit()
+    base = target.commit()
     if weaken:
+        policy = sample_policy()
         policy["critical_tests"]["leakage"] = []
-    commit()
+        target.write(".github/ci-platform-test-policy.json", json.dumps(policy))
+    head = target.commit()
     gate = yaml.safe_load((ROOT / ".github/workflows/merge-gate-python-v1.yml").read_text(encoding="utf-8"))
-    step = next(item for item in gate["jobs"]["deterministic"]["steps"] if "non-regression" in item.get("name", ""))
-    environment |= {"BASE_SHA": base, "RUNNER_TEMP": str(tmp_path / "runner")}
+    (step,) = [item for item in gate["jobs"]["deterministic"]["steps"] if "non-regression" in item.get("name", "")]
+    environment = {**target.environment, "BASE_SHA": base, "HEAD_SHA": head, "RUNNER_TEMP": str(tmp_path / "runner")}
     environment["PATH"] = f"{Path(sys.executable).parent}{os.pathsep}{environment['PATH']}"
-    result = subprocess.run(["bash", "-c", step["run"]], cwd=target, capture_output=True, text=True, env=environment)
+    result = subprocess.run(
+        ["bash", "-c", step["run"]], cwd=target.root, check=False, capture_output=True, text=True, env=environment
+    )
     assert (result.returncode != 0) is weaken, result.stderr
     if weaken:
         assert "critical_tests.leakage removed protected entries" in result.stderr

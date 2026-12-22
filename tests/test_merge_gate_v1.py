@@ -2712,3 +2712,26 @@ def test_gate_validation_rejects_ignored_failures(tmp_path: Path, job: str, leve
     path.write_text(f"{head}\n  {job}:\n{body}", encoding="utf-8")
     with pytest.raises(ValueError, match="forbidden capability: continue-on-error"):
         validator._validate_merge_gate(path, "python")
+
+
+@pytest.mark.parametrize("mutation", ["remove", "ignore", "condition", "shell", "message-only", "trailing"])
+def test_validator_requires_the_exact_coverage_stop(mutation: str) -> None:
+    validator = load_validator()
+    for gate in sorted((ROOT / ".github/workflows").glob("merge-gate*-v1.yml")):
+        jobs = yaml.safe_load(gate.read_text(encoding="utf-8"))["jobs"]
+        validator._check_runtime_lanes(jobs)
+        steps = jobs["coverage"]["steps"]
+        if mutation == "remove":
+            steps.pop()
+        elif mutation == "ignore":
+            steps[-1]["continue-on-error"] = True
+        elif mutation == "condition":
+            steps[-1]["if"] = "false"
+        elif mutation == "shell":
+            steps[-1]["run"] = steps[-1]["run"].replace("exit 1", "exit 0")
+        elif mutation == "message-only":
+            steps[-1]["run"] = steps[-1]["run"].replace("exit 1\n", "")
+        else:
+            steps.append({"name": "Later", "run": "true"})
+        with pytest.raises(ValueError, match="completion stop"):
+            validator._check_runtime_lanes(jobs)

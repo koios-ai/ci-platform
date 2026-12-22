@@ -187,9 +187,10 @@ jobs:
         working-directory: target
         env:
           BASE_SHA: ${{ needs.fast-scope.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.fast-scope.outputs.head_sha }}
         run: >-
           python -E -s -B ../platform/scripts/policy_non_regression.py
-          --base-sha "$BASE_SHA"
+          --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA"
           --output "$RUNNER_TEMP/ci-platform-policy/non-regression-summary.json"
       - name: Run deterministic profile
         shell: bash

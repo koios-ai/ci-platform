@@ -552,15 +552,29 @@ def test_changed_lines_ignore_attributes_of_the_target(history: str, attribute: 
 @pytest.mark.parametrize("name", ["src/gr\u00f6\u00dfe.py", "src/with space.py", 'src/quo"te.py', "src/tab\there.py"])
 def test_changed_lines_keep_unusual_file_names(history: str, name: str) -> None:
     changed = load_module().changed_python_lines(history, commit_files({name: b"A = 1\nB = 2\n"}))
-    assert changed.keys() == {name}
-    assert {1, 2} <= changed[name]
+    assert changed == {name: {1, 2}}
 
 
 def test_content_that_looks_like_a_diff_header_changes_nothing(history: str) -> None:
     source = b'TEXT = """\n++ b/src/other.py\n@@ -1 +900 @@\n"""\nA = 1\n'
     changed = load_module().changed_python_lines(history, commit_files({"src/gone.py": source}))
-    assert changed.keys() == {"src/gone.py"}
-    assert {1, 2, 3, 4, 5} <= changed["src/gone.py"] <= set(range(1, 7))
+    assert changed == {"src/gone.py": {1, 2, 3, 4, 5}}
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "lines"),
+    [
+        (b"A = 1\n", b"A = 1", {1}),
+        (b"A = 1", b"A = 1\n", {1}),
+        (b"A = 1\n\n\n", b"A = 1\n\n", set()),
+        (b"A = 1\n", b"A = 1\n\nB = 2", {2, 3}),
+        (b"A = 1\n", b"", set()),
+        (b"", b"A = 1\n", {1}),
+    ],
+)
+def test_final_newlines_and_blank_lines_reconcile(history: str, before: bytes, after: bytes, lines: set[int]) -> None:
+    base = commit_files({"src/b.py": before})
+    assert load_module().changed_python_lines(base, commit_files({"src/b.py": after})) == {"src/b.py": lines}
 
 
 def test_renames_keep_their_history_but_text_turned_into_code_is_new(history: str) -> None:
@@ -569,7 +583,7 @@ def test_renames_keep_their_history_but_text_turned_into_code_is_new(history: st
     moved = commit_files({"src/a.py": None, "src/moved.py": CHANGED})
     assert module.changed_python_lines(history, moved) == {"src/moved.py": {2, 9}}
     code = commit_files({"src/notes.txt": None, "src/notes.py": text})
-    assert module.changed_python_lines(moved, code) == {"src/notes.py": set(range(1, 10))}
+    assert module.changed_python_lines(moved, code) == {"src/notes.py": set(range(1, 9))}
 
 
 @pytest.mark.parametrize("source", [b"A = 1\rB = 2\n", b"A = 1\r"])
@@ -577,6 +591,42 @@ def test_ambiguous_line_endings_are_rejected(history: str, source: bytes) -> Non
     with pytest.raises(ValueError, match="ambiguous line endings"):
         load_module().changed_python_lines(history, commit_files({"src/b.py": source}))
     assert load_module().changed_python_lines(history, commit_files({"src/b.py": b"A = 1\r\n"}))
+
+
+@pytest.mark.parametrize(
+    ("source", "accepted"),
+    [
+        (b"# coding: utf-7\n# note +AAo-HIDDEN = 1\n", False),
+        (b"#!/usr/bin/env python\n# -*- coding: cp037 -*-\nA = 1\n", False),
+        (b"# coding: unknown-8\nA = 1\n", False),
+        (b"# \xff\nA = 1\n", False),
+        (b"\xef\xbb\xbfA = 1\n", True),
+        (b"# coding: latin-1\nA = '\xff'\n", True),
+        (b"# coding: ascii\nA = 1\n", True),
+    ],
+)
+def test_only_encodings_with_the_same_line_numbers_are_accepted(history: str, source: bytes, accepted: bool) -> None:
+    head = commit_files({"src/b.py": source})
+    if accepted:
+        lines = set(range(1, source.count(b"\n") + 1))
+        assert load_module().changed_python_lines(history, head) == {"src/b.py": lines}
+    else:
+        with pytest.raises(ValueError, match="encoding"):
+            load_module().changed_python_lines(history, head)
+
+
+def test_oversized_changes_stop_before_they_are_read(history: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module()
+    original = module._source_git
+
+    def sized(*args: str, objects: bytes = b"") -> bytes:
+        assert args[:2] != ("cat-file", "--batch")
+        return b"60000000\n" if args[0] == "cat-file" else original(*args, objects=objects)
+
+    head = commit_files({"src/b.py": b"A = 1\n"})
+    monkeypatch.setattr(module, "_source_git", sized)
+    with pytest.raises(ValueError, match="verification limits"):
+        module.changed_python_lines(history, head)
 
 
 def test_symbolic_links_and_unrelated_histories_are_rejected(history: str) -> None:

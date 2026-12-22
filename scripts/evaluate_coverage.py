@@ -11,6 +11,7 @@ import pathlib
 import re
 import subprocess
 import tempfile
+import tokenize
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping
 from typing import Any, NamedTuple
@@ -76,7 +77,7 @@ def _coverage_policy(value: Any) -> CoveragePolicy:
         "coverage.diff_floor",
     )
     critical_floor = 95.0
-    critical_paths = DEFAULT_CRITICAL_PATHS
+    critical_paths = tuple(_normalise_path(item) for item in DEFAULT_CRITICAL_PATHS)
     if "critical_patch" in coverage:
         critical = coverage["critical_patch"]
         if not isinstance(critical, Mapping):
@@ -421,9 +422,31 @@ def _changed_entries(base: str, head: str) -> list[tuple[str, bytes | None, byte
     return entries
 
 
+def _lines(source: bytes) -> list[bytes]:
+    """Split like Git: a final newline ends the last line and starts no new one."""
+    lines = source.split(b"\n")
+    return lines[:-1] if lines[-1] == b"" else lines
+
+
+def _check_line_numbering(source: bytes) -> None:
+    """Require Python and Git to number the lines of this file alike.
+
+    Python also ends a line at a lone carriage return, and it decodes the file
+    first. Some encodings then yield line breaks that Git does not see.
+    """
+    if b"\r" in source.replace(b"\r\n", b""):
+        raise ValueError("changed Python file has ambiguous line endings")
+    try:
+        encoding, _ = tokenize.detect_encoding(io.BytesIO(source).readline)
+    except SyntaxError as error:
+        raise ValueError("changed Python file has an unreadable encoding") from error
+    if encoding.lower() not in {"utf-8", "utf-8-sig", "ascii", "us-ascii", "iso-8859-1"}:
+        raise ValueError("changed Python file needs UTF-8, ASCII or Latin-1 encoding")
+
+
 def _changed_lines(old: bytes, new: bytes, old_id: bytes, new_id: bytes) -> set[int]:
     """Compare two exact blobs, then prove that all other lines are unchanged."""
-    before, after = old.split(b"\n"), new.split(b"\n")
+    before, after = _lines(old), _lines(new)
     # Blobs have no path here, and --text overrides any attribute of the target.
     command = ("diff", "--unified=0", "--text", "--no-ext-diff", "--no-textconv", "--no-color")
     diff = _source_git(*command, old_id.decode("ascii"), new_id.decode("ascii"))
@@ -445,7 +468,11 @@ def _changed_lines(old: bytes, new: bytes, old_id: bytes, new_id: bytes) -> set[
 
 
 def _blobs(identifiers: list[bytes]) -> dict[bytes, bytes]:
-    stream = io.BytesIO(_source_git("cat-file", "--batch", objects=b"".join(item + b"\n" for item in identifiers)))
+    request = b"".join(item + b"\n" for item in identifiers)
+    sizes = [int(size) for size in _source_git("cat-file", "--batch-check=%(objectsize)", objects=request).split()]
+    if len(sizes) != len(identifiers) or len(sizes) > 20_000 or sum(sizes) > 50_000_000:
+        raise ValueError("changed Python files exceed verification limits")
+    stream = io.BytesIO(_source_git("cat-file", "--batch", objects=request))
     result: dict[bytes, bytes] = {}
     for identifier in identifiers:
         header = stream.readline().split()
@@ -470,11 +497,9 @@ def changed_python_lines(base_sha: str, head_sha: str) -> dict[str, set[int]]:
     changed: dict[str, set[int]] = {}
     for path, old, new in entries:
         source = blobs[new]
-        # Python also ends a line at a lone carriage return, which Git does not.
-        if b"\r" in source.replace(b"\r\n", b""):
-            raise ValueError("changed Python file has ambiguous line endings")
+        _check_line_numbering(source)
         if old is None:
-            lines = set(range(1, source.count(b"\n") + 2))
+            lines = set(range(1, len(_lines(source)) + 1))
         else:
             lines = _changed_lines(blobs[old], source, old, new) if old != new else set()
         if changed.setdefault(path, lines) is not lines:

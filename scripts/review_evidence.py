@@ -189,10 +189,12 @@ def check_pinned_workflow(subject: Subject, rules: list[Mapping[str, Any]]) -> N
     """Require the live branch rules to pin exactly the platform commit that is running.
 
     The runner reports only the branch a ruleset workflow was selected from, so
-    a rule without a pin would look the same from inside the job. Another
-    required workflow only adds a condition to the merge, so it may stay.
+    a rule without a pin would look the same from inside the job. A second
+    platform entry blocks at every level. Another repository's required workflow
+    only adds a condition to the merge, so it may stay.
     """
     required: list[Mapping[str, Any]] = []
+    organization = 0
     for rule in rules:
         if not isinstance(rule.get("type"), str):
             raise EvidenceError("branch rule is malformed")
@@ -206,9 +208,10 @@ def check_pinned_workflow(subject: Subject, rules: list[Mapping[str, Any]]) -> N
             or source not in ("Organization", "Repository", "Enterprise")
         ):
             raise EvidenceError("workflow rule is malformed")
-        if source == "Organization":
-            required.extend(item for item in workflows if item.get("repository_id") == PLATFORM_REPOSITORY)
-    if len(required) != 1:
+        found = [item for item in workflows if item["repository_id"] == PLATFORM_REPOSITORY]
+        required.extend(found)
+        organization += len(found) if source == "Organization" else 0
+    if len(required) != 1 or organization != 1:
         raise EvidenceError("the branch rules do not require exactly one platform workflow")
     if required[0].get("path") != subject.workflow_path or required[0].get("sha") != subject.workflow_sha:
         raise EvidenceError("the branch rules do not pin the platform commit of this run")
@@ -384,7 +387,7 @@ class Reader:
     def pages(self, path: str, key: str | None = None) -> list[Mapping[str, Any]]:
         rows: list[Mapping[str, Any]] = []
         separator = "&" if "?" in path else "?"
-        for page in range(1, MAX_PAGES + 1):
+        for page in range(1, MAX_PAGES + 2):
             payload = self.get(f"{path}{separator}per_page=100&page={page}")
             items = _mapping(payload, "API page").get(key) if key else payload
             if not isinstance(items, list) or not all(isinstance(item, Mapping) for item in items):

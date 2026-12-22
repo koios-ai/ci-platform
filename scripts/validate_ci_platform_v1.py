@@ -1238,9 +1238,13 @@ POLICY_NON_REGRESSION_STEP = {
     "name": "Enforce protected-base CI policy non-regression",
     "shell": "bash",
     "working-directory": "target",
-    "env": {"BASE_SHA": "${{ needs.fast-scope.outputs.base_sha }}"},
+    "env": {
+        "BASE_SHA": "${{ needs.fast-scope.outputs.base_sha }}",
+        "HEAD_SHA": "${{ needs.fast-scope.outputs.head_sha }}",
+    },
     "run": (
-        'python -E -s -B ../platform/scripts/policy_non_regression.py --base-sha "$BASE_SHA" '
+        "python -E -s -B ../platform/scripts/policy_non_regression.py "
+        '--base-sha "$BASE_SHA" --head-sha "$HEAD_SHA" '
         '--output "$RUNNER_TEMP/ci-platform-policy/non-regression-summary.json"'
     ),
 }
@@ -1282,6 +1286,16 @@ def _check_profile_lanes(jobs: dict[str, Any]) -> None:
         raise ValueError("merge gate security applicability handling is incomplete")
 
 
+COMPLETION_STOP_STEP = {
+    "name": "Fail closed pending unforgeable target-supervisor hosted canary",
+    "shell": "bash",
+    "run": (
+        'echo "Runtime bytes are diagnostic only until the target UID cannot forge test completion evidence." >&2\n'
+        "exit 1\n"
+    ),
+}
+
+
 def _check_runtime_lanes(jobs: dict[str, Any]) -> None:
     """Require fresh verification of isolated runtime evidence."""
     runtime_raw = json.dumps(jobs["runtime-evidence"], sort_keys=True)
@@ -1292,9 +1306,10 @@ def _check_runtime_lanes(jobs: dict[str, Any]) -> None:
         or "/var/run/docker.sock" in runtime_raw
         or "python -I -B platform/scripts/verify_runtime_evidence.py" not in coverage_raw
         or "download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c" not in coverage_raw
-        or "pending unforgeable target-supervisor hosted canary" not in coverage_raw
     ):
         raise ValueError("isolated runtime evidence is not fresh-verified and fail-closed")
+    if jobs["coverage"].get("steps", [])[-1:] != [COMPLETION_STOP_STEP]:
+        raise ValueError("coverage lane does not end with the unconditional completion stop")
 
 
 def _check_terminal(terminal: dict[str, Any]) -> None:
