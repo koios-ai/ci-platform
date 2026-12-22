@@ -2296,6 +2296,7 @@ def test_v1_contract_keeps_merge_gate_release_explicitly_not_ready() -> None:
             "codex": "completed-app-summary-state-without-findings-for-exact-head",
             "unresolved_threads": 0,
             "summary_edited_by_others": "blocked",
+            "same_head_in_another_open_pull_request": "blocked",
             "caller_supplied_results": "rejected",
             "final_attempt": "re-run-failed-jobs-of-the-newest-run-for-the-same-head",
             "hosted_verification": "not-run",

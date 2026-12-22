@@ -89,6 +89,7 @@ class GitHub:
             **WORKFLOW,
         }
         self.runs = [self.run_row]
+        self.other_pulls: list[dict[str, Any]] = [{"number": 6, "head": {"sha": OLD}}]
         self.reviews: list[dict[str, Any]] = []
         self.comments = [comment(codex_body())]
         self.threads: list[dict[str, Any]] = [{"id": "T1", "isResolved": True}]
@@ -126,6 +127,8 @@ class GitHub:
             self.pull_reads += 1
             self.on_pull(self.pull_reads)
             return copy.deepcopy(self.pull)
+        if path.startswith("/pulls?state=open&"):
+            return [*self.other_pulls, self.pull]
         if path == f"/actions/runs/{RUN}":
             return self.run_row
         if path.startswith("/actions/runs?"):
@@ -201,6 +204,29 @@ def test_rerunning_an_older_run_cannot_hide_a_newer_one(github: GitHub, name: st
     github.runs.append({**github.run_row, "id": RUN + 1, "run_number": 6, "conclusion": conclusion})
     with pytest.raises(reader.EvidenceError, match="newer run"):
         evaluate(name)
+
+
+@pytest.mark.parametrize("name", reader.READERS)
+def test_another_open_pull_request_on_the_same_head_blocks(github: GitHub, name: str) -> None:
+    """The canary merged a pull request on the success of another one with the same commit."""
+    github.other_pulls.append({"number": 8, "head": {"sha": HEAD}, "base": {"ref": "release"}})
+    with pytest.raises(reader.EvidenceError, match="same head"):
+        evaluate(name)
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [],
+        [{"number": 7, "head": {"sha": HEAD}}] * 2,
+        [{"number": 7, "head": None}],
+        [{"number": 7, "head": {"sha": "main"}}],
+        [{"number": True, "head": {"sha": OLD}}],
+    ],
+)
+def test_open_pull_request_inventory_must_be_complete(rows: list[dict[str, Any]]) -> None:
+    with pytest.raises(reader.EvidenceError, match="open pull request"):
+        reader.check_shared_head(SUBJECT, rows)
 
 
 def test_older_and_unrelated_runs_do_not_block(github: GitHub) -> None:

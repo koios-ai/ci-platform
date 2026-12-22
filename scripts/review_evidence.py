@@ -158,6 +158,25 @@ def check_pull(subject: Subject, pull: Any) -> None:
         raise EvidenceError("pull request moved after this run started")
 
 
+def check_shared_head(subject: Subject, pulls: list[Mapping[str, Any]]) -> None:
+    """GitHub binds a required workflow's result to the commit, not to the pull request.
+
+    One pull request's success would therefore also admit another one with the
+    same head, whatever that one's own reviews and threads say.
+    """
+    own = 0
+    for pull in pulls:
+        sha = _mapping(pull.get("head"), "open pull request head").get("sha")
+        if not isinstance(sha, str) or not SHA.fullmatch(sha) or not _positive(pull.get("number")):
+            raise EvidenceError("open pull request inventory is malformed")
+        if pull["number"] == subject.number:
+            own += 1
+        elif sha == subject.head_sha:
+            raise EvidenceError("another open pull request has the same head")
+    if own != 1:
+        raise EvidenceError("open pull request inventory omits this pull request")
+
+
 def _own_run(subject: Subject, value: Any) -> Mapping[str, Any]:
     run = _mapping(value, "workflow run")
     if (
@@ -375,6 +394,7 @@ class Reader:
         check_pull(subject, self.get(f"{root}/pulls/{subject.number}"))
         runs = self.pages(f"{root}/actions/runs?event=pull_request&head_sha={subject.head_sha}", "workflow_runs")
         check_run(subject, self.get(f"{root}/actions/runs/{subject.run_id}"), runs)
+        check_shared_head(subject, self.pages(f"{root}/pulls?state=open&sort=created&direction=asc"))
 
     def check_codex(self, subject: Subject) -> None:
         root = f"/repos/{subject.repository}"

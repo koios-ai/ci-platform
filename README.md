@@ -223,8 +223,12 @@ labels, dispatches or writes a check.
 Every reader first confirms that the pull request is open, is not a draft,
 comes from the same repository, targets `main` and still has the event's exact
 head and base. It also confirms that its own run is the newest run of this gate
-for that head, so re-running an older run cannot hide a newer failure. The
-boundary is read again after the evidence. The accepted signals are:
+for that head, so re-running an older run cannot hide a newer failure. GitHub
+binds a required workflow's result to the commit, not to the pull request, so
+every reader also blocks while another open pull request has the same head.
+Require resolved conversations in the repository's own branch rules as well,
+because GitHub checks those separately for each pull request. The boundary is
+read again after the evidence. The accepted signals are:
 
 | Reader | Accepted on the exact head | Blocks, among others |
 |---|---|---|
