@@ -3155,21 +3155,22 @@ def _completed_before(earlier: Mapping[str, Any], later: Mapping[str, Any]) -> b
 
 def _select_pull_request_check(
     ordered: list[dict[str, Any]], identity: ProviderIdentity, *, number: int, repository_id: int, head_sha: str
-) -> dict[str, Any] | None:
-    """Keep the newest attempt for this PR. Uncertain ownership blocks selection."""
-    selected = None
+) -> tuple[dict[str, Any] | None, bool]:
+    """Return the newest current check and whether the history is invalid."""
+    newest = previous = None
     for check in ordered:
         owner = _check_pull_request_number(check, identity, repository_id=repository_id, head_sha=head_sha)
         if owner is None:
-            return None
+            return None, True
         if not _same_positive_id(owner, number):
             continue
-        if selected is None:
-            selected = check
-        elif not _completed_before(check, selected):
-            # Completion order alone cannot distinguish overlapping attempts.
-            return None
-    return selected
+        if previous is not None and not _completed_before(check, previous):
+            return None, True
+        if newest is None:
+            newest = check
+        previous = check
+    # Authenticated checks for other pull requests leave this one pending.
+    return newest, False
 
 
 def _provider_failure(provider: ProviderIdentity, evidence: list[str]) -> tuple[str, str] | None:
@@ -3416,13 +3417,16 @@ def _provider_check_result(
             "provider-evidence-malformed",
             f"{provider.name} evidence has invalid or duplicate ordering identity",
         )
-    if not ordered:
-        return None, None
-    latest = _select_pull_request_check(
+    latest, invalid = _select_pull_request_check(
         ordered, provider, number=number, repository_id=repository_id, head_sha=head_sha
     )
+    if invalid:
+        return None, (
+            f"{provider.name}-evidence-invalid",
+            f"{provider.name} check ownership or timing is ambiguous. Verify the source and review a new revision.",
+        )
     if latest is None:
-        return None, (f"{provider.name}-evidence-invalid", f"{provider.name} check identity is invalid")
+        return None, None
     return latest, _native_output_error(latest, provider)
 
 

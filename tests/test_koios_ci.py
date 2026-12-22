@@ -1252,10 +1252,12 @@ def _association_snapshot(attempts: list[list[Any] | None]) -> dict[str, Any]:
 def test_native_check_requires_one_current_pull_request(attempts: list[list[Any] | None], allowed: bool) -> None:
     """The controller and consumer must agree on the live check association."""
     snapshot = _association_snapshot(attempts)
-    _assert_check_selection(snapshot, allowed)
+    _assert_check_selection(snapshot, allowed, waiting=attempts == [[_association(number=43)]])
 
 
-def _assert_check_selection(snapshot: dict[str, Any], allowed: bool, *, malformed: bool = False) -> None:
+def _assert_check_selection(
+    snapshot: dict[str, Any], allowed: bool, *, malformed: bool = False, waiting: bool = False
+) -> None:
     platform = load_module("koios_ci_association")
     path = ROOT / "templates/consumer/.github/ci/evaluate_ai_provider.py"
     spec = importlib.util.spec_from_file_location("consumer_association", path)
@@ -1278,7 +1280,12 @@ def _assert_check_selection(snapshot: dict[str, Any], allowed: bool, *, malforme
     )
     assert (statuses["coderabbit"] == "passed", passed) == (allowed, allowed)
     assert statuses["codex"] == "passed"
-    assert not pending
+    assert pending is waiting
+    if waiting:
+        assert not allowed and not malformed
+        assert statuses["coderabbit"] == "pending" and details["native_check_id"] == 0
+        assert [code for code, _ in blockers] == ["coderabbit-evidence-pending"]
+        return
     expected = "provider-evidence-malformed" if malformed else "coderabbit-evidence-invalid"
     assert [code for code, _ in blockers] == ([] if allowed else [expected])
     if allowed:
@@ -1303,6 +1310,52 @@ def test_separate_check_still_requires_trusted_identity_and_unique_history(
     snapshot = _association_snapshot([[_association()], [_association(number=43)]])
     snapshot["checks"][1].update(updates)
     _assert_check_selection(snapshot, allowed, malformed=malformed)
+
+
+@pytest.mark.parametrize("arrives", [True, False])
+def test_other_pull_check_alone_keeps_bounded_polling(tmp_path: Path, arrives: bool) -> None:
+    module = load_module("koios_ci_wait_for_current_pull")
+    snapshot = _association_snapshot([[_association(number=43)]])
+    snapshot["checks"][0]["conclusion"] = "failure"
+    _assert_check_selection(snapshot, False, waiting=True)
+    api = FakeAPI(snapshot=snapshot)
+    finalizer = make_finalizer(module, tmp_path, api)
+    clock = [0.0]
+
+    def advance(seconds: float) -> None:
+        clock[0] += seconds
+        assert api.live_labels == {"ci-final", "ai-review-ready"}
+        if arrives:
+            api.snapshot = _association_snapshot([[_association(number=43)], [_association()]])
+            api.snapshot["checks"][0]["conclusion"] = "failure"
+
+    finalizer._sleep = advance
+    finalizer._monotonic = lambda: clock[0]
+    result = finalizer.finalize(REPOSITORY, 42, timeout_seconds=2, poll_seconds=1)
+    assert result["complete"] is arrives
+    assert api.provider_reads == (2 if arrives else 3)
+    assert len(api.labels) == 1
+    if arrives:
+        assert not result["blockers"] and not api.removed_labels
+    else:
+        assert blocker_codes(result) == {"provider-timeout"}
+        assert not api.live_labels
+
+
+@pytest.mark.parametrize("ambiguous", ["overlap", "unknown", "wrong-app", "none"])
+def test_distinct_later_success_does_not_clear_ambiguous_history(ambiguous: str) -> None:
+    snapshot = _association_snapshot([[_association()], [_association()]])
+    first, second = snapshot["checks"]
+    second["started_at"] = "2026-07-27T10:21:00Z"
+    newest = dict(copy.deepcopy(second), id=103, started_at="2026-07-27T10:31:00Z", completed_at="2026-07-27T10:40:00Z")
+    snapshot["checks"].append(newest)
+    if ambiguous == "overlap":
+        second["started_at"] = "2026-07-27T10:18:00Z"
+    elif ambiguous == "unknown":
+        first["pull_requests"] = []
+    elif ambiguous == "wrong-app":
+        first["app"]["id"] = 1
+    _assert_check_selection(snapshot, ambiguous == "none")
 
 
 def test_separate_check_cannot_replace_the_latest_current_failure() -> None:

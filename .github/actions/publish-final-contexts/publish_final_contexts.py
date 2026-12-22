@@ -1379,6 +1379,7 @@ def _upsert_check(
     *,
     workflow_sha: str,
     token: str,
+    before_write: Callable[[], None] | None = None,
 ) -> int:
     checks = paginated_check_runs(
         repository,
@@ -1402,6 +1403,8 @@ def _upsert_check(
         path = f"/repos/{repository}/check-runs/{prior['id']}"
         update_payload.pop("head_sha", None)
     # Listing prior checks can span multiple pages. Refresh after that work.
+    if before_write is not None:
+        before_write()
     _assert_live_base(repository, workflow_sha, token=token)
     try:
         response = api_request(

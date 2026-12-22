@@ -515,21 +515,22 @@ def _completed_before(earlier: Mapping[str, Any], later: Mapping[str, Any]) -> b
 
 def _select_pull_request_check(
     ordered: list[Mapping[str, Any]], identity: ProviderIdentity, *, number: int, repository_id: int, head_sha: str
-) -> Mapping[str, Any] | None:
-    """Keep the newest attempt for this PR. Uncertain ownership blocks selection."""
-    selected = None
+) -> tuple[Mapping[str, Any] | None, bool]:
+    """Return the newest current check and whether the history is invalid."""
+    newest = previous = None
     for check in ordered:
         owner = _check_pull_request_number(check, identity, repository_id=repository_id, head_sha=head_sha)
         if owner is None:
-            return None
+            return None, True
         if not _same_positive_id(owner, number):
             continue
-        if selected is None:
-            selected = check
-        elif not _completed_before(check, selected):
-            # Completion order alone cannot distinguish overlapping attempts.
-            return None
-    return selected
+        if previous is not None and not _completed_before(check, previous):
+            return None, True
+        if newest is None:
+            newest = check
+        previous = check
+    # Authenticated checks for other pull requests leave this one pending.
+    return newest, False
 
 
 def _latest_delivery(comments: list[Mapping[str, Any]], identity: ProviderIdentity) -> tuple[Mapping[str, Any], bool]:
@@ -570,10 +571,10 @@ def _latest_native_check(
     ordered = _ordered_provider_items(rows, "ordering_at")
     if ordered is None:
         return {}, True
-    latest = _select_pull_request_check(
+    latest, invalid = _select_pull_request_check(
         ordered, identity, number=number, repository_id=repository_id, head_sha=head_sha
     )
-    return latest or {}, False
+    return latest or {}, invalid
 
 
 def _valid_check_output(output: Any) -> bool:

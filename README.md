@@ -402,6 +402,19 @@ have no inline thread to resolve. A later comment on the
 same commit cannot clear them. Review the fix on a new commit, with fresh
 provider evidence. Unresolved inline threads still block across commits.
 
+Both readers bind native checks to one pull request, repository and head.
+Checks that belong only to other pull requests leave the current one pending
+until its own check arrives or the polling period expires. Unknown ownership
+or overlapping attempts block that revision. Correct the source of the
+ambiguous evidence and review a new revision. Retrying the same commit
+cannot repair its history.
+
+Before reporting success and during readback, the AI publisher checks that
+only the current open pull request targets `main` with that head. This
+includes drafts. A later change can invalidate this observation. A trusted
+merge decision must still bind the pull request, its current lifecycle and
+the revision being admitted. A named commit check alone cannot do this.
+
 Codex has no assumed native check and remains disabled unless a protected
 hosted-canary flag proves the exact native review/App-delivery shapes. Even
 with that flag, only a current-head native Codex review whose complete trimmed

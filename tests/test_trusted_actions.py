@@ -1618,6 +1618,56 @@ def test_publisher_accepts_live_prt_head_shape_and_binds_protected_base() -> Non
             )
 
 
+@pytest.mark.parametrize(
+    "case",
+    ["stable", "missing", "draft", "fork", "duplicate", "changed", "bad-number", "bad-head", "bad-base", "incomplete"],
+)
+def test_unique_open_head_reads_all_pages(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    module = load_module("publish-ai-context/publish_ai_context.py", "ai_open_heads")
+    pull = _live_prt_pull()
+    rows = [{**pull, "number": n, "head": {**pull["head"], "sha": BASE_SHA}} for n in range(101, 201)]
+    last = _live_prt_pull()
+    second: Any = [last]
+    if case == "missing":
+        second = []
+    elif case in {"draft", "fork"}:
+        sibling = _live_prt_pull()
+        sibling.update(number=201, draft=case == "draft")
+        if case == "fork":
+            sibling["head"]["repo"] = {"id": 789}
+        second.append(sibling)
+    elif case == "duplicate":
+        second.append(rows[0])
+    elif case == "changed":
+        last["head"]["sha"] = BASE_SHA
+    elif case == "bad-number":
+        last["number"] = 42.0
+    elif case == "bad-head":
+        last["head"]["sha"] = None
+    elif case == "bad-base":
+        last["base"]["repo"]["id"] = 123.0
+    elif case == "incomplete":
+        second = {"message": "unavailable"}
+    pages: list[str] = []
+
+    def request(method: str, path: str, *, token: str) -> Any:
+        assert method == "GET" and token == "redacted"
+        pages.append(path)
+        assert path == (
+            "/repos/koios-ai/example/pulls?state=open&base=main"
+            f"&sort=created&direction=asc&per_page=100&page={len(pages)}"
+        )
+        return rows if len(pages) == 1 else second
+
+    monkeypatch.setattr(module.CORE, "api_request", request)
+    if case == "stable":
+        module._assert_unique_open_head("koios-ai/example", 123, 42, SHA, token="redacted")
+    else:
+        with pytest.raises((ValueError, RuntimeError), match="open pull request"):
+            module._assert_unique_open_head("koios-ai/example", 123, 42, SHA, token="redacted")
+    assert len(pages) == 2
+
+
 @pytest.mark.parametrize("ai", [False, True])
 @pytest.mark.parametrize(
     "phase",
@@ -1626,6 +1676,19 @@ def test_publisher_accepts_live_prt_head_shape_and_binds_protected_base() -> Non
 def test_publishers_recheck_live_main_around_write(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ai: bool, phase: str
 ) -> None:
+    _exercise_publication(monkeypatch, tmp_path, ai, phase)
+
+
+@pytest.mark.parametrize(
+    "phase", ["before-write", "after-write", "readback", "interrupted", "read-error", "read-shape"]
+)
+def test_ai_publisher_rechecks_open_head_around_write(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, phase: str
+) -> None:
+    _exercise_publication(monkeypatch, tmp_path, True, "shared-" + phase)
+
+
+def _exercise_publication(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ai: bool, phase: str) -> None:
     module = load_module(
         "publish-ai-context/publish_ai_context.py" if ai else "publish-final-contexts/publish_final_contexts.py",
         "publisher_branch_freshness",
@@ -1665,6 +1728,12 @@ def test_publishers_recheck_live_main_around_write(
         nonlocal stage
         assert kwargs["token"] == "redacted"
         if method == "GET":
+            if ai and path.startswith("/repos/koios-ai/example/pulls?"):
+                if phase == "shared-interrupted" and stage == "after-write":
+                    raise ConnectionResetError
+                if phase == "shared-" + stage:
+                    return [pull, {**pull, "number": 43, "draft": True}]
+                return [pull]
             if path.endswith("/pulls/42"):
                 if phase == "changed-pull" and stage == "after-write":
                     return {**pull, "base": {**pull["base"], "sha": SHA}}
@@ -1679,6 +1748,10 @@ def test_publishers_recheck_live_main_around_write(
                 return _main_ref(SHA if stage == phase else BASE_SHA)
             if path.endswith("/check-runs/1234"):
                 stage = "readback"
+                if phase == "shared-read-error" and writes == ["success"]:
+                    raise RuntimeError("open pull request check unavailable")
+                if phase == "shared-read-shape" and writes == ["success"]:
+                    return {**check, "id": 987}
                 return check.copy()
         if (method, path) in {
             ("POST", "/repos/koios-ai/example/check-runs"),
@@ -1698,10 +1771,15 @@ def test_publishers_recheck_live_main_around_write(
         assert writes == ["success"]
         assert "published=true" in output.read_text(encoding="utf-8")
     else:
-        with pytest.raises((ValueError, RuntimeError), match=r"live base|pull request base changed"):
+        expected = "open pull request" if phase.startswith("shared-") else r"live base|pull request base changed"
+        if phase == "shared-read-shape":
+            expected = "malformed AI check readback"
+        with pytest.raises((ValueError, RuntimeError), match=expected):
             module.main()
         assert not output.exists()
-        assert writes == ([] if phase in {"initial", "before-write"} else ["success", "cancelled"])
+        assert writes == (
+            [] if phase in {"initial", "before-write", "shared-before-write"} else ["success", "cancelled"]
+        )
 
 
 def _main_ref(sha: str = BASE_SHA) -> dict[str, Any]:
