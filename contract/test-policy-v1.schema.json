@@ -53,6 +53,15 @@
         "const": "benchmark"
       }
     },
+    "accepted_limits": {
+      "description": "Optional. Accepts that target code shares a process with the test runner and could forge its own pass. Only the python profile may set it, and only the protected base counts.",
+      "type": "array",
+      "maxItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "const": "in-process-test-completion"
+      }
+    },
     "registered_markers": {
       "type": "array",
       "maxItems": 16,

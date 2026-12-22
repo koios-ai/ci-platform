@@ -183,6 +183,12 @@ def validate_test_policy_non_regression(
         reversed_strength=True,
     )
     _set_non_regression(
+        base.get("accepted_limits", []),
+        head.get("accepted_limits", []),
+        field="accepted_limits",
+        reversed_strength=True,
+    )
+    _set_non_regression(
         base["protected_support_files"],
         head["protected_support_files"],
         field="protected_support_files",

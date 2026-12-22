@@ -1553,7 +1553,7 @@ def test_merge_gate_v1_runs_trusted_policy_and_closed_native_runner_against_exac
     )
     assert "verify_runtime_evidence.py" in verifier["run"]
     assert any(
-        step.get("name") == "Fail closed pending unforgeable target-supervisor hosted canary"
+        step.get("name") == "Fail closed unless the protected base accepts forgeable test completion"
         for step in jobs["coverage"]["steps"]
     )
 
@@ -2005,7 +2005,7 @@ def test_all_profile_execution_lanes_are_real_or_explicitly_not_applicable() -> 
         assert "not-applicable" in not_applicable["run"]
         assert "run_isolated_runtime.py" in raw
         assert "verify_runtime_evidence.py" in raw
-        assert "Fail closed pending unforgeable target-supervisor hosted canary" in raw
+        assert "Fail closed unless the protected base accepts forgeable test completion" in raw
         if profile in {"node", "powershell"}:
             assert "python -m pytest" not in raw
             assert "python -m bandit" not in raw

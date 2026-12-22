@@ -30,6 +30,10 @@ POLICY_KEYS = {
     "unexpected_skip_policy",
     "version",
 }
+# Optional on purpose: an absent field keeps the completion stop closed.
+OPTIONAL_POLICY_KEYS = {"accepted_limits"}
+IN_PROCESS_COMPLETION_LIMIT = "in-process-test-completion"
+ACCEPTED_LIMIT_ALLOWLIST = {IN_PROCESS_COMPLETION_LIMIT}
 CRITICAL_CATEGORIES = {"leakage", "lineage", "model", "parity", "schema"}
 MARKER_EXCLUSION_ALLOWLIST = {
     "external",
@@ -419,7 +423,7 @@ def _closed_string_list(
     if allowlist is not None:
         unexpected = sorted(set(parsed) - allowlist)
         if unexpected:
-            label = "marker" if field == "marker_exclusions" else "plugin"
+            label = {"marker_exclusions": "marker", "accepted_limits": "accepted limit"}.get(field, "plugin")
             raise ValueError(f"unapproved {label} selector: {unexpected}")
     return parsed
 
@@ -460,8 +464,9 @@ def validate_test_policy(
     root: pathlib.Path | None = None,
 ) -> dict[str, Any]:
     """Validate the exact v1 schema and optionally bind paths to a checkout."""
-    if set(value) != POLICY_KEYS:
-        raise ValueError(f"test policy keys differ from the closed v1 schema: {sorted(set(value) ^ POLICY_KEYS)}")
+    keys = set(value) - OPTIONAL_POLICY_KEYS
+    if keys != POLICY_KEYS:
+        raise ValueError(f"test policy keys differ from the closed v1 schema: {sorted(keys ^ POLICY_KEYS)}")
     version = value["version"]
     if type(version) is not int or version != 1:
         raise ValueError("test policy version must be the JSON integer 1 (write 1 without a decimal point or exponent)")
@@ -495,6 +500,12 @@ def validate_test_policy(
         field="disabled_plugins",
         maximum=1,
         allowlist=DISABLED_PLUGIN_ALLOWLIST,
+    )
+    accepted_limits = _closed_string_list(
+        value.get("accepted_limits", []),
+        field="accepted_limits",
+        maximum=1,
+        allowlist=ACCEPTED_LIMIT_ALLOWLIST,
     )
     coverage_sources = _repository_path_list(
         value.get("coverage_sources"),
@@ -554,7 +565,7 @@ def validate_test_policy(
         if missing_support:
             raise ValueError(f"protected_support_files path is missing: {missing_support}")
 
-    return {
+    policy = {
         "version": 1,
         "test_roots": test_roots,
         "marker_exclusions": markers,
@@ -565,11 +576,15 @@ def validate_test_policy(
         "critical_tests": critical_tests,
         "unexpected_skip_policy": "fail",
     }
+    # Leave the field out when empty, so existing policies keep their digest.
+    return {**policy, "accepted_limits": accepted_limits} if accepted_limits else policy
 
 
 def validate_profile_policy(policy: Mapping[str, Any], profile: str) -> None:
     if profile not in {"baseline", "python", "node", "powershell", "critical-ml"}:
         raise ValueError("test policy profile is invalid")
+    if policy.get("accepted_limits") and profile != "python":
+        raise ValueError("only the python profile may accept a known limit")
     if profile in {"baseline", "node", "powershell"}:
         return
     if not policy.get("test_roots"):

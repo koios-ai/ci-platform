@@ -356,11 +356,14 @@ jobs:
           --profile "$CI_PROFILE" --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA"
           --platform-sha "$PLATFORM_SHA" --workflow-attempt "$WORKFLOW_ATTEMPT"
           --coverage-output "$RUNNER_TEMP/ci-platform-coverage-summary.json"
-      - name: Fail closed pending unforgeable target-supervisor hosted canary
+      - name: Fail closed unless the protected base accepts forgeable test completion
         shell: bash
-        run: |
-          echo "Runtime bytes are diagnostic only until the target UID cannot forge test completion evidence." >&2
-          exit 1
+        env:
+          CI_PROFILE: ${{ needs.fast-scope.outputs.profile }}
+          BASE_SHA: ${{ needs.fast-scope.outputs.base_sha }}
+        run: >-
+          python -E -s -B platform/scripts/completion_acceptance.py
+          --root target --base-sha "$BASE_SHA" --profile "$CI_PROFILE"
 
   codex-evidence:
     name: Koios CI / Codex evidence

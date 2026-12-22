@@ -1263,6 +1263,20 @@ def _check_profile_lanes(jobs: dict[str, Any]) -> None:
         raise ValueError("merge gate security applicability handling is incomplete")
 
 
+COMPLETION_ACCEPTANCE_STEP = {
+    "name": "Fail closed unless the protected base accepts forgeable test completion",
+    "shell": "bash",
+    "env": {
+        "CI_PROFILE": "${{ needs.fast-scope.outputs.profile }}",
+        "BASE_SHA": "${{ needs.fast-scope.outputs.base_sha }}",
+    },
+    "run": (
+        "python -E -s -B platform/scripts/completion_acceptance.py "
+        '--root target --base-sha "$BASE_SHA" --profile "$CI_PROFILE"'
+    ),
+}
+
+
 def _check_runtime_lanes(jobs: dict[str, Any]) -> None:
     """Require fresh verification of isolated runtime evidence."""
     runtime_raw = json.dumps(jobs["runtime-evidence"], sort_keys=True)
@@ -1273,9 +1287,10 @@ def _check_runtime_lanes(jobs: dict[str, Any]) -> None:
         or "/var/run/docker.sock" in runtime_raw
         or "python -I -B platform/scripts/verify_runtime_evidence.py" not in coverage_raw
         or "download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c" not in coverage_raw
-        or "pending unforgeable target-supervisor hosted canary" not in coverage_raw
     ):
         raise ValueError("isolated runtime evidence is not fresh-verified and fail-closed")
+    if jobs["coverage"].get("steps", [])[-1:] != [COMPLETION_ACCEPTANCE_STEP]:
+        raise ValueError("coverage lane does not end with the protected-base completion acceptance")
 
 
 def _check_terminal(terminal: dict[str, Any]) -> None:

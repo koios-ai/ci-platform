@@ -69,8 +69,21 @@ must remove those parts before it adds the templates back.
 
 Affected-test selection is excluded as well. The Python profile depends on
 the full isolated suite instead, so only the other profiles still stop at
-that step. Python remains blocked by the coverage stop until isolated
-execution has hosted proof.
+that step.
+
+Python code under test shares a process with the test runner, so malicious
+code could forge its own pass. The coverage job therefore still fails by
+default. A repository opens it only when the test policy on its protected base
+lists `in-process-test-completion` in `accepted_limits`:
+
+- only the `python` profile may accept the limit, and only one consumer may do
+  so, with explicit maintainer approval;
+- a pull request cannot add the entry for itself. The gate reads the protected
+  base, and the non-regression check rejects a head that adds it;
+- the code still runs without network, secrets or write access, protected
+  tests stay byte-bound to the base, and the Codex review still applies.
+
+Accepting the limit proves nothing about isolation and closes no blocker.
 
 The split decides which release needs a blocker. It closes none of them:
 
@@ -1068,8 +1081,9 @@ Every consumer also carries
 `.github/ci-platform-test-policy.json`, validated against the closed
 `contract/test-policy-v1.schema.json`. It contains only bounded test roots,
 allowlisted marker exclusions and registrations, protected support files, the
-optional `benchmark` plugin disablement, coverage module/path selectors, and
-explicit leakage, lineage, model, parity, and schema test manifests. It cannot
+optional `benchmark` plugin disablement, coverage module/path selectors, the
+optional `accepted_limits` entry described above, and explicit leakage,
+lineage, model, parity, and schema test manifests. It cannot
 contain a command or arbitrary pytest arguments, and
 `unexpected_skip_policy` is fixed to `fail`.
 
