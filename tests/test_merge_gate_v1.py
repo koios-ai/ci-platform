@@ -2739,6 +2739,32 @@ def test_validator_requires_the_exact_completion_acceptance(mutation: str) -> No
             validator._check_runtime_lanes(jobs)
 
 
+@pytest.mark.parametrize("mutation", ["or-true", "step-if", "container", "path-step", "runner", "defaults"])
+def test_validator_compares_the_gate_jobs_with_the_reviewed_ones(tmp_path: Path, mutation: str) -> None:
+    validator = load_validator()
+    path = tmp_path / "merge-gate-python-v1.yml"
+    workflow = validator.load_yaml(ROOT / ".github/workflows/merge-gate-python-v1.yml")
+    path.write_text(yaml.safe_dump(workflow), encoding="utf-8")
+    validator._validate_merge_gate(path, "python")
+    coverage = workflow["jobs"]["coverage"]
+    verify = next(step for step in coverage["steps"] if step["name"].startswith("Verify bounded provenance"))
+    if mutation == "or-true":
+        verify["run"] += " || true"
+    elif mutation == "step-if":
+        verify["if"] = "false"
+    elif mutation == "container":
+        coverage["container"] = "example.invalid/image"
+    elif mutation == "path-step":
+        coverage["steps"].insert(-1, {"name": "Path", "run": 'echo /tmp/bin >> "$GITHUB_PATH"'})
+    elif mutation == "runner":
+        workflow["jobs"]["merge"]["runs-on"] = "self-hosted"
+    else:
+        workflow["defaults"] = {"run": {"shell": "true {0}"}}
+    path.write_text(yaml.safe_dump(workflow), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"differ from the reviewed ones|unexpected or missing workflow settings"):
+        validator._validate_merge_gate(path, "python")
+
+
 @pytest.mark.parametrize("mutation", ["step-if", "step-env", "job-env", "job-defaults"])
 def test_validator_accepts_no_extra_setting_on_the_terminal_job(mutation: str) -> None:
     """A skipped only step would report the terminal job as a success."""

@@ -1524,6 +1524,20 @@ def _check_legacy_workflows(root: Path) -> None:
         raise ValueError("legacy reusable workflow is not clearly deactivated for v1")
 
 
+# The checks above explain what each job must do. This digest also stops a change
+# they do not foresee, such as a disabled step or another shell. Update it only
+# with a reviewed change to the gate jobs, which are the same in every profile.
+REVIEWED_GATE_JOBS_SHA256 = "f2b1bcc8cb30a89debdc74a2e66530b5198f82dfde196c35e206b1863444923f"
+
+
+def _check_reviewed_jobs(workflow: dict[str, Any]) -> None:
+    if set(workflow) != {"name", "on", "permissions", "env", "concurrency", "jobs"}:
+        raise ValueError("merge gate has unexpected or missing workflow settings")
+    digest = hashlib.sha256(json.dumps(workflow["jobs"], sort_keys=True).encode("utf-8")).hexdigest()
+    if digest != REVIEWED_GATE_JOBS_SHA256:
+        raise ValueError(f"merge gate jobs differ from the reviewed ones: {digest}")
+
+
 def _validate_merge_gate(path: Path, profile: str) -> None:
     workflow = load_yaml(path)
     _check_gate_header(workflow, profile)
@@ -1535,6 +1549,7 @@ def _validate_merge_gate(path: Path, profile: str) -> None:
     _check_runtime_lanes(jobs)
     _check_terminal(jobs["merge"])
     _check_gate_capabilities(path.read_text(encoding="utf-8").lower(), jobs)
+    _check_reviewed_jobs(workflow)
 
 
 def validate_workflow(root: Path) -> None:

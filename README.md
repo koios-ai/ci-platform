@@ -85,6 +85,10 @@ the platform contract authorizes that repository:
   consumer needs a reviewed platform change;
 - a pull request cannot add the entry for itself. The gate reads the protected
   base, and the non-regression check rejects a head that adds it;
+- the entry therefore reaches the protected base before the gate is required
+  there: in a normal, separately reviewed pull request that the maintainer
+  approves by name. Afterwards, adding or changing the entry, or changing
+  `test_roots`, means that the maintainer first lifts the requirement;
 - the code still runs without network, secrets or write access, protected
   tests stay byte-bound to the base, and the Codex review still applies.
 
@@ -1151,11 +1155,14 @@ request needs exactly one merge base, and its changed Python files may hold at
 most 20,000 distinct versions and 50 MB.
 
 Patch coverage measures changed files inside the protected `coverage_sources`.
-Tests under `test_roots` are not measured. Other Python files, such as scripts
-or migrations, may change only in folders where the protected base already
-keeps unmeasured Python; the log names them. A new Python file anywhere else
-stops the verification. Extend `coverage_sources` first. A source name must
-not match both a folder and a module, because the folder would replace the
+Changed test files are not measured: `conftest.py`, `test_*.py` and `*_test.py`
+under `test_roots`. Any other changed Python file, such as a script, a migration
+or a test helper, stops the verification until the protected base lists it in
+`coverage_sources`. Measured code must not import test modules, because product
+code in a test file would escape the measurement. This check reads import
+statements only; it cannot see a module that is loaded by a computed name. The
+policy comparison accepts no change to `test_roots`. A source name must not
+match both a folder and a module, because the folder would replace the
 protected module in the measurement.
 
 The generic frozen pre-v1 consumer fixture intentionally lacks

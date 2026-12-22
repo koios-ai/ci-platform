@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import importlib.util
 import io
 import json
@@ -13,7 +14,7 @@ import subprocess
 import tempfile
 import tokenize
 import xml.etree.ElementTree as ET
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Any, NamedTuple
 
 import coverage
@@ -528,11 +529,7 @@ def _tracked_sources(head: str, sources: list[str]) -> dict[str, tuple[str, int]
         if kind == b"tree":
             continue
         path = name.decode("utf-8")
-        matching = {
-            src
-            for src in sources
-            if path == src or path.startswith(src + "/") or (src in fallbacks and path == src + ".py")
-        }
+        matching = {src for src in sources if _under(path, [src]) or (src in fallbacks and path == src + ".py")}
         if not matching:
             continue
         if kind != b"blob" or mode not in {b"100644", b"100755"} or "\\" in path:
@@ -549,39 +546,64 @@ def _tracked_sources(head: str, sources: list[str]) -> dict[str, tuple[str, int]
     return files
 
 
-def _patch_scope(
-    changed: Mapping[str, set[int]], base: str, head: str, sources: list[str], test_roots: list[str]
-) -> dict[str, set[int]]:
-    """Keep the changed files that the protected coverage sources measure.
+def _is_test_file(path: str, test_roots: list[str]) -> bool:
+    name = path.rpartition("/")[2]
+    named = name == "conftest.py" or name.startswith("test_") or name.endswith("_test.py")
+    return named and _under(path, test_roots)
 
-    Tests are never measured. Other Python may change where the protected base
-    already keeps unmeasured Python. New code cannot open another such place.
-    """
+
+def _patch_scope(
+    changed: Mapping[str, set[int]], head: str, sources: list[str], test_roots: list[str]
+) -> dict[str, set[int]]:
+    """Leave out changed test files. Every other changed Python file must be measured."""
     measured = _tracked_sources(head, sources).keys()
-    names = _source_git("ls-tree", "-rz", "--name-only", "--full-tree", base).decode("utf-8").split("\0")
-    protected = [*sources, *(src + ".py" for src in sources), *test_roots]
-    known = {name for name in names if name.endswith(".py") and not _under(name, protected)}
-    folders = {name.rpartition("/")[0] for name in known} - {""}
-    outside = sorted(changed.keys() - measured)
-    for path in outside:
-        if not (_under(path, test_roots) or path in known or path.rpartition("/")[0] in folders):
-            raise ValueError(f"new Python file is outside the protected coverage sources: {path!r}")
-    if outside:
-        print(f"Patch coverage does not measure {len(outside)} changed file(s): {outside[:50]!r}")
-    return {path: lines for path, lines in changed.items() if path in measured}
+    tests = {path for path in changed.keys() - measured if _is_test_file(path, test_roots)}
+    for path in sorted(changed.keys() - measured - tests):
+        raise ValueError(f"changed Python file is neither a protected coverage source nor a test: {path!r}")
+    return {path: lines for path, lines in changed.items() if path not in tests}
+
+
+def _test_modules(head: str, measured: Collection[str], test_roots: list[str]) -> set[str]:
+    """Name every way in which an import could reach the unmeasured tests."""
+    listing = _source_git("ls-tree", "-rz", "--name-only", "--full-tree", head).decode("utf-8").split("\0")
+    paths = [path for path in listing if path.endswith(".py") and path not in measured and _under(path, test_roots)]
+    names = {".".join(root.split("/")[start:]) for root in test_roots for start in range(root.count("/") + 1)}
+    for path in paths:
+        parts = path.removesuffix(".py").removesuffix("/__init__").split("/")
+        names.update(".".join(parts[start:]) for start in range(len(parts) - 1))
+        if _is_test_file(path, test_roots):
+            names.add(parts[-1])
+    return names
+
+
+def _check_imports(path: str, source: bytes, test_modules: set[str]) -> None:
+    """Product code that lives in a test file would escape the measurement."""
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            imported = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            prefix = [node.module] if node.module else []
+            imported = [*prefix, *(".".join([*prefix, alias.name]) for alias in node.names)]
+        else:
+            continue
+        for name in imported:
+            parts = name.split(".")
+            if not test_modules.isdisjoint(".".join(parts[:end]) for end in range(1, len(parts) + 1)):
+                raise ValueError(f"coverage source {path!r} imports test code: {name!r}")
 
 
 def _under(path: str, roots: list[str]) -> bool:
     return any(path == root or path.startswith(root + "/") for root in roots)
 
 
-def _check_source_inventory(report: Mapping[str, Any], head: str, sources: list[str]) -> None:
+def _check_source_inventory(report: Mapping[str, Any], head: str, sources: list[str], test_roots: list[str]) -> None:
     """Parse immutable blobs without importing them or using target configuration."""
     files = _tracked_sources(head, sources)
     rows = report["files"]
     by_path = {name.replace("\\", "/"): entry for name, entry in rows.items()}
     if by_path.keys() != files.keys() or len(by_path) != len(rows):
         raise ValueError("coverage file inventory differs from protected sources")
+    test_modules = _test_modules(head, files.keys(), test_roots)
     ids = "".join(oid + "\n" for oid, _ in files.values()).encode("ascii")
     blobs = io.BytesIO(_source_git("cat-file", "--batch", objects=ids))
     with tempfile.TemporaryDirectory() as scratch:
@@ -593,6 +615,7 @@ def _check_source_inventory(report: Mapping[str, Any], head: str, sources: list[
             source = blobs.read(size)
             if blobs.read(1) != b"\n":
                 raise ValueError("truncated coverage source")
+            _check_imports(path, source, test_modules)
             temp = pathlib.Path(scratch) / f"module{index}.py"
             temp.write_bytes(source)
             pending[str(temp)] = path
@@ -776,7 +799,7 @@ def main() -> None:
         sources: list[str] = []
         if arguments.profile in {"python", "critical-ml"}:
             sources, test_roots = _protected_paths(arguments.base_sha, arguments.profile)
-            changed = _patch_scope(changed, arguments.base_sha, arguments.head_sha, sources, test_roots)
+            changed = _patch_scope(changed, arguments.head_sha, sources, test_roots)
         summary = evaluate_report(
             report,
             changed_lines=changed,
@@ -784,7 +807,7 @@ def main() -> None:
             policy=policy,
         )
         if sources:
-            _check_source_inventory(report, arguments.head_sha, sources)
+            _check_source_inventory(report, arguments.head_sha, sources, test_roots)
             xml_path = arguments.coverage_json.with_name("coverage.xml")
             if xml_path.is_symlink() or not xml_path.is_file() or xml_path.stat().st_size > 10_000_000:
                 raise ValueError("missing or oversized coverage XML")
