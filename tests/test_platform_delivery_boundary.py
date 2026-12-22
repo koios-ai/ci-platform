@@ -393,3 +393,19 @@ def test_first_release_blockers_cannot_be_moved_or_left_unassigned(mutation: str
 
     with pytest.raises(ValueError, match="release"):
         load_validator().validate_first_release_scope(contract)
+
+
+def test_the_command_enforces_the_first_release_scope(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Catches the scope check existing without the source gate ever running it."""
+    validator = load_validator()
+
+    def reject(contract: dict[str, object]) -> None:
+        assert "x-first-release" in contract
+        raise ValueError("scope rejected")
+
+    monkeypatch.setattr(validator, "validate_first_release_scope", reject)
+    monkeypatch.setattr(sys, "argv", ["validator", "--root", str(ROOT), "--structural-only"])
+    assert validator.main() == 1
+    assert "scope rejected" in capsys.readouterr().err

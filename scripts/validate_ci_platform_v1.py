@@ -1070,7 +1070,6 @@ def validate_profile_contract(root: Path, *, as_of: dt.datetime | None = None) -
         raise ValueError(
             "DeepSource release remains blocked on retain-or-replace dispositions and AI Review disabled readback"
         )
-    validate_first_release_scope(contract)
 
 
 LOCKED_INSTALL = (
@@ -2468,6 +2467,7 @@ def main() -> int:
             raise ValueError("--as-of must include a timezone")
         validate_workflow(args.root)
         validate_profile_contract(args.root, as_of=as_of)
+        validate_first_release_scope(json.loads((args.root / "contract/v1.json").read_text(encoding="utf-8")))
         validate_common_security(args.root)
         validate_quality_map(args.root)
         if args.structural_only:
