@@ -1171,11 +1171,20 @@ do not count towards the global and path-group floors. In a test, a line that
 only raises `AssertionError`, bare or with a plain text message, is left out,
 because it normally runs only when a check fails. A test that the policy excludes
 by marker does not run. Its lines that run on import, such as `def`, count as
-covered, and its other changed lines count as missed. A changed Python file anywhere else, such as a script or a migration, stops the
-verification until the protected base lists its folder. A file that moves into
-the sources or the tests from elsewhere counts as new in full. Sources and test
-roots must not overlap. A source name must not match both a folder and a
-module, because the folder would replace the protected module.
+covered, and its other changed lines count as missed.
+
+Coverage counts a statement on its first line, so a change on any later line of
+the statement counts there too. A changed Python file anywhere else, such as a
+script or a migration, stops the verification until the protected base lists its
+folder. So does a changed Python program without a `.py` ending, which is
+recognized by a `.pyw` ending or a `python` interpreter line. A file that moves
+into the sources, the tests or a critical path from elsewhere counts as new in
+full. An unchanged file that moves within one of them keeps its state: no line
+counts as changed, even if it was never tested. A test file that pytest should
+collect, `test_*.py` or `*_test.py`, must appear in the report.
+
+Sources and test roots must not overlap. A source name must not match both a
+folder and a module, because the folder would replace the protected module.
 
 The consumer policy template lacks `registered_markers` and
 `protected_support_files` too, and the reader rejects it for every profile, not

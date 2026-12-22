@@ -351,6 +351,25 @@ def measure(source: str, filename: str, env: dict[str, str]) -> dict[str, Any]:
     return json.loads(Path("coverage.json").read_bytes())
 
 
+def measure_together(sources: list[str], filename: str) -> dict[str, Any]:
+    """Measure and report in one process, like pytest-cov, so that the XML drops each source folder."""
+    program = (
+        "import coverage, runpy, sys\n"
+        "config, script, *sources = sys.argv[1:]\n"
+        "run = coverage.Coverage(config_file=config, source=sources)\n"
+        "run.start()\n"
+        "runpy.run_path(script)\n"
+        "run.stop()\n"
+        "run.json_report(outfile='coverage.json')\n"
+        "run.xml_report(outfile='coverage.xml')\n"
+    )
+    config = str(ROOT / "contract/coverage-v1.ini")
+    command = [sys.executable, "-I", "-B", "-c", program, config, filename, *sources]
+    subprocess.run(command, check=True, timeout=30, env=fixture_environment())
+    report: dict[str, Any] = json.loads(Path("coverage.json").read_bytes())
+    return report
+
+
 def test_static_inventory_matches_measured_branch_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import copy
 
@@ -365,7 +384,7 @@ def test_static_inventory_matches_measured_branch_data(tmp_path: Path, monkeypat
 
     git("init", "-q")
     Path("tests").mkdir()
-    Path("tests/test_unit.py").write_text("def test_example(): pass\n", encoding="utf-8")
+    Path("tests/unit.py").write_text("def test_example(): pass\n", encoding="utf-8")
     Path(".github").mkdir()
     Path(".github/ci-platform-test-policy.json").write_text(
         json.dumps(
@@ -759,6 +778,10 @@ raise AssertionError(*compute())
 raise AssertionError(**compute())
 raise AssertionError("text") from compute()
 raise AssertionError([compute()])
+try: work()
+except pick(1): raise AssertionError("no")
+match a:
+    case Point(x=1) if pick(1): raise AssertionError("no")
 """
     assert load_module()._failure_lines(source) == {2, 4, 14, 15}
 
@@ -815,9 +838,10 @@ def test_mirrored_test_names_are_told_apart(tmp_path: Path, monkeypatch: pytest.
             "checks/data/broken.py": b"never imported\n",
         }
     )
-    report = measure("app,checks", "checks/pkg/run.py", fixture_environment())
+    report = measure_together(["app", "checks"], "checks/pkg/run.py")
     assert str(Path("checks/data/broken.py")) not in report["files"]
     raw = Path("coverage.xml").read_bytes()
+    assert raw.count(b'filename="pkg/run.py"') == 2
     module._check_source_inventory(report, head, ["app"], ["checks"])
     module._check_xml(report, raw, ["app", "checks"])
     with pytest.raises(ValueError, match="inventory"):
@@ -875,3 +899,125 @@ def test_the_command_leaves_out_only_plain_failure_lines(
     else:
         assert completed.returncode == 0, completed.stderr
         assert json.loads(Path("result.json").read_bytes())["test_diff_coverage"] == 100.0
+
+
+STATEMENT = b"""A = 1
+B = call(
+    1,
+    2,
+
+    3,
+)
+if (
+    A
+    and B
+):
+    C = 3
+TEXT = '''
+one
+two
+'''
+"""
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "lines"),
+    [
+        (b"    2,\n", b"    22,\n", {2, 4}),
+        (b"    2,\n", b"", {2}),
+        (b"    and B\n", b"    or B\n", {8, 10}),
+        (b"two\n", b"three\n", {13, 15}),
+        (b"    C = 3\n", b"    C = 4\n", {12}),
+        (b"A = 1\n", b"", set()),
+        (b"    C = 3\nTEXT", b"    C = 3\n# note\nTEXT", {13}),
+    ],
+)
+def test_a_change_inside_a_statement_counts_on_its_first_line(
+    history: str, before: bytes, after: bytes, lines: set[int]
+) -> None:
+    """Catches an edited later line of an untested statement that counts as no change."""
+    assert STATEMENT.count(before) == 1
+    base = commit_files({"app/a.py": STATEMENT})
+    head = commit_files({"app/a.py": STATEMENT.replace(before, after)})
+    assert load_module().changed_python_lines(base, head, ["app"]) == {"app/a.py": lines}
+
+
+@pytest.mark.parametrize(
+    ("origin", "target", "lines"),
+    [
+        ("app/a.py", "app/critical/a.py", {1, 2}),
+        ("app/critical/a.py", "app/critical/b.py", set()),
+        ("app/critical/a.py", "app/a.py", set()),
+        ("app/a.py", "app/b.py", set()),
+    ],
+)
+def test_a_move_into_a_critical_path_counts_in_full(history: str, origin: str, target: str, lines: set[int]) -> None:
+    source = b"A = 1\nB = 2\n"
+    base = commit_files({origin: source})
+    head = commit_files({origin: None, target: source})
+    changed = load_module().changed_python_lines(base, head, ["app"], [], ["app/critical/"])
+    assert changed == {target: lines}
+
+
+@pytest.mark.parametrize(
+    ("path", "source", "stops"),
+    [
+        ("app/tool", b"#!/usr/bin/env python3\nprint(1)\n", True),
+        ("app/tool.pyw", b"print(1)\n", True),
+        ("app/tool", b"#!/bin/sh\npython -V\n", False),
+        ("app/LICENSE", b"text\n", False),
+        ("app/notes.txt", b"#!/usr/bin/env python3\n", False),
+    ],
+)
+def test_a_python_program_needs_a_recognizable_name(history: str, path: str, source: bytes, stops: bool) -> None:
+    head = commit_files({path: source})
+    if stops:
+        with pytest.raises(ValueError, match=r"needs a \.py ending"):
+            load_module().changed_python_lines(history, head, ["app"])
+    else:
+        assert load_module().changed_python_lines(history, head, ["app"]) == {}
+
+
+def test_colliding_xml_names_need_matching_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Uses real reports in which product and test files share a name, with equal and with different data."""
+    module = load_module()
+    monkeypatch.chdir(tmp_path)
+    git("init", "-q")
+    commit_files(
+        {
+            "app/same.py": b"A = 1\n",
+            "app/other.py": b"A = 1\nif A:\n    B = 2\n",
+            "checks/same.py": b"A = 1\n",
+            "checks/other.py": b"A = 1\nif not A:\n    B = 2\n",
+            "checks/run.py": b"import runpy\nfor name in ('same', 'other'):\n"
+            b"    for part in ('app', 'checks'):\n        runpy.run_path(f'{part}/{name}.py')\n",
+        }
+    )
+    report = measure_together(["app", "checks"], "checks/run.py")
+    raw = Path("coverage.xml").read_bytes()
+    assert raw.count(b'filename="same.py"') == raw.count(b'filename="other.py"') == 2
+    module._check_xml(report, raw, ["app", "checks"])
+    altered = json.loads(json.dumps(report))
+    row = altered["files"][str(Path("checks/other.py"))]
+    row["executed_lines"], row["missing_lines"] = [1, 2, 3], []
+    with pytest.raises(ValueError, match=r"ambiguous|disagrees"):
+        module._check_xml(altered, raw, ["app", "checks"])
+
+
+def test_every_test_file_must_have_been_collected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module()
+    monkeypatch.chdir(tmp_path)
+    git("init", "-q")
+    files: dict[str, bytes | None] = {
+        "app/__init__.py": b"",
+        "checks/test_run.py": b"A = 1\n",
+        "checks/helper.py": b"A = 1\n",
+        "checks/test_empty.py": b"",
+    }
+    head = commit_files(files)
+    report = measure("app,checks", "checks/test_run.py", fixture_environment())
+    module._check_source_inventory(report, head, ["app"], ["checks"])
+    for name in ("checks/test_lost.py", "checks/deep/lost_test.py"):
+        with pytest.raises(ValueError, match="not collected"):
+            module._check_source_inventory(report, commit_files({**files, name: b"A = 1\n"}), ["app"], ["checks"])
+        Path(name).unlink()
