@@ -42,6 +42,45 @@ There is no command input and no secret input. A consumer must pin every
 platform workflow and action to one literal full commit SHA recorded in
 `.github/ci-platform.lock.json`. `secrets: inherit` is forbidden.
 
+## First release scope
+
+`x-first-release` in `contract/v1.json` limits the first supported release to
+the `python` profile. Merge queues, Dependabot admission and critical
+consumers are excluded. Consumers keep their own CI for protected `main`
+until a later release provides that evidence.
+
+The first release finalizes only through the source-bound merge gate. The
+consumer finalization templates and their dispatch chain are excluded too.
+Their controller still requires the hosted single-flight and label
+invalidation proofs, which stay open for the release that adds it.
+
+`CI / required` is therefore the only required context of the first release.
+Its terminal job already needs the security, coverage, CodeRabbit, Codex and
+findings jobs of the same run. The other five contexts come from the excluded
+consumer publishers and become required with the release that adds them.
+
+Affected-test selection is excluded as well. The Python workflow still stops
+at that step on purpose, so it cannot pass yet. Before the first release, a
+separately reviewed change must make Python depend on the full isolated suite
+instead of a test selection. Clearing the blocker list does not replace that
+change.
+
+The split decides which release needs a blocker. It closes none of them:
+
+- all 19 items in `required_before_release` must be proven, audited and
+  removed before the first release;
+- each deferred item stays open and still blocks the release that adds its
+  feature;
+- the validator requires every open blocker to belong to exactly one release.
+
+`x-canary-ruleset-exception` permits one organization ruleset, created with
+explicit maintainer approval, that targets only the private diagnostic canary
+repository. Evaluate mode can read back the profile assignment, but it blocks
+nothing. Proving that GitHub refuses a merge therefore needs an active ruleset
+there. The exception never covers a consumer, its results are not cutover
+evidence, and the ruleset is removed after the canary round.
+`ruleset_activation_permitted` stays false.
+
 ## Source-bound merge gate v1 (blocked release)
 
 Five immutable source workflows expose one stable terminal job/check context
@@ -1088,17 +1127,19 @@ pre-release canary work are authorized:
 4. Promote the canary-only attestation into a protected supported-release
    manifest before the first consumer pin. Each allowed full SHA must carry
    closed digests for its exact controller templates, evaluator, and
-   CodeRabbit policy. Keep old releases supported during critical → hobby →
-   professional canaries, then retire them deliberately; never accept
-   arbitrary historical SHAs.
+   CodeRabbit policy. Keep old releases supported during the canaries in
+   step 11, then retire them deliberately; never accept arbitrary historical
+   SHAs.
 5. Require GitHub-authored actions plus the pinned Codecov action, and enforce
    full-length action SHAs.
-6. After every blocker in `x-rollout-status` is removed and re-audited, create
-   the five non-overlapping organization required-workflow rules from
-   `x-merge-gate-v1.profile_rulesets`. Each
+6. After every blocker in `x-first-release.required_before_release` is removed
+   and re-audited, create only the `python` organization required-workflow
+   rule from `x-merge-gate-v1.profile_rulesets`. Create each of the other
+   four after the blockers of the release that adds its profile are also
+   removed and re-audited. The five rules must not overlap. Each
    `props.ci_profile:<profile>` target must require only its matching immutable
    merge-gate workflow on `~DEFAULT_BRANCH`. Assign `ci_profile` explicitly;
-   do not rely on a default, inheritance, or an empty value. Start all five in
+   do not rely on a default, inheritance, or an empty value. Start each rule in
    Evaluate mode and use a named, audited break-glass actor only.
 7. **Before activation, prove independent enforcement at merge.** The
    decision must bind the repository, pull request, current lifecycle, base
@@ -1106,8 +1147,10 @@ pre-release canary work are authorized:
    request with the same head cannot reuse a result, and that reopening or
    superseding a run invalidates the previous decision. Missing or stale
    evidence must prevent merging. Keep activation blocked until the merge
-   authority enforces these conditions. Then require all six contexts in
-   `contract/v1.json`, bound to their observed publishers where supported.
+   authority enforces these conditions. Then require the contexts in
+   `x-first-release.required_contexts`, bound to their observed publishers
+   where supported. Require all six contexts in `contract/v1.json` only with
+   the release that adds the consumer finalization chain.
    A named commit context alone cannot authorize a merge.
 8. Require the strict “branch must be up to date” ruleset setting. Until every
    required context is produced for a synthetic merge-group SHA, this is the
@@ -1118,10 +1161,13 @@ pre-release canary work are authorized:
    final Security, Coverage, and AI contexts are intentionally bound to the PR
    head. Requiring all six on a merge queue now would deadlock it.
 10. Keep paid Actions overage disabled. Budget exhaustion must stop merges.
-11. Canary one critical repository, one hobby repository, and one professional
-    repository before organization-wide rollout.
+11. Canary one Python repository that is not a critical consumer for the first
+    release. Canary one critical repository, one hobby repository, and one
+    professional repository before organization-wide rollout.
 
-The hosted canary must prove a real job starts and completes. It must cover
+The hosted canary must prove a real job starts and completes. The first
+release omits the cases that belong to its excluded features. Across all
+releases, the canary must cover
 docs-only, Python, critical-ML, dependency, draft-to-ready, rapid multi-push,
 workflow tampering, provider timeout, budget exhaustion, protected `main`, and
 scheduled validation. A

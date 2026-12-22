@@ -337,3 +337,79 @@ def test_publication_inventory_rejects_resolved_escape(
 
     with pytest.raises(ValueError, match="escapes publication root"):
         load_validator()._publication_files(root)
+
+
+def test_first_release_scope_classifies_every_open_blocker_once() -> None:
+    """Catches a blocker disappearing from both releases when the scope is split."""
+    contract = json.loads((ROOT / "contract/v1.json").read_text(encoding="utf-8"))
+    scope = contract["x-first-release"]
+    deferred = [item for ids in scope["deferred_to_later_releases"].values() for item in ids]
+    open_blockers = [item["id"] for item in contract["x-rollout-status"]["blocking_requirements"]]
+    open_blockers += contract["x-merge-gate-v1"]["release_blockers"]
+
+    assert sorted([*scope["required_before_release"], *deferred]) == sorted(open_blockers)
+    assert (len(scope["required_before_release"]), len(deferred)) == (19, 15)
+    assert scope["disposition"] == "NOT READY"
+    assert set(scope["required_contexts"]) < set(contract["x-required-contexts"])
+    load_validator().validate_first_release_scope(contract)
+
+
+@pytest.mark.parametrize(
+    ("section", "field", "value"),
+    [
+        ("x-first-release", "cutover_permitted", True),
+        ("x-first-release", "disposition", "READY"),
+        ("x-first-release", "profiles", ["python", "critical-ml"]),
+        ("x-first-release", "required_contexts", []),
+        ("x-first-release", "required_contexts", ["Security / required"]),
+        ("x-first-release", "excluded", ["critical-consumers", "dependabot"]),
+        ("x-first-release", "excluded", ["critical-consumers", "dependabot", "merge-queue"]),
+        ("x-canary-ruleset-exception", "target", "organization"),
+        ("x-canary-ruleset-exception", "maximum_rulesets", 2),
+        ("x-canary-ruleset-exception", "creation", "automatic"),
+        ("x-canary-ruleset-exception", "consumer_repositories_permitted", True),
+        ("x-canary-ruleset-exception", "cutover_evidence", True),
+    ],
+)
+def test_first_release_scope_and_canary_exception_cannot_widen(section: str, field: str, value: object) -> None:
+    """Catches scope or ruleset authority growing without a matching audited validator change."""
+    contract = json.loads((ROOT / "contract/v1.json").read_text(encoding="utf-8"))
+    contract[section][field] = value
+
+    with pytest.raises(ValueError, match=r"first release scope|canary ruleset exception"):
+        load_validator().validate_first_release_scope(contract)
+
+
+@pytest.mark.parametrize("mutation", ["defer", "drop", "unclassified", "duplicate"])
+def test_first_release_blockers_cannot_be_moved_or_left_unassigned(mutation: str) -> None:
+    """Catches a required proof being deferred, or a new blocker that belongs to no release."""
+    contract = json.loads((ROOT / "contract/v1.json").read_text(encoding="utf-8"))
+    scope = contract["x-first-release"]
+    release_blockers = contract["x-merge-gate-v1"]["release_blockers"]
+    if mutation == "defer":
+        scope["deferred_to_later_releases"]["merge-queue"].append(scope["required_before_release"].pop(0))
+    elif mutation == "drop":
+        scope["required_before_release"].pop()
+    elif mutation == "unclassified":
+        release_blockers.append("new-unassigned-blocker")
+    else:
+        release_blockers.append(release_blockers[0])
+
+    with pytest.raises(ValueError, match="release"):
+        load_validator().validate_first_release_scope(contract)
+
+
+def test_the_command_enforces_the_first_release_scope(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Catches the scope check existing without the source gate ever running it."""
+    validator = load_validator()
+
+    def reject(contract: dict[str, object]) -> None:
+        assert "x-first-release" in contract
+        raise ValueError("scope rejected")
+
+    monkeypatch.setattr(validator, "validate_first_release_scope", reject)
+    monkeypatch.setattr(sys, "argv", ["validator", "--root", str(ROOT), "--structural-only"])
+    assert validator.main() == 1
+    assert "scope rejected" in capsys.readouterr().err

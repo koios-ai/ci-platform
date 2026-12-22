@@ -18,6 +18,7 @@ from typing import Any, cast
 
 import jsonschema
 import yaml
+from first_release_scope import validate_first_release_scope
 from generate_merge_gate_profiles import (
     PROFILE_WORKFLOW_NAMES,
     PROFILE_WORKFLOWS,
@@ -2385,6 +2386,7 @@ def main() -> int:
             raise ValueError("--as-of must include a timezone")
         validate_workflow(args.root)
         validate_profile_contract(args.root, as_of=as_of)
+        validate_first_release_scope(json.loads((args.root / "contract/v1.json").read_text(encoding="utf-8")))
         validate_common_security(args.root)
         validate_quality_map(args.root)
         if args.structural_only:
