@@ -360,6 +360,7 @@ def test_first_release_scope_classifies_every_open_blocker_once() -> None:
         ("x-first-release", "disposition", "READY"),
         ("x-first-release", "profiles", ["python", "critical-ml"]),
         ("x-first-release", "excluded", ["critical-consumers", "dependabot"]),
+        ("x-first-release", "excluded", ["critical-consumers", "dependabot", "merge-queue"]),
         ("x-canary-ruleset-exception", "target", "organization"),
         ("x-canary-ruleset-exception", "maximum_rulesets", 2),
         ("x-canary-ruleset-exception", "creation", "automatic"),

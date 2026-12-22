@@ -699,6 +699,7 @@
     "excluded": [
       "critical-consumers",
       "dependabot",
+      "dispatch-finalization",
       "merge-queue"
     ],
     "protected_main_validation": "retained-consumer-native-ci",

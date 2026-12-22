@@ -708,48 +708,6 @@ def validate_common_security(root: Path) -> None:
         raise ValueError("common secret-scan negative canary lacks the expected diagnostic")
 
 
-def validate_first_release_scope(contract: dict[str, Any]) -> None:
-    """Keep the narrower first release and the canary ruleset exception closed.
-
-    Splitting the blockers decides which release needs each one. It never
-    closes a blocker, so every open blocker must still belong to exactly one.
-    """
-    expected_scope = {
-        "disposition": "NOT READY",
-        "cutover_permitted": False,
-        "profiles": ["python"],
-        "excluded": ["critical-consumers", "dependabot", "merge-queue"],
-        "protected_main_validation": "retained-consumer-native-ci",
-        "required_before_release": list(FIRST_RELEASE_BLOCKERS),
-        "deferred_to_later_releases": {group: list(ids) for group, ids in LATER_RELEASE_BLOCKERS.items()},
-    }
-    if contract.get("x-first-release") != expected_scope:
-        raise ValueError("first release scope changed without an audited release blocker decision")
-    expected_exception = {
-        "target": "private-diagnostic-canary-repository-only",
-        "maximum_rulesets": 1,
-        "enforcement": ["evaluate", "active"],
-        "creation": "explicit-maintainer-approval",
-        "purposes": ["same-head-latest-attempt-enforcement", "profile-ruleset-hosted-readback"],
-        "consumer_repositories_permitted": False,
-        "cutover_evidence": False,
-        "removal": "after-the-canary-round",
-    }
-    if contract.get("x-canary-ruleset-exception") != expected_exception:
-        raise ValueError("canary ruleset exception is wider than the approved private canary")
-    rollout = contract.get("x-rollout-status")
-    merge_gate = contract.get("x-merge-gate-v1")
-    requirements = rollout.get("blocking_requirements") if isinstance(rollout, dict) else None
-    release_blockers = merge_gate.get("release_blockers") if isinstance(merge_gate, dict) else None
-    if not isinstance(requirements, list) or not isinstance(release_blockers, list):
-        raise ValueError("release blocker inventory is unavailable")
-    open_blockers: list[Any] = [item.get("id") if isinstance(item, dict) else None for item in requirements]
-    open_blockers += release_blockers
-    classified = [*FIRST_RELEASE_BLOCKERS, *(item for ids in LATER_RELEASE_BLOCKERS.values() for item in ids)]
-    if any(open_blockers.count(item) != 1 or classified.count(item) != 1 for item in open_blockers):
-        raise ValueError("every open release blocker must be unique and assigned to exactly one release")
-
-
 def validate_profile_contract(root: Path, *, as_of: dt.datetime | None = None) -> None:
     as_of = as_of or dt.datetime.now(dt.UTC)
     contract = json.loads((root / "contract/v1.json").read_text(encoding="utf-8"))
@@ -2448,6 +2406,48 @@ def validate_deepsource_parity(root: Path, *, as_of: dt.datetime) -> None:
         raise ValueError("DeepSource parity coverage applicability is absent")
     if coverage["applicable"] is False and not isinstance(coverage.get("not_applicable_reason"), str):
         raise ValueError("DeepSource parity coverage not-applicable readback is absent")
+
+
+def validate_first_release_scope(contract: dict[str, Any]) -> None:
+    """Keep the narrower first release and the canary ruleset exception closed.
+
+    Splitting the blockers decides which release needs each one. It never
+    closes a blocker, so every open blocker must still belong to exactly one.
+    """
+    expected_scope = {
+        "disposition": "NOT READY",
+        "cutover_permitted": False,
+        "profiles": ["python"],
+        "excluded": ["critical-consumers", "dependabot", "dispatch-finalization", "merge-queue"],
+        "protected_main_validation": "retained-consumer-native-ci",
+        "required_before_release": list(FIRST_RELEASE_BLOCKERS),
+        "deferred_to_later_releases": {group: list(ids) for group, ids in LATER_RELEASE_BLOCKERS.items()},
+    }
+    if contract.get("x-first-release") != expected_scope:
+        raise ValueError("first release scope changed without an audited release blocker decision")
+    expected_exception = {
+        "target": "private-diagnostic-canary-repository-only",
+        "maximum_rulesets": 1,
+        "enforcement": ["evaluate", "active"],
+        "creation": "explicit-maintainer-approval",
+        "purposes": ["same-head-latest-attempt-enforcement", "profile-ruleset-hosted-readback"],
+        "consumer_repositories_permitted": False,
+        "cutover_evidence": False,
+        "removal": "after-the-canary-round",
+    }
+    if contract.get("x-canary-ruleset-exception") != expected_exception:
+        raise ValueError("canary ruleset exception is wider than the approved private canary")
+    rollout = contract.get("x-rollout-status")
+    merge_gate = contract.get("x-merge-gate-v1")
+    requirements = rollout.get("blocking_requirements") if isinstance(rollout, dict) else None
+    release_blockers = merge_gate.get("release_blockers") if isinstance(merge_gate, dict) else None
+    if not isinstance(requirements, list) or not isinstance(release_blockers, list):
+        raise ValueError("release blocker inventory is unavailable")
+    open_blockers: list[Any] = [item.get("id") if isinstance(item, dict) else None for item in requirements]
+    open_blockers += release_blockers
+    classified = [*FIRST_RELEASE_BLOCKERS, *(item for ids in LATER_RELEASE_BLOCKERS.values() for item in ids)]
+    if any(open_blockers.count(item) != 1 or classified.count(item) != 1 for item in open_blockers):
+        raise ValueError("every open release blocker must be unique and assigned to exactly one release")
 
 
 def main() -> int:

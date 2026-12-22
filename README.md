@@ -49,6 +49,11 @@ the `python` profile. Merge queues, Dependabot admission and critical
 consumers are excluded. Consumers keep their own CI for protected `main`
 until a later release provides that evidence.
 
+The first release finalizes only through the source-bound merge gate. The
+consumer finalization templates and their dispatch chain are excluded too.
+Their controller still requires the hosted single-flight and label
+invalidation proofs, which stay open for the release that adds it.
+
 The split decides which release needs a blocker. It closes none of them:
 
 - all 19 items in `required_before_release` must be proven, audited and
