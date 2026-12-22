@@ -16,9 +16,7 @@ FIRST_RELEASE_BLOCKERS = (
     "provider-native-exact-head-canaries",
     "untrusted-runtime-evidence-hosted-canary",
     "runtime-output-bounded-supervisor-hosted-canary",
-    "coderabbit-cost-controls-hosted-readback",
     "codex-cost-controls-hosted-readback",
-    "deepsource-ai-cost-controls-hosted-readback",
     "complete-graphql-equivalent-review-thread-resolution-readback",
     "complete-same-pr-head-run-inventory-no-newer-failure",
     "github-code-quality-org-no-repositories-enforced-readback",
@@ -35,7 +33,12 @@ LATER_RELEASE_BLOCKERS = {
         "github-native-transactional-single-flight-across-hosted-runners",
     ),
     "merge-queue": ("merge-group-ai-mapping-canary",),
-    "deepsource-replacement": ("deepsource-retain-or-replace-dispositions-and-ai-review-disabled-readback",),
+    # These close only with a readback that the withdrawn service is gone, or if it returns.
+    "withdrawn-services": (
+        "deepsource-retain-or-replace-dispositions-and-ai-review-disabled-readback",
+        "coderabbit-cost-controls-hosted-readback",
+        "deepsource-ai-cost-controls-hosted-readback",
+    ),
     "critical-consumers": (
         "protected-affected-test-supervisor-canary",
         "mypy-adoption-ratchet-hosted-canary",
@@ -57,6 +60,8 @@ def validate_first_release_scope(contract: dict[str, Any]) -> None:
         "cutover_permitted": False,
         "profiles": ["python"],
         "required_contexts": ["CI / required"],
+        "review_providers": ["codex"],
+        "withdrawn_services": ["codecov", "coderabbit", "deepsource"],
         "excluded": [
             "affected-test-selection",
             "critical-consumers",

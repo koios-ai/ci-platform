@@ -301,14 +301,14 @@ def _require_provider_recovery(blockers: object) -> None:
     expected = {
         "id": "provider-native-evidence-canaries",
         "requirement": (
-            "CodeRabbit must prove exact-head review, App delivery, successful App check, and complete "
-            "resolved-thread behavior; Codex remains disabled until a hosted canary proves its exact "
-            "native review and App delivery shapes, and then only an exact current native review body "
-            "of PASS followed by App delivery can pass. Synthetic PASS envelopes are forbidden. Before "
-            "activation, retain authenticated hosted evidence that ambiguous CodeRabbit ownership "
-            "blocks same-commit retries and that recovery requires a corrected source and fresh "
-            "review, delivery and check on a new head. A changed pull request association cannot "
-            "transfer an older check to the new head."
+            "Codex is the only required review provider. It remains disabled until a hosted canary "
+            "proves its exact native review and App delivery shapes and complete resolved-thread "
+            "behavior, and then only an exact current native review body of PASS followed by App "
+            "delivery can pass. Synthetic PASS envelopes are forbidden. A missing, pending, stale, "
+            "rate-limited or ambiguous Codex review must block, and no other service or person can "
+            "stand in for it. Before activation, retain authenticated hosted evidence that a blocked "
+            "review recovers only through a fresh review of the exact head and that a review of an "
+            "older head cannot transfer to the new head."
         ),
     }
     if not isinstance(blockers, list):
