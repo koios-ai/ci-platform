@@ -54,6 +54,17 @@ consumer finalization templates and their dispatch chain are excluded too.
 Their controller still requires the hosted single-flight and label
 invalidation proofs, which stay open for the release that adds it.
 
+`CI / required` is therefore the only required context of the first release.
+Its terminal job already needs the security, coverage, CodeRabbit, Codex and
+findings jobs of the same run. The other five contexts come from the excluded
+consumer publishers and become required with the release that adds them.
+
+Affected-test selection is excluded as well. The Python workflow still stops
+at that step on purpose, so it cannot pass yet. Before the first release, a
+separately reviewed change must make Python depend on the full isolated suite
+instead of a test selection. Clearing the blocker list does not replace that
+change.
+
 The split decides which release needs a blocker. It closes none of them:
 
 - all 19 items in `required_before_release` must be proven, audited and
@@ -1116,9 +1127,9 @@ pre-release canary work are authorized:
 4. Promote the canary-only attestation into a protected supported-release
    manifest before the first consumer pin. Each allowed full SHA must carry
    closed digests for its exact controller templates, evaluator, and
-   CodeRabbit policy. Keep old releases supported during critical → hobby →
-   professional canaries, then retire them deliberately; never accept
-   arbitrary historical SHAs.
+   CodeRabbit policy. Keep old releases supported during the canaries in
+   step 11, then retire them deliberately; never accept arbitrary historical
+   SHAs.
 5. Require GitHub-authored actions plus the pinned Codecov action, and enforce
    full-length action SHAs.
 6. After every blocker in `x-first-release.required_before_release` is removed
@@ -1136,8 +1147,10 @@ pre-release canary work are authorized:
    request with the same head cannot reuse a result, and that reopening or
    superseding a run invalidates the previous decision. Missing or stale
    evidence must prevent merging. Keep activation blocked until the merge
-   authority enforces these conditions. Then require all six contexts in
-   `contract/v1.json`, bound to their observed publishers where supported.
+   authority enforces these conditions. Then require the contexts in
+   `x-first-release.required_contexts`, bound to their observed publishers
+   where supported. Require all six contexts in `contract/v1.json` only with
+   the release that adds the consumer finalization chain.
    A named commit context alone cannot authorize a merge.
 8. Require the strict “branch must be up to date” ruleset setting. Until every
    required context is produced for a synthetic merge-group SHA, this is the
@@ -1148,10 +1161,13 @@ pre-release canary work are authorized:
    final Security, Coverage, and AI contexts are intentionally bound to the PR
    head. Requiring all six on a merge queue now would deadlock it.
 10. Keep paid Actions overage disabled. Budget exhaustion must stop merges.
-11. Canary one critical repository, one hobby repository, and one professional
-    repository before organization-wide rollout.
+11. Canary one Python repository that is not a critical consumer for the first
+    release. Canary one critical repository, one hobby repository, and one
+    professional repository before organization-wide rollout.
 
-The hosted canary must prove a real job starts and completes. It must cover
+The hosted canary must prove a real job starts and completes. The first
+release omits the cases that belong to its excluded features. Across all
+releases, the canary must cover
 docs-only, Python, critical-ML, dependency, draft-to-ready, rapid multi-push,
 workflow tampering, provider timeout, budget exhaustion, protected `main`, and
 scheduled validation. A

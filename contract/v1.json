@@ -696,7 +696,11 @@
     "profiles": [
       "python"
     ],
+    "required_contexts": [
+      "CI / required"
+    ],
     "excluded": [
+      "affected-test-selection",
       "critical-consumers",
       "dependabot",
       "dispatch-finalization",
