@@ -515,8 +515,10 @@ def _source_git(*args: str, objects: bytes = b"") -> bytes:
 def _tracked_sources(head: str, sources: list[str]) -> dict[str, tuple[str, int]]:
     raw = _source_git("ls-tree", "-rzlt", "--full-tree", head)
     records = [line.split(b"\t", 1) for line in raw.split(b"\0") if line]
-    # A directory selector takes precedence over a same-named sibling module.
     exact = {name.decode("utf-8") for _, name in records}
+    # A directory would silently replace a protected module of the same name.
+    if any({src, src + ".py"} <= exact for src in sources):
+        raise ValueError("coverage source names both a path and a module")
     fallbacks = set(sources) - exact
     files: dict[str, tuple[str, int]] = {}
     found: set[str] = set()
@@ -545,6 +547,32 @@ def _tracked_sources(head: str, sources: list[str]) -> dict[str, tuple[str, int]
     if not files or found != set(sources):
         raise ValueError("coverage source contains no tracked Python files")
     return files
+
+
+def _patch_scope(
+    changed: Mapping[str, set[int]], base: str, head: str, sources: list[str], test_roots: list[str]
+) -> dict[str, set[int]]:
+    """Keep the changed files that the protected coverage sources measure.
+
+    Tests are never measured. Other Python may change where the protected base
+    already keeps unmeasured Python. New code cannot open another such place.
+    """
+    measured = _tracked_sources(head, sources).keys()
+    names = _source_git("ls-tree", "-rz", "--name-only", "--full-tree", base).decode("utf-8").split("\0")
+    protected = [*sources, *(src + ".py" for src in sources), *test_roots]
+    known = {name for name in names if name.endswith(".py") and not _under(name, protected)}
+    folders = {name.rpartition("/")[0] for name in known} - {""}
+    outside = sorted(changed.keys() - measured)
+    for path in outside:
+        if not (_under(path, test_roots) or path in known or path.rpartition("/")[0] in folders):
+            raise ValueError(f"new Python file is outside the protected coverage sources: {path!r}")
+    if outside:
+        print(f"Patch coverage does not measure {len(outside)} changed file(s): {outside[:50]!r}")
+    return {path: lines for path, lines in changed.items() if path in measured}
+
+
+def _under(path: str, roots: list[str]) -> bool:
+    return any(path == root or path.startswith(root + "/") for root in roots)
 
 
 def _check_source_inventory(report: Mapping[str, Any], head: str, sources: list[str]) -> None:
@@ -702,7 +730,7 @@ def _check_xml(report: Mapping[str, Any], raw: bytes, sources: list[str]) -> Non
         raise ValueError("coverage XML file inventory differs")
 
 
-def _protected_sources(base: str, profile: str) -> list[str]:
+def _protected_paths(base: str, profile: str) -> tuple[list[str], list[str]]:
     path = pathlib.Path(__file__).with_name("test_policy.py")
     spec = importlib.util.spec_from_file_location("_coverage_policy_source", path)
     if spec is None or spec.loader is None:
@@ -711,7 +739,7 @@ def _protected_sources(base: str, profile: str) -> list[str]:
     spec.loader.exec_module(module)
     policy, _ = module.load_policy_from_base(pathlib.Path.cwd(), base)
     module.validate_profile_policy(policy, profile)
-    return list(policy["coverage_sources"])
+    return list(policy["coverage_sources"]), list(policy["test_roots"])
 
 
 def main() -> None:
@@ -745,14 +773,17 @@ def main() -> None:
             "status": "passed",
         }
     else:
+        sources: list[str] = []
+        if arguments.profile in {"python", "critical-ml"}:
+            sources, test_roots = _protected_paths(arguments.base_sha, arguments.profile)
+            changed = _patch_scope(changed, arguments.base_sha, arguments.head_sha, sources, test_roots)
         summary = evaluate_report(
             report,
             changed_lines=changed,
             existing_python_paths=set(changed),
             policy=policy,
         )
-        if arguments.profile in {"python", "critical-ml"}:
-            sources = _protected_sources(arguments.base_sha, arguments.profile)
+        if sources:
             _check_source_inventory(report, arguments.head_sha, sources)
             xml_path = arguments.coverage_json.with_name("coverage.xml")
             if xml_path.is_symlink() or not xml_path.is_file() or xml_path.stat().st_size > 10_000_000:

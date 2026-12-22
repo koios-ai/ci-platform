@@ -506,6 +506,9 @@ def test_inventory_against_producer_discovery(tmp_path: Path, monkeypatch: pytes
     if case == "sibling":
         assert set(module._tracked_sources(head, ["other"])) == {"other.py"}
         assert "app.py" not in report["files"]
+        with pytest.raises(ValueError, match="both a path and a module"):
+            module._check_source_inventory(report, head, ["app"])
+        return
     module._check_source_inventory(report, head, ["app"])
     module._check_xml(report, Path("coverage.xml").read_bytes(), ["app"])
     if case == "no-branch":
@@ -549,7 +552,18 @@ def test_changed_lines_ignore_attributes_of_the_target(history: str, attribute: 
     assert load_module().changed_python_lines(history, commit_files(files)) == {"src/a.py": {2, 9}}
 
 
-@pytest.mark.parametrize("name", ["src/gr\u00f6\u00dfe.py", "src/with space.py", 'src/quo"te.py', "src/tab\there.py"])
+POSIX_NAME = pytest.mark.skipif(os.name == "nt", reason="Windows cannot store this file name")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "src/gr\u00f6\u00dfe.py",
+        "src/with space.py",
+        pytest.param('src/quo"te.py', marks=POSIX_NAME),
+        pytest.param("src/tab\there.py", marks=POSIX_NAME),
+    ],
+)
 def test_changed_lines_keep_unusual_file_names(history: str, name: str) -> None:
     changed = load_module().changed_python_lines(history, commit_files({name: b"A = 1\nB = 2\n"}))
     assert changed == {name: {1, 2}}
@@ -650,3 +664,68 @@ def test_line_ranges_that_do_not_reconcile_are_rejected(history: str, monkeypatc
     monkeypatch.setattr(module, "_source_git", shortened)
     with pytest.raises(ValueError, match="do not reconcile"):
         module.changed_python_lines(history, head)
+
+
+OUTSIDE = {
+    "app/core.py": b"A = 1\n",
+    "checks/test_core.py": b"B = 1\n",
+    "tools/run.py": b"C = 1\n",
+    "setup.py": b"D = 1\n",
+}
+
+
+@pytest.mark.parametrize(
+    ("path", "accepted"),
+    [
+        ("app/core.py", True),
+        ("app/new.py", True),
+        ("checks/deep/test_new.py", True),
+        ("tools/run.py", True),
+        ("tools/new.py", True),
+        ("setup.py", True),
+        ("other.py", False),
+        ("other/new.py", False),
+        ("tools/deep/new.py", False),
+        ("application/new.py", False),
+        ("checks_extra/new.py", False),
+    ],
+)
+def test_patch_coverage_measures_only_protected_sources(history: str, path: str, accepted: bool) -> None:
+    module = load_module()
+    base = commit_files(OUTSIDE)
+    head = commit_files({path: b"X = 2\n"})
+    changed = module.changed_python_lines(base, head)
+    assert changed == {path: {1}}
+    if accepted:
+        scope = module._patch_scope(changed, base, head, ["app"], ["checks"])
+        assert scope == (changed if path.startswith("app/") else {})
+    else:
+        with pytest.raises(ValueError, match="outside the protected coverage sources"):
+            module._patch_scope(changed, base, head, ["app"], ["checks"])
+
+
+def test_code_moved_out_of_the_sources_needs_an_existing_place(history: str) -> None:
+    module = load_module()
+    base = commit_files({**OUTSIDE, "app/moved.py": b"E = 1\n"})
+    head = commit_files({"app/moved.py": None, "vendor/moved.py": b"E = 1\n"})
+    with pytest.raises(ValueError, match="outside the protected coverage sources"):
+        module._patch_scope(module.changed_python_lines(base, head), base, head, ["app"], ["checks"])
+
+
+def test_a_folder_cannot_replace_a_protected_module(history: str) -> None:
+    module = load_module()
+    base = commit_files({"example.py": b"A = 1\n"})
+    head = commit_files({"example/__init__.py": b"", "example.py": b"A = 2\n"})
+    with pytest.raises(ValueError, match="both a path and a module"):
+        module._patch_scope(module.changed_python_lines(base, head), base, head, ["example"], ["checks"])
+    package = commit_files({"example.py": None})
+    changed = module.changed_python_lines(base, package)
+    assert module._patch_scope(changed, base, package, ["example"], ["checks"]) == changed
+
+
+def test_a_source_added_before_its_first_module_is_usable(history: str) -> None:
+    module = load_module()
+    base = commit_files(OUTSIDE)
+    head = commit_files({"fresh/new.py": b"X = 1\n"})
+    changed = module.changed_python_lines(base, head)
+    assert module._patch_scope(changed, base, head, ["app", "fresh"], ["checks"]) == changed

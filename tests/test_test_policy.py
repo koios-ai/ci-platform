@@ -437,6 +437,16 @@ def test_test_policy_rejects_commands_weakening_and_unsafe_paths(
         module.validate_test_policy(candidate, root=tmp_path)
 
 
+def test_coverage_source_must_not_name_a_path_and_a_module(tmp_path: Path) -> None:
+    module = load_module(POLICY_SCRIPT, "test_policy_ambiguous")
+    materialize_policy_tree(tmp_path)
+    candidate = critical_consumer_policy()
+    module.validate_test_policy(candidate, root=tmp_path)
+    (tmp_path / "src.py").write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="both a path and a module"):
+        module.validate_test_policy(candidate, root=tmp_path)
+
+
 def test_critical_profile_requires_all_explicit_manifest_categories(
     tmp_path: Path,
 ) -> None:

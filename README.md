@@ -69,8 +69,26 @@ must remove those parts before it adds the templates back.
 
 Affected-test selection is excluded as well. The Python profile depends on
 the full isolated suite instead, so only the other profiles still stop at
-that step. Python remains blocked by the coverage stop until isolated
-execution has hosted proof.
+that step.
+
+Python code under test shares a process with the test runner, so malicious
+code could forge its own pass and its own coverage report. The coverage job
+therefore still fails by default. It opens only when the test policy on the
+protected base accepts `in-process-test-completion` in `accepted_limits` and
+the platform contract authorizes that repository:
+
+- only the `python` profile may accept the limit;
+- only one consumer may accept it, with explicit maintainer approval. The
+  contract holds one SHA-256 commitment to that repository's ID and a random
+  nonce, and the nonce stays in the consumer's own policy. The gate takes the
+  ID from the runner, so another repository cannot use the entry. A second
+  consumer needs a reviewed platform change;
+- a pull request cannot add the entry for itself. The gate reads the protected
+  base, and the non-regression check rejects a head that adds it;
+- the code still runs without network, secrets or write access, protected
+  tests stay byte-bound to the base, and the Codex review still applies.
+
+Accepting the limit proves nothing about isolation and closes no blocker.
 
 The split decides which release needs a blocker. It closes none of them:
 
@@ -233,9 +251,11 @@ For a ruleset workflow GitHub reports the branch it was selected from as
 `workflow_ref`, even when the rule pins a commit. So the reference cannot show
 whether the rule is pinned. Every reader therefore reads the live rules of
 `main` and requires exactly one organization rule entry for this platform,
-pinned to the path and commit that are running. An unpinned rule, a second
-platform entry at any level or a ruleset in evaluate mode blocks. After moving the pin,
-start a new run; re-running an older one stays blocked.
+pinned to the path and commit that are running. An unpinned rule or a second
+platform entry at any level blocks. After moving the pin, start a new run;
+re-running an older one stays blocked. The readers start only after the
+coverage lane succeeds. In a repository that has not accepted the limit above,
+that lane blocks first and this check never runs.
 
 The rule readback has limits. The first two stay covered by open release
 blockers for the supported release and the ruleset readback:
@@ -243,7 +263,9 @@ blockers for the supported release and the ruleset readback:
 - It proves which commit is pinned, not that the commit is an approved
   release. The maintainer who sets the pin decides that.
 - GitHub returns only active rules and does not tell the job who may bypass
-  them. Check the bypass list in the ruleset itself.
+  them. A platform rule in evaluate mode is invisible: alone it counts as
+  missing and blocks, next to a pinned active rule it goes unnoticed. Check
+  the mode and the bypass list in the ruleset itself.
 - A required workflow from another repository only adds a condition, so it
   does not block.
 - It shows the rules at the time of the read. A rule, a review thread or
@@ -1093,8 +1115,9 @@ Every consumer also carries
 `.github/ci-platform-test-policy.json`, validated against the closed
 `contract/test-policy-v1.schema.json`. It contains only bounded test roots,
 allowlisted marker exclusions and registrations, protected support files, the
-optional `benchmark` plugin disablement, coverage module/path selectors, and
-explicit leakage, lineage, model, parity, and schema test manifests. It cannot
+optional `benchmark` plugin disablement, coverage module/path selectors, the
+optional `accepted_limits` entry described above, and explicit leakage,
+lineage, model, parity, and schema test manifests. It cannot
 contain a command or arbitrary pytest arguments, and
 `unexpected_skip_policy` is fixed to `fail`.
 
@@ -1112,15 +1135,28 @@ disabled hooks; protected lint/test/security configuration changes require a
 separately audited platform migration. The merge gate runs it in the
 deterministic lane, before any other step uses that checkout. It reads both
 sides from their exact commits. A first `quality_debt.yml` must keep the
-default floors and critical paths. The files on disk must match the committed ones, apart
-from line endings, so that attributes cannot make the tested code differ from
-the reviewed code. A repository without a test policy on its protected base
-stays blocked.
+default floors and critical paths. A repository without a test policy on its
+protected base stays blocked.
+
+The same step compares the checkout with the commit, so that attributes cannot
+make the tested code differ from the reviewed code. It covers the content of
+every tracked file, apart from CRLF line endings, and the target of every
+symbolic link. It does not compare file modes, submodules or untracked files.
 
 Patch coverage reads the changed Python files and lines from exact Git objects.
 Target attributes and unusual file names cannot take a file out, and lines that
 do not reconcile with both versions of a file stop the verification. So does a
-source encoding in which Python and Git could count lines differently.
+source encoding in which Python and Git could count lines differently. A pull
+request needs exactly one merge base, and its changed Python files may hold at
+most 20,000 distinct versions and 50 MB.
+
+Patch coverage measures changed files inside the protected `coverage_sources`.
+Tests under `test_roots` are not measured. Other Python files, such as scripts
+or migrations, may change only in folders where the protected base already
+keeps unmeasured Python; the log names them. A new Python file anywhere else
+stops the verification. Extend `coverage_sources` first. A source name must
+not match both a folder and a module, because the folder would replace the
+protected module in the measurement.
 
 The generic frozen pre-v1 consumer fixture intentionally lacks
 `registered_markers` and `protected_support_files`, so cutover remains blocked

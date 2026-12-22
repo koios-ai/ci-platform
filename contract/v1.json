@@ -657,6 +657,8 @@
       "github-code-quality-billing-cessation-readback",
       "node-corepack-manager-artifact-digests",
       "powershell-pester-artifact-digest",
+      "node-test-manifest-protected-base-comparison",
+      "consumer-test-policy-template-required-fields",
       "hash-locked-platform-toolchain-or-digest-pinned-image"
     ]
   },
@@ -736,6 +738,22 @@
       "dispatch-finalization",
       "merge-queue"
     ],
+    "accepted_limits": [
+      {
+        "id": "in-process-test-completion",
+        "meaning": "target-code-can-forge-its-own-test-pass-and-coverage",
+        "opt_in": "protected-base-test-policy",
+        "profiles": [
+          "python"
+        ],
+        "maximum_consumers": 1,
+        "authorization": "sha256-commitment-to-repository-id-and-private-nonce",
+        "authorized_commitments": [
+          "b83bd10ebe647480d9c6cfc972f29e4f695d7cdcc684df31541ce07575db2b5e"
+        ],
+        "closes_blockers": []
+      }
+    ],
     "protected_main_validation": "retained-consumer-native-ci",
     "required_before_release": [
       "same-head-latest-attempt-enforcement",
@@ -780,11 +798,13 @@
         "protected-affected-test-supervisor-canary",
         "mypy-adoption-ratchet-hosted-canary",
         "first-critical-consumer-test-policy-v1-migration",
-        "first-critical-consumer-python-manifest-v1-migration"
+        "first-critical-consumer-python-manifest-v1-migration",
+        "consumer-test-policy-template-required-fields"
       ],
       "node-and-powershell": [
         "node-corepack-manager-artifact-digests",
-        "powershell-pester-artifact-digest"
+        "powershell-pester-artifact-digest",
+        "node-test-manifest-protected-base-comparison"
       ]
     }
   },

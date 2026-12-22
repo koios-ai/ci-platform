@@ -975,6 +975,8 @@ def validate_profile_contract(root: Path, *, as_of: dt.datetime | None = None) -
         "github-native-transactional-single-flight-across-hosted-runners",
         "node-corepack-manager-artifact-digests",
         "powershell-pester-artifact-digest",
+        "node-test-manifest-protected-base-comparison",
+        "consumer-test-policy-template-required-fields",
         "hash-locked-platform-toolchain-or-digest-pinned-image",
     }
     if (
@@ -1286,12 +1288,16 @@ def _check_profile_lanes(jobs: dict[str, Any]) -> None:
         raise ValueError("merge gate security applicability handling is incomplete")
 
 
-COMPLETION_STOP_STEP = {
-    "name": "Fail closed pending unforgeable target-supervisor hosted canary",
+COMPLETION_ACCEPTANCE_STEP = {
+    "name": "Fail closed unless the protected base accepts forgeable test completion",
     "shell": "bash",
+    "env": {
+        "CI_PROFILE": "${{ needs.fast-scope.outputs.profile }}",
+        "BASE_SHA": "${{ needs.fast-scope.outputs.base_sha }}",
+    },
     "run": (
-        'echo "Runtime bytes are diagnostic only until the target UID cannot forge test completion evidence." >&2\n'
-        "exit 1\n"
+        "python -E -s -B platform/scripts/completion_acceptance.py "
+        '--root target --base-sha "$BASE_SHA" --profile "$CI_PROFILE"'
     ),
 }
 
@@ -1308,12 +1314,14 @@ def _check_runtime_lanes(jobs: dict[str, Any]) -> None:
         or "download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c" not in coverage_raw
     ):
         raise ValueError("isolated runtime evidence is not fresh-verified and fail-closed")
-    if jobs["coverage"].get("steps", [])[-1:] != [COMPLETION_STOP_STEP]:
-        raise ValueError("coverage lane does not end with the unconditional completion stop")
+    if jobs["coverage"].get("steps", [])[-1:] != [COMPLETION_ACCEPTANCE_STEP]:
+        raise ValueError("coverage lane does not end with the protected-base completion acceptance")
 
 
 def _check_terminal(terminal: dict[str, Any]) -> None:
     """Require one terminal job that rejects every non-success result."""
+    if set(terminal) != {"name", "needs", "if", "runs-on", "timeout-minutes", "permissions", "steps"}:
+        raise ValueError("terminal gate job has unexpected or missing settings")
     if terminal.get("name") != "CI / required" or terminal.get("if") != f"{SOURCE_JOB_GUARD} && always()":
         raise ValueError("merge gate has no stable fail-closed terminal job")
     terminal_needs = terminal.get("needs", [])
@@ -1325,6 +1333,7 @@ def _check_terminal(terminal: dict[str, Any]) -> None:
     if (
         len(terminal_steps) != 1
         or not isinstance(terminal_steps[0], dict)
+        or set(terminal_steps[0]) != {"name", "shell", "run"}
         or terminal_steps[0].get("name") != "Enforce one stable fail-closed admission result"
         or terminal_steps[0].get("shell") != "bash"
         or {line.strip() for line in str(terminal_steps[0].get("run", "")).splitlines() if line.strip()}
