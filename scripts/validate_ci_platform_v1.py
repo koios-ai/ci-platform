@@ -1311,6 +1311,8 @@ def _check_gate_capabilities(raw: str, jobs: dict[str, Any]) -> None:
         "pull_request_target",
         "workflow_dispatch",
         "props.ci_profile",
+        # It would report a failed evidence job to the terminal job as a success.
+        "continue-on-error",
     )
     for forbidden in forbidden_capabilities:
         if forbidden in raw:

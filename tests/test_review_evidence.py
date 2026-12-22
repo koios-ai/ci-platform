@@ -50,6 +50,14 @@ def codex_body(head: str = HEAD, security: dict[str, Any] | None = None, **revie
     return f"{reader.CODEX_SUMMARY}\n<!-- codex-review-state:v1 {json.dumps(state, separators=(',', ':'))} -->\n"
 
 
+CLEAN_SECURITY: dict[str, Any] = {
+    "commit_sha": HEAD,
+    "has_any_findings": False,
+    "has_unresolved_findings": False,
+    "status": "completed",
+}
+
+
 def comment(body: str) -> dict[str, Any]:
     return {
         "id": 71,
@@ -227,8 +235,13 @@ def test_missing_own_run_blocks(github: GitHub) -> None:
         (codex_body(has_unresolved_findings=True), "findings"),
         (codex_body(extra=True), "unknown shape"),
         (codex_body() + codex_body(), "ambiguous"),
-        (codex_body(security={"status": "in_progress"}), "security review"),
-        (codex_body(security={"status": "completed", "has_unresolved_findings": True}), "security review"),
+        (codex_body(security={"status": "in_progress"}), "security review does not cover"),
+        (codex_body(security=CLEAN_SECURITY | {"commit_sha": None}), "security review does not cover"),
+        (codex_body(security=CLEAN_SECURITY | {"commit_sha": "e" * 40}), "security review does not cover"),
+        (codex_body(security=CLEAN_SECURITY | {"status": "in_progress"}), "security review is not completed"),
+        (codex_body(security=CLEAN_SECURITY | {"has_any_findings": True}), "security review has findings"),
+        (codex_body(security=CLEAN_SECURITY | {"has_any_findings": None}), "security review has findings"),
+        (codex_body(security=CLEAN_SECURITY | {"has_unresolved_findings": True}), "security review has findings"),
         (codex_body().replace('"status":"completed"', '"status":"failed","status":"completed"'), "repeats"),
         (f"{reader.CODEX_SUMMARY}\nPASS", "missing"),
     ],
@@ -237,6 +250,11 @@ def test_codex_state_must_be_exact_and_clean(github: GitHub, body: str, message:
     github.comments[0]["body"] = body
     with pytest.raises(reader.EvidenceError, match=message):
         evaluate("codex")
+
+
+def test_a_clean_security_review_of_this_head_is_accepted(github: GitHub) -> None:
+    github.comments[0]["body"] = codex_body(security=CLEAN_SECURITY)
+    evaluate("codex")
 
 
 def test_a_native_review_on_this_head_blocks_but_older_reviews_do_not(github: GitHub) -> None:

@@ -2689,3 +2689,24 @@ def test_v1_contract_validator_rejects_a_mutable_platform_source_selector(tmp_pa
 
     assert result.returncode != 0
     assert "immutable platform source" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "job", ["fast-deterministic", "deterministic", "security", "runtime-evidence", "coverage", "merge"]
+)
+@pytest.mark.parametrize("level", ["job", "step"])
+def test_gate_validation_rejects_ignored_failures(tmp_path: Path, job: str, level: str) -> None:
+    """Catches a failed evidence job or step being reported to the terminal job as a success."""
+    validator = load_validator()
+    path = tmp_path / "merge-gate-python-v1.yml"
+    raw = (ROOT / ".github/workflows/merge-gate-python-v1.yml").read_text(encoding="utf-8")
+    path.write_text(raw, encoding="utf-8")
+    validator._validate_merge_gate(path, "python")
+    head, body = raw.split(f"\n  {job}:\n", 1)
+    if level == "job":
+        body = "    continue-on-error: true\n" + body
+    else:
+        body = body.replace("      - name: ", "      - continue-on-error: true\n        name: ", 1)
+    path.write_text(f"{head}\n  {job}:\n{body}", encoding="utf-8")
+    with pytest.raises(ValueError, match="forbidden capability: continue-on-error"):
+        validator._validate_merge_gate(path, "python")

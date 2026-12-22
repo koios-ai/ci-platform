@@ -276,17 +276,19 @@ def check_codex_summary(body: str, head_sha: str) -> None:
     security = _mapping(state["security_review"], "codex security review")
     if set(code) != CODEX_FIELDS or set(security) != CODEX_FIELDS:
         raise EvidenceError("codex state has an unknown shape")
-    if code["commit_sha"] != head_sha:
-        raise EvidenceError("codex summary does not cover this head")
-    if code["status"] != "completed":
-        raise EvidenceError("codex review is not completed")
-    if code["has_any_findings"] is not False or code["has_unresolved_findings"] is not False:
-        raise EvidenceError("codex reported findings on this head")
-    # The security review is optional. Once requested, it must be finished and clear.
-    if any(value is not None for value in security.values()) and (
-        security["status"] != "completed" or security["has_unresolved_findings"] is not False
-    ):
-        raise EvidenceError("codex security review is unfinished or has findings")
+    _check_clean_state(code, head_sha, "codex review")
+    # The security review is optional. Once any field is set, the same rules apply.
+    if any(value is not None for value in security.values()):
+        _check_clean_state(security, head_sha, "codex security review")
+
+
+def _check_clean_state(state: Mapping[str, Any], head_sha: str, label: str) -> None:
+    if state["commit_sha"] != head_sha:
+        raise EvidenceError(f"{label} does not cover this head")
+    if state["status"] != "completed":
+        raise EvidenceError(f"{label} is not completed")
+    if state["has_any_findings"] is not False or state["has_unresolved_findings"] is not False:
+        raise EvidenceError(f"{label} has findings on this head")
 
 
 class Reader:
