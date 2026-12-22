@@ -1312,6 +1312,17 @@ def test_separate_check_still_requires_trusted_identity_and_unique_history(
     _assert_check_selection(snapshot, allowed, malformed=malformed)
 
 
+def test_earlier_sibling_failure_requires_a_consistent_interval() -> None:
+    snapshot = _association_snapshot([[_association(number=43)], [_association()]])
+    sibling = snapshot["checks"][0]
+    sibling.update(started_at="2026-07-27T09:00:00Z", completed_at="2026-07-27T09:05:00Z", conclusion="failure")
+    _assert_check_selection(snapshot, True)
+
+    # The earlier completion still sorts first in time, but the interval is invalid.
+    sibling["started_at"] = "2026-07-27T09:05:01Z"
+    _assert_check_selection(snapshot, False, malformed=True)
+
+
 @pytest.mark.parametrize("arrives", [True, False])
 def test_other_pull_check_alone_keeps_bounded_polling(tmp_path: Path, arrives: bool) -> None:
     module = load_module("koios_ci_wait_for_current_pull")

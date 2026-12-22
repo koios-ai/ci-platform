@@ -402,12 +402,21 @@ have no inline thread to resolve. A later comment on the
 same commit cannot clear them. Review the fix on a new commit, with fresh
 provider evidence. Unresolved inline threads still block across commits.
 
-Both readers bind native checks to one pull request, repository and head.
-Checks that belong only to other pull requests leave the current one pending
-until its own check arrives or the polling period expires. Unknown ownership
-or overlapping attempts block that revision. Correct the source of the
-ambiguous evidence and review a new revision. Retrying the same commit
-cannot repair its history.
+Both readers first validate all same-name checks on the commit. Every
+entry needs a unique ID and a valid time interval. A completion time can
+sort correctly even when it precedes the start of its own check. The
+readers reject that history even if the invalid entry currently identifies
+another pull request. A pull request association at read time cannot prove
+who owned a check throughout its lifetime. This rule can delay a valid
+review, but keeps the history validation independent of that association.
+
+Both readers then bind each check to one pull request, repository and head.
+A valid failure on another pull request cannot replace the current result.
+If only other pull requests have checks, the current one stays pending
+until its own check arrives or polling expires. Unknown ownership or
+overlapping attempts for the current pull request block that revision.
+Correct the source of the ambiguity and review a new revision. A retry
+cannot repair malformed history.
 
 The AI and final context publishers check for other open pull requests
 using the same head on `main`. Each check reads one complete response including
