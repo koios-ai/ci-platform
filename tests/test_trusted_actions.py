@@ -1729,6 +1729,53 @@ def _assert_publication_outcome(module: ModuleType, output: Path, phase: str, wr
         )
 
 
+class _PublicationAPI:
+    """Record the publisher's requests and move the fixture at the selected boundary."""
+
+    def __init__(self, phase: str, ai: bool, app: dict[str, Any]) -> None:
+        self.phase = phase
+        self.ai = ai
+        self.pull = _live_prt_pull()
+        self.run = _live_prt_run()
+        self.writes: list[str] = []
+        self.check: dict[str, Any] = {"id": 1234, "app": app}
+        self.stage = "initial"
+
+    def list_checks(self, *args: Any, **kwargs: Any) -> list[Any]:
+        self.stage = "before-write"
+        return []
+
+    def _read(self, path: str) -> Any:
+        if self.ai and path.startswith("/repos/koios-ai/example/pulls?"):
+            return _open_publication_pulls(self.pull, self.phase, self.stage)
+        if path.endswith("/pulls/42"):
+            if self.phase == "changed-pull" and self.stage == "after-write":
+                return {**self.pull, "base": {**self.pull["base"], "sha": SHA}}
+            return self.pull
+        if path.endswith("/actions/runs/456"):
+            return self.run
+        if path == "/repos/koios-ai/example/git/ref/heads/main":
+            return _publication_main(self.phase, self.stage)
+        if path.endswith("/check-runs/1234"):
+            self.stage = "readback"
+            return _publication_readback(self.check, self.phase, self.writes)
+        raise AssertionError(("GET", path))
+
+    def request(self, method: str, path: str, **kwargs: Any) -> Any:
+        assert kwargs["token"] == "redacted"
+        if method == "GET":
+            return self._read(path)
+        if (method, path) not in {
+            ("POST", "/repos/koios-ai/example/check-runs"),
+            ("PATCH", "/repos/koios-ai/example/check-runs/1234"),
+        }:
+            raise AssertionError((method, path))
+        self.stage = "after-write"
+        self.check.update(kwargs["payload"])
+        self.writes.append(self.check["conclusion"])
+        return self.check.copy()
+
+
 def _exercise_publication(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ai: bool, phase: str) -> None:
     module = load_module(
         "publish-ai-context/publish_ai_context.py" if ai else "publish-final-contexts/publish_final_contexts.py",
@@ -1737,17 +1784,16 @@ def _exercise_publication(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ai: b
     core = module.CORE if ai else module
     output = tmp_path / "github-output"
     _set_promoter_environment(monkeypatch, output)
-    pull = _live_prt_pull()
-    run = _live_prt_run()
+    api = _PublicationAPI(phase, ai, core.GITHUB_ACTIONS_APP)
     if ai:
-        pull["labels"].append({"name": "ai-review-ready"})
-        run.update(path=".github/workflows/coderabbit-final.yml", referenced_workflows=[])
+        api.pull["labels"].append({"name": "ai-review-ready"})
+        api.run.update(path=".github/workflows/coderabbit-final.yml", referenced_workflows=[])
         monkeypatch.setattr(module, "load_evidence", lambda **kwargs: (True, "d" * 64))
     for key, value in {
         "RUNTIME_JOB_ID": "publish-coderabbit" if ai else "publish-coverage",
         "RUNTIME_JOB_CHECK_RUN_ID": "789",
-        "RUNTIME_WORKFLOW_FILE_PATH": run["path"],
-        "RUNTIME_WORKFLOW_REF": f"koios-ai/example/{run['path']}@refs/heads/main",
+        "RUNTIME_WORKFLOW_FILE_PATH": api.run["path"],
+        "RUNTIME_WORKFLOW_REF": f"koios-ai/example/{api.run['path']}@refs/heads/main",
         "INPUT_EVALUATION_RESULT": "success",
         "INPUT_EVIDENCE_DIGEST": "d" * 64,
         "INPUT_GATE_PASSED": "true",
@@ -1756,46 +1802,10 @@ def _exercise_publication(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ai: b
     }.items():
         monkeypatch.setenv(key, value)
 
-    writes: list[str] = []
-    check: dict[str, Any] = {"id": 1234, "app": core.GITHUB_ACTIONS_APP}
-    stage = "initial"
-
-    def list_checks(*args: Any, **kwargs: Any) -> list[Any]:
-        nonlocal stage
-        stage = "before-write"
-        return []
-
-    def request(method: str, path: str, **kwargs: Any) -> Any:
-        nonlocal stage
-        assert kwargs["token"] == "redacted"
-        if method == "GET":
-            if ai and path.startswith("/repos/koios-ai/example/pulls?"):
-                return _open_publication_pulls(pull, phase, stage)
-            if path.endswith("/pulls/42"):
-                if phase == "changed-pull" and stage == "after-write":
-                    return {**pull, "base": {**pull["base"], "sha": SHA}}
-                return pull
-            if path.endswith("/actions/runs/456"):
-                return run
-            if path == "/repos/koios-ai/example/git/ref/heads/main":
-                return _publication_main(phase, stage)
-            if path.endswith("/check-runs/1234"):
-                stage = "readback"
-                return _publication_readback(check, phase, writes)
-        if (method, path) in {
-            ("POST", "/repos/koios-ai/example/check-runs"),
-            ("PATCH", "/repos/koios-ai/example/check-runs/1234"),
-        }:
-            stage = "after-write"
-            check.update(kwargs["payload"])
-            writes.append(check["conclusion"])
-            return check.copy()
-        raise AssertionError((method, path))
-
-    monkeypatch.setattr(core, "api_request", request)
-    monkeypatch.setattr(core, "paginated_workflow_runs", lambda *args, **kwargs: [run])
-    monkeypatch.setattr(core, "paginated_check_runs", list_checks)
-    _assert_publication_outcome(module, output, phase, writes)
+    monkeypatch.setattr(core, "api_request", api.request)
+    monkeypatch.setattr(core, "paginated_workflow_runs", lambda *args, **kwargs: [api.run])
+    monkeypatch.setattr(core, "paginated_check_runs", api.list_checks)
+    _assert_publication_outcome(module, output, phase, api.writes)
 
 
 def _main_ref(sha: str = BASE_SHA) -> dict[str, Any]:
