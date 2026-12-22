@@ -1374,7 +1374,9 @@ def test_distinct_later_success_does_not_clear_ambiguous_history(ambiguous: str)
 @pytest.mark.parametrize("ambiguity", ["missing", "wrong-app", "moved"])
 def test_check_recovery_requires_new_revision_evidence(ambiguity: str) -> None:
     original = _association_snapshot([[_association()], [_association()]])
-    first, retry = original["checks"]
+    assert len(original["checks"]) == 2
+    first = original["checks"][0]
+    retry = original["checks"][1]
     retry["started_at"] = "2026-07-27T10:21:00Z"
     if ambiguity == "missing":
         first["pull_requests"] = []
