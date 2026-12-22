@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import http.client
 import importlib.util
 import json
 import os
@@ -527,38 +528,14 @@ def main() -> None:
         repository=repository,
         token=token,
     )
-    check_id = CORE._upsert_check(repository, payload, workflow_sha=runtime["workflow_sha"], token=token)
-    try:
-        pull = _fetch_pull(
-            repository,
-            number,
-            head_sha,
-            token=token,
-            required_label=label,
-        )
-        CORE.assert_newest_prt_attempt(
-            run,
-            pull=pull,
-            workflow_sha=runtime["workflow_sha"],
-            repository=repository,
-            token=token,
-        )
-    except (ValueError, RuntimeError):
-        CORE._cancel_written_check(
-            repository,
-            check_id,
-            payload,
-            token=token,
-        )
-        raise
-    readback = CORE.api_request(
-        "GET",
-        f"/repos/{repository}/check-runs/{check_id}",
-        token=token,
+
+    def check_scope() -> None:
+        if conclusion == "success":
+            CORE.assert_unique_open_head(repository, int(runtime["repository_id"]), number, head_sha, token=token)
+
+    check_id = CORE._upsert_check(
+        repository, payload, workflow_sha=runtime["workflow_sha"], token=token, before_write=check_scope
     )
-    if not isinstance(readback, Mapping):
-        raise RuntimeError("GitHub returned malformed AI check readback")
-    CORE.validate_written_check(readback, payload)
     try:
         pull = _fetch_pull(
             repository,
@@ -574,13 +551,32 @@ def main() -> None:
             repository=repository,
             token=token,
         )
-    except (ValueError, RuntimeError):
-        CORE._cancel_written_check(
-            repository,
-            check_id,
-            payload,
+        check_scope()
+        readback = CORE.api_request(
+            "GET",
+            f"/repos/{repository}/check-runs/{check_id}",
             token=token,
         )
+        if not isinstance(readback, Mapping) or readback.get("id") != check_id:
+            raise RuntimeError("GitHub returned malformed AI check readback")
+        CORE.validate_written_check(readback, payload)
+        pull = _fetch_pull(
+            repository,
+            number,
+            head_sha,
+            token=token,
+            required_label=label,
+        )
+        CORE.assert_newest_prt_attempt(
+            run,
+            pull=pull,
+            workflow_sha=runtime["workflow_sha"],
+            repository=repository,
+            token=token,
+        )
+        check_scope()
+    except (ValueError, RuntimeError, OSError, http.client.HTTPException):
+        CORE._cancel_written_check(repository, check_id, payload, token=token)
         raise
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         output.write("published=true\n")

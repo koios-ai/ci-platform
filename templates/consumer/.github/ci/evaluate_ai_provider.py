@@ -322,10 +322,14 @@ def review_threads(
 
 
 def _timestamp(value: Any) -> dt.datetime | None:
-    if not isinstance(value, str):
+    if not isinstance(value, str) or not value or len(value) > 64:
         return None
+    # datetime.fromisoformat accepts any separator, including a stray Z.
+    if not re.fullmatch(r"[0-9-]{10}T[0-9:]{8}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})", value):
+        return None
+    normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
     try:
-        parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = dt.datetime.fromisoformat(normalized)
     except ValueError:
         return None
     return parsed if parsed.tzinfo else None
@@ -407,10 +411,10 @@ def failure_markers(*texts: Any) -> list[str]:
     return sorted({marker for marker in FAILURE_MARKERS if marker in combined})
 
 
-def _latest_unique(
+def _ordered_provider_items(
     rows: Sequence[Mapping[str, Any]],
     timestamp_field: str,
-) -> tuple[Mapping[str, Any] | None, bool]:
+) -> list[Mapping[str, Any]] | None:
     identities: set[int] = set()
     ordered: list[tuple[dt.datetime, int, Mapping[str, Any]]] = []
     for row in rows:
@@ -423,11 +427,19 @@ def _latest_unique(
             or row_id in identities
             or timestamp is None
         ):
-            return None, True
+            return None
         identities.add(row_id)
         ordered.append((timestamp, row_id, row))
-    ordered.sort(key=lambda item: (item[0], item[1]))
-    return (ordered[-1][2] if ordered else None), False
+    ordered.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [entry[2] for entry in ordered]
+
+
+def _latest_unique(
+    rows: Sequence[Mapping[str, Any]],
+    timestamp_field: str,
+) -> tuple[Mapping[str, Any] | None, bool]:
+    ordered = _ordered_provider_items(rows, timestamp_field)
+    return (ordered[0] if ordered else None), ordered is None
 
 
 def _text_digest(value: Any) -> str:
@@ -462,9 +474,173 @@ def _app(value: Mapping[str, Any]) -> Mapping[str, Any]:
     return app if isinstance(app, Mapping) else {}
 
 
+def _same_positive_id(observed: Any, expected: int) -> bool:
+    """JSON booleans and numeric strings are not repository or pull request IDs."""
+    return type(observed) is int and type(expected) is int and expected > 0 and observed == expected
+
+
+def _check_branch_in_repository(branch: Any, repository_id: int, *, head_sha: str | None = None) -> bool:
+    if not isinstance(branch, Mapping):
+        return False
+    if head_sha is not None and branch.get("sha") != head_sha:
+        return False
+    repo = branch.get("repo")
+    return isinstance(repo, Mapping) and _same_positive_id(repo.get("id"), repository_id)
+
+
+def _check_pull_request_number(
+    check: Mapping[str, Any], identity: ProviderIdentity, *, repository_id: int, head_sha: str
+) -> int | None:
+    """Only a fully authenticated, single association identifies a separate PR."""
+    if not isinstance(head_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+        return None
+    if check.get("head_sha") != head_sha or not _provider_app_matches(check.get("app"), identity):
+        return None
+    refs = check.get("pull_requests")
+    if not isinstance(refs, list) or len(refs) != 1 or not isinstance(refs[0], Mapping):
+        return None
+    ref = refs[0]
+    number = ref.get("number")
+    if type(number) is not int or number < 1:
+        return None
+    if not _check_branch_in_repository(ref.get("base"), repository_id):
+        return None
+    if not _check_branch_in_repository(ref.get("head"), repository_id, head_sha=head_sha):
+        return None
+    return number
+
+
+def _completed_before(earlier: Mapping[str, Any], later: Mapping[str, Any]) -> bool:
+    completed = _timestamp(earlier.get("completed_at"))
+    started = _timestamp(later.get("started_at"))
+    return completed is not None and started is not None and completed < started
+
+
+def _select_pull_request_check(
+    ordered: list[Mapping[str, Any]], identity: ProviderIdentity, *, number: int, repository_id: int, head_sha: str
+) -> tuple[Mapping[str, Any] | None, bool]:
+    """Return the newest current check and whether the history is invalid."""
+    newest = previous = None
+    for check in ordered:
+        owner = _check_pull_request_number(check, identity, repository_id=repository_id, head_sha=head_sha)
+        if owner is None:
+            return None, True
+        if not _same_positive_id(owner, number):
+            continue
+        if previous is not None and not _completed_before(check, previous):
+            return None, True
+        if newest is None:
+            newest = check
+        previous = check
+    # Authenticated checks for other pull requests leave this one pending.
+    return newest, False
+
+
+def _latest_delivery(comments: list[Mapping[str, Any]], identity: ProviderIdentity) -> tuple[Mapping[str, Any], bool]:
+    rows = [
+        {**comment, "ordering_at": comment.get("updated_at") or comment.get("created_at")}
+        for comment in comments
+        if _login(comment) == identity["delivery_login"]
+    ]
+    latest, invalid = _latest_unique(rows, "ordering_at")
+    return latest or {}, invalid
+
+
+def _check_interval_valid(check: Mapping[str, Any]) -> bool:
+    started = _timestamp(check.get("started_at"))
+    if started is None:
+        return False
+    if check.get("status") == "completed":
+        completed = _timestamp(check.get("completed_at"))
+        return completed is not None and completed >= started
+    return (
+        check.get("status") in ("queued", "pending", "waiting", "requested", "in_progress")
+        and check.get("completed_at") is None
+        and check.get("conclusion") is None
+    )
+
+
+def _latest_native_check(
+    checks: list[Mapping[str, Any]], identity: ProviderIdentity, *, number: int, repository_id: int, head_sha: str
+) -> tuple[Mapping[str, Any], bool]:
+    name = identity["check_name"]
+    rows = [
+        {**check, "ordering_at": check.get("completed_at") or check.get("started_at")}
+        for check in checks
+        if name is not None and check.get("name") == name
+    ]
+    if any(not _check_interval_valid(row) for row in rows):
+        return {}, True
+    ordered = _ordered_provider_items(rows, "ordering_at")
+    if ordered is None:
+        return {}, True
+    latest, invalid = _select_pull_request_check(
+        ordered, identity, number=number, repository_id=repository_id, head_sha=head_sha
+    )
+    return latest or {}, invalid
+
+
+def _valid_check_output(output: Any) -> bool:
+    if not isinstance(output, Mapping):
+        return False
+    return all(
+        field in output and (output[field] is None or isinstance(output[field], str))
+        for field in ("title", "summary", "text")
+    )
+
+
+def _provider_app_matches(app: Any, identity: ProviderIdentity) -> bool:
+    return (
+        isinstance(app, Mapping)
+        and _same_positive_id(app.get("id"), identity["delivery_app_id"])
+        and app.get("slug") == identity["delivery_app_slug"]
+    )
+
+
+def _current_review(latest: Mapping[str, Any], reviews: list[Mapping[str, Any]], provider: str, head_sha: str) -> bool:
+    body = latest.get("body")
+    if not isinstance(body, str) or len(body) > 200_000 or not body.strip():
+        return False
+    if latest.get("commit_id") != head_sha or latest.get("state") not in ("APPROVED", "COMMENTED"):
+        return False
+    if provider == "codex":
+        return body.strip() == "PASS"
+    return all(_clear_body_review(row, head_sha) for row in reviews)
+
+
+def _current_delivery(delivery: Mapping[str, Any], review: Mapping[str, Any], identity: ProviderIdentity) -> bool:
+    review_time = _timestamp(review.get("submitted_at"))
+    delivery_time = _timestamp(delivery.get("ordering_at"))
+    body = delivery.get("body")
+    return (
+        _provider_app_matches(_app(delivery), identity)
+        and isinstance(body, str)
+        and len(body) <= 200_000
+        and review_time is not None
+        and delivery_time is not None
+        and delivery_time >= review_time
+    )
+
+
+def _current_native_check(
+    check: Mapping[str, Any], identity: ProviderIdentity, *, number: int, repository_id: int, head_sha: str
+) -> bool:
+    if identity["check_name"] is None:
+        return True
+    return (
+        _same_positive_id(
+            _check_pull_request_number(check, identity, repository_id=repository_id, head_sha=head_sha), number
+        )
+        and check.get("status") == "completed"
+        and check.get("conclusion") == "success"
+    )
+
+
 def evaluate_provider(
     provider: str,
     *,
+    number: int,
+    repository_id: int,
     head_sha: str,
     reviews: list[Mapping[str, Any]],
     issue_comments: list[Mapping[str, Any]],
@@ -476,87 +652,34 @@ def evaluate_provider(
     identity = PROVIDERS[provider]
     login = str(identity["review_login"])
     bot_reviews = [review for review in reviews if _login(review) == login]
-    deliveries = [
-        comment for comment in [*issue_comments, *review_comments] if _login(comment) == identity["delivery_login"]
-    ]
-    normalized_deliveries = [
-        {**comment, "ordering_at": comment.get("updated_at") or comment.get("created_at")} for comment in deliveries
-    ]
-    check_name = identity["check_name"]
-    native = [check for check in checks if check_name is not None and check.get("name") == check_name]
-    normalized_checks = [
-        {**check, "ordering_at": check.get("completed_at") or check.get("started_at")} for check in native
-    ]
     latest, review_invalid = _latest_unique(bot_reviews, "submitted_at")
-    delivery, delivery_invalid = _latest_unique(normalized_deliveries, "ordering_at")
-    native_latest, check_invalid = _latest_unique(normalized_checks, "ordering_at")
+    delivery, delivery_invalid = _latest_delivery([*issue_comments, *review_comments], identity)
+    native_latest, check_invalid = _latest_native_check(
+        checks, identity, number=number, repository_id=repository_id, head_sha=head_sha
+    )
     latest = latest or {}
-    delivery = delivery or {}
-    native_latest = native_latest or {}
-    malformed = review_invalid or delivery_invalid or check_invalid
     output = native_latest.get("output")
-    if native_latest and (
-        not isinstance(output, Mapping)
-        or not {"title", "summary", "text"} <= set(output)
-        or any(
-            output.get(field) is not None and not isinstance(output.get(field), str)
-            for field in ("title", "summary", "text")
-        )
-    ):
-        malformed = True
+    malformed = any(
+        (review_invalid, delivery_invalid, check_invalid, bool(native_latest) and not _valid_check_output(output))
+    )
+    text = output if isinstance(output, Mapping) else {}
     markers = failure_markers(
-        latest.get("body"),
-        delivery.get("body"),
-        *(output.get(field) if isinstance(output, Mapping) else "" for field in ("title", "summary", "text")),
+        latest.get("body"), delivery.get("body"), text.get("title"), text.get("summary"), text.get("text")
     )
     unresolved = _provider_unresolved_threads(threads, login)
-    review_time = _timestamp(latest.get("submitted_at"))
-    delivery_time = _timestamp(delivery.get("ordering_at"))
-    review_body = latest.get("body")
-    delivery_body = delivery.get("body")
-    app = _app(delivery)
-    review_valid = (
-        bool(latest)
-        and latest.get("commit_id") == head_sha
-        and latest.get("state") in {"APPROVED", "COMMENTED"}
-        and isinstance(review_body, str)
-        and len(review_body) <= 200_000
-        and (
-            provider != "coderabbit"
-            or (bool(review_body.strip()) and all(_clear_body_review(row, head_sha) for row in bot_reviews))
-        )
-    )
-    delivery_valid = (
-        bool(delivery)
-        and app.get("id") == identity["delivery_app_id"]
-        and app.get("slug") == identity["delivery_app_slug"]
-        and isinstance(delivery_body, str)
-        and len(delivery_body) <= 200_000
-        and review_time is not None
-        and delivery_time is not None
-        and delivery_time >= review_time
-    )
-    check_app = native_latest.get("app") if isinstance(native_latest, Mapping) else None
-    check_valid = check_name is None or (
-        bool(native_latest)
-        and native_latest.get("head_sha") == head_sha
-        and native_latest.get("status") == "completed"
-        and native_latest.get("conclusion") == "success"
-        and isinstance(check_app, Mapping)
-        and check_app.get("id") == identity["delivery_app_id"]
-        and check_app.get("slug") == identity["delivery_app_slug"]
-    )
     canary_valid = provider != "codex" or codex_hosted_canary_verified
-    explicit_result_valid = provider != "codex" or (isinstance(review_body, str) and review_body.strip() == "PASS")
-    passed = bool(
-        not malformed
-        and review_valid
-        and delivery_valid
-        and check_valid
-        and canary_valid
-        and explicit_result_valid
-        and unresolved == 0
-        and not markers
+    passed = all(
+        (
+            not malformed,
+            _current_review(latest, bot_reviews, provider, head_sha),
+            _current_delivery(delivery, latest, identity),
+            _current_native_check(
+                native_latest, identity, number=number, repository_id=repository_id, head_sha=head_sha
+            ),
+            canary_valid,
+            unresolved == 0,
+            not markers,
+        )
     )
     reason = "pass" if passed else "provider-evidence-malformed" if malformed else "provider-evidence-incomplete"
     details = {
@@ -566,7 +689,7 @@ def evaluate_provider(
         "delivery_app_slug": identity["delivery_app_slug"],
         "check_name": identity["check_name"],
         "provider_mode": identity["provider_mode"],
-        "hosted_canary_verified": provider != "codex" or codex_hosted_canary_verified,
+        "hosted_canary_verified": canary_valid,
         "review_id": int(latest.get("id", 0)),
         "review_commit_id": str(latest.get("commit_id", "")),
         "review_state": str(latest.get("state", "")),
@@ -612,6 +735,8 @@ def evidence_document(
     if provider in PROVIDERS:
         passed, details, reason = evaluate_provider(
             provider,
+            number=number,
+            repository_id=repository_id,
             head_sha=head_sha,
             reviews=list(snapshot["reviews"]),
             issue_comments=list(snapshot["issue_comments"]),
@@ -623,6 +748,8 @@ def evidence_document(
     else:
         rabbit_passed, rabbit_details, _ = evaluate_provider(
             "coderabbit",
+            number=number,
+            repository_id=repository_id,
             head_sha=head_sha,
             reviews=list(snapshot["reviews"]),
             issue_comments=list(snapshot["issue_comments"]),
@@ -632,6 +759,8 @@ def evidence_document(
         )
         codex_passed, codex_details, _ = evaluate_provider(
             "codex",
+            number=number,
+            repository_id=repository_id,
             head_sha=head_sha,
             reviews=list(snapshot["reviews"]),
             issue_comments=list(snapshot["issue_comments"]),

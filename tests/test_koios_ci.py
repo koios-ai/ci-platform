@@ -93,6 +93,13 @@ def provider_snapshot(
                     "id": 30 + offset,
                     "name": "CodeRabbit",
                     "head_sha": head_sha,
+                    "pull_requests": [
+                        {
+                            "number": 42,
+                            "base": {"repo": {"id": 123}},
+                            "head": {"repo": {"id": 123}, "sha": head_sha},
+                        }
+                    ],
                     "status": "completed",
                     "conclusion": "success",
                     "app": {"id": app_id, "slug": app_slug},
@@ -1170,9 +1177,13 @@ def test_coderabbit_formal_findings_in_both_evaluators(
     snapshot["reviews"].append(
         dict(first, id=52, user={"login": "other"}, body="### Architecture review (1)\n> ### Outside the diff (1)")
     )
-    statuses, blockers, pending = platform._evaluate_provider_snapshot(snapshot, HEAD, platform.DEFAULT_PROVIDERS)
+    statuses, blockers, pending = platform._evaluate_provider_snapshot(
+        snapshot, HEAD, platform.DEFAULT_PROVIDERS, number=42, repository_id=123
+    )
     passed, _, _ = consumer.evaluate_provider(
         "coderabbit",
+        number=42,
+        repository_id=123,
         head_sha=HEAD,
         reviews=snapshot["reviews"],
         issue_comments=snapshot["issue_comments"],
@@ -1185,6 +1196,289 @@ def test_coderabbit_formal_findings_in_both_evaluators(
     assert not pending
     if not expected:
         assert [code for code, _ in blockers] == ["coderabbit-evidence-invalid"]
+
+
+def _association(
+    *, number: int | str = 42, head_sha: str = HEAD, base_id: int = 123, head_id: int | None = 123
+) -> dict[str, Any]:
+    return {
+        "number": number,
+        "base": {"repo": {"id": base_id}},
+        "head": {"repo": None if head_id is None else {"id": head_id}, "sha": head_sha},
+    }
+
+
+def _association_snapshot(attempts: list[list[Any] | None]) -> dict[str, Any]:
+    snapshot = provider_snapshot()
+    check = snapshot["checks"][0]
+    if attempts[0] is None:
+        del check["pull_requests"]
+    else:
+        check["pull_requests"] = attempts[0]
+    if len(attempts) == 2:
+        snapshot["checks"].append(
+            dict(copy.deepcopy(check), id=99, completed_at="2026-07-27T10:30:00Z", pull_requests=attempts[1])
+        )
+    return snapshot
+
+
+@pytest.mark.parametrize(
+    ("attempts", "allowed"),
+    [
+        pytest.param([[_association()]], True, id="current"),
+        pytest.param([None], False, id="missing"),
+        pytest.param([[]], False, id="empty"),
+        pytest.param([[_association(number=43)]], False, id="wrong-pr"),
+        pytest.param([[_association(), _association(number=43)]], False, id="two-prs"),
+        pytest.param([[_association(), _association()]], False, id="repeated"),
+        pytest.param([[_association(head_sha=NEW_HEAD)]], False, id="head-moved"),
+        pytest.param([[_association(base_id=124)]], False, id="another-base-repository"),
+        pytest.param([[_association(head_id=124)]], False, id="another-head-repository"),
+        pytest.param([[_association(head_id=None)]], False, id="no-head-repository"),
+        pytest.param([[_association(number="42")]], False, id="non-numeric"),
+        pytest.param([[None]], False, id="malformed"),
+        pytest.param([[_association()], []], False, id="later-unbound"),
+        pytest.param([[], [_association()]], False, id="earlier-unbound"),
+        pytest.param([[_association()], [_association(number=43)]], True, id="later-separate-pr"),
+        pytest.param([[_association(number=43)], [_association()]], True, id="earlier-separate-pr"),
+        pytest.param([[_association()], [_association(number=0)]], False, id="invalid-other-number"),
+        pytest.param([[_association()], [_association(number=True)]], False, id="boolean-other-number"),
+        pytest.param([[_association()], [_association(number=43, head_id=124)]], False, id="other-head-repo"),
+        pytest.param([[_association()], [_association(number=43, base_id=124)]], False, id="other-base-repo"),
+        pytest.param([[_association()], [_association(number=43, head_sha=NEW_HEAD)]], False, id="other-head-sha"),
+        pytest.param([[_association()], [_association(number=43), _association()]], False, id="mixed-ownership"),
+    ],
+)
+def test_native_check_requires_one_current_pull_request(attempts: list[list[Any] | None], allowed: bool) -> None:
+    """The controller and consumer must agree on the live check association."""
+    snapshot = _association_snapshot(attempts)
+    _assert_check_selection(snapshot, allowed, waiting=attempts == [[_association(number=43)]])
+
+
+def _assert_check_selection(
+    snapshot: dict[str, Any], allowed: bool, *, head_sha: str = HEAD, malformed: bool = False, waiting: bool = False
+) -> None:
+    platform = load_module("koios_ci_association")
+    path = ROOT / "templates/consumer/.github/ci/evaluate_ai_provider.py"
+    spec = importlib.util.spec_from_file_location("consumer_association", path)
+    assert spec and spec.loader
+    consumer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(consumer)
+    statuses, blockers, pending = platform._evaluate_provider_snapshot(
+        snapshot, head_sha, platform.DEFAULT_PROVIDERS, number=42, repository_id=123
+    )
+    passed, details, _ = consumer.evaluate_provider(
+        "coderabbit",
+        number=42,
+        repository_id=123,
+        head_sha=head_sha,
+        reviews=snapshot["reviews"],
+        issue_comments=snapshot["issue_comments"],
+        review_comments=snapshot["review_comments"],
+        checks=snapshot["checks"],
+        threads=[],
+    )
+    assert (statuses["coderabbit"] == "passed", passed) == (allowed, allowed)
+    assert statuses["codex"] == "passed"
+    assert pending is waiting
+    if waiting:
+        assert not allowed and not malformed
+        assert statuses["coderabbit"] == "pending" and details["native_check_id"] == 0
+        assert [code for code, _ in blockers] == ["coderabbit-evidence-pending"]
+        return
+    expected = "provider-evidence-malformed" if malformed else "coderabbit-evidence-invalid"
+    assert [code for code, _ in blockers] == ([] if allowed else [expected])
+    if allowed:
+        current = [item for item in snapshot["checks"] if item["pull_requests"][0]["number"] == 42]
+        assert details["native_check_id"] == current[-1]["id"]
+
+
+@pytest.mark.parametrize(
+    ("updates", "allowed", "malformed"),
+    [
+        ({"conclusion": "failure"}, True, False),
+        ({"app": {"id": 347564, "slug": "other"}}, False, False),
+        ({"app": {"id": 347564.0, "slug": "coderabbitai"}}, False, False),
+        ({"head_sha": NEW_HEAD}, False, False),
+        ({"id": 31}, False, True),
+        ({"completed_at": "bad-time"}, False, True),
+    ],
+)
+def test_separate_check_still_requires_trusted_identity_and_unique_history(
+    updates: dict[str, Any], allowed: bool, malformed: bool
+) -> None:
+    snapshot = _association_snapshot([[_association()], [_association(number=43)]])
+    snapshot["checks"][1].update(updates)
+    _assert_check_selection(snapshot, allowed, malformed=malformed)
+
+
+def test_earlier_sibling_failure_requires_a_consistent_interval() -> None:
+    snapshot = _association_snapshot([[_association(number=43)], [_association()]])
+    sibling = snapshot["checks"][0]
+    sibling.update(started_at="2026-07-27T09:00:00Z", completed_at="2026-07-27T09:05:00Z", conclusion="failure")
+    _assert_check_selection(snapshot, True)
+
+    # The earlier completion still sorts first in time, but the interval is invalid.
+    sibling["started_at"] = "2026-07-27T09:05:01Z"
+    _assert_check_selection(snapshot, False, malformed=True)
+
+
+@pytest.mark.parametrize("arrives", [True, False])
+def test_other_pull_check_alone_keeps_bounded_polling(tmp_path: Path, arrives: bool) -> None:
+    module = load_module("koios_ci_wait_for_current_pull")
+    snapshot = _association_snapshot([[_association(number=43)]])
+    snapshot["checks"][0]["conclusion"] = "failure"
+    _assert_check_selection(snapshot, False, waiting=True)
+    api = FakeAPI(snapshot=snapshot)
+    finalizer = make_finalizer(module, tmp_path, api)
+    clock = [0.0]
+
+    def advance(seconds: float) -> None:
+        clock[0] += seconds
+        assert api.live_labels == {"ci-final", "ai-review-ready"}
+        if arrives:
+            api.snapshot = _association_snapshot([[_association(number=43)], [_association()]])
+            api.snapshot["checks"][0]["conclusion"] = "failure"
+
+    finalizer._sleep = advance
+    finalizer._monotonic = lambda: clock[0]
+    result = finalizer.finalize(REPOSITORY, 42, timeout_seconds=2, poll_seconds=1)
+    assert result["complete"] is arrives
+    assert api.provider_reads == (2 if arrives else 3)
+    assert len(api.labels) == 1
+    if arrives:
+        assert not result["blockers"] and not api.removed_labels
+    else:
+        assert blocker_codes(result) == {"provider-timeout"}
+        assert not api.live_labels
+
+
+@pytest.mark.parametrize("ambiguous", ["overlap", "unknown", "wrong-app", "none"])
+def test_distinct_later_success_does_not_clear_ambiguous_history(ambiguous: str) -> None:
+    snapshot = _association_snapshot([[_association()], [_association()]])
+    assert len(snapshot["checks"]) == 2
+    first = snapshot["checks"][0]
+    second = snapshot["checks"][1]
+    second["started_at"] = "2026-07-27T10:21:00Z"
+    newest = dict(copy.deepcopy(second), id=103, started_at="2026-07-27T10:31:00Z", completed_at="2026-07-27T10:40:00Z")
+    snapshot["checks"].append(newest)
+    if ambiguous == "overlap":
+        second["started_at"] = "2026-07-27T10:18:00Z"
+    elif ambiguous == "unknown":
+        first["pull_requests"] = []
+    elif ambiguous == "wrong-app":
+        first["app"]["id"] = 1
+    _assert_check_selection(snapshot, ambiguous == "none")
+
+
+@pytest.mark.parametrize("ambiguity", ["missing", "wrong-app", "moved"])
+def test_check_recovery_requires_new_revision_evidence(ambiguity: str) -> None:
+    original = _association_snapshot([[_association()], [_association()]])
+    assert len(original["checks"]) == 2
+    first = original["checks"][0]
+    retry = original["checks"][1]
+    retry["started_at"] = "2026-07-27T10:21:00Z"
+    if ambiguity == "missing":
+        first["pull_requests"] = []
+    elif ambiguity == "wrong-app":
+        first["app"]["id"] = 1
+    else:
+        first["pull_requests"] = [_association(head_sha=NEW_HEAD)]
+    _assert_check_selection(original, False)
+
+    # A branch association can move to the new head while the check stays on the old commit.
+    fresh = provider_snapshot(head_sha=NEW_HEAD)
+    for group, field in (
+        ("reviews", "submitted_at"),
+        ("issue_comments", "updated_at"),
+        ("review_comments", "updated_at"),
+    ):
+        for row in fresh[group]:
+            row["id"] += 100
+            row[field] = row[field].replace("T10:", "T11:")
+    fresh_check = fresh["checks"][0]
+    fresh_check.update(id=131, started_at="2026-07-27T11:00:00Z", completed_at="2026-07-27T11:20:00Z")
+    moved = dict(fresh_check, head_sha=HEAD)
+    fresh["checks"] = [moved]
+    _assert_check_selection(fresh, False, head_sha=NEW_HEAD)
+    fresh["checks"] = [fresh_check]
+    _assert_check_selection(fresh, True, head_sha=NEW_HEAD)
+
+
+def test_separate_check_cannot_replace_the_latest_current_failure() -> None:
+    snapshot = _association_snapshot([[_association()], [_association()]])
+    current = snapshot["checks"][1]
+    current["started_at"] = "2026-07-27T10:21:00Z"
+    later = dict(
+        copy.deepcopy(current),
+        id=101,
+        started_at="2026-07-27T10:31:00Z",
+        completed_at="2026-07-27T10:40:00Z",
+        pull_requests=[_association(number=43)],
+    )
+    snapshot["checks"].insert(0, later)
+    # First prove the distinct attempts are valid and select the current PR.
+    _assert_check_selection(snapshot, True)
+    current["conclusion"] = "failure"
+    _assert_check_selection(snapshot, False)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("completed_at", None),
+        ("completed_at", "2026-07-27T09:59:59Z"),
+        ("started_at", "unparseable"),
+        ("started_at", "2026-07-27T10:00:00"),
+        ("completed_at", "2026-07-27Z10:20:00Z"),
+        ("completed_at", "2026-07-27 10:20:00Z"),
+        ("status", []),
+    ],
+)
+def test_both_readers_require_a_valid_check_interval(field: str, value: Any) -> None:
+    snapshot = provider_snapshot()
+    snapshot["checks"][0][field] = value
+    _assert_check_selection(snapshot, False, malformed=True)
+
+
+@pytest.mark.parametrize(
+    ("state", "conclusion", "end"),
+    [
+        ("in_progress", None, None),
+        ("completed", "failure", "2026-07-27T10:14:00Z"),
+        ("completed", "success", "2026-07-27T10:30:00Z"),
+    ],
+)
+def test_late_completion_cannot_mask_an_overlapping_retry(state: str, conclusion: str | None, end: str | None) -> None:
+    snapshot = _association_snapshot([[_association()], [_association()]])
+    snapshot["checks"][1].update(
+        started_at="2026-07-27T10:11:00Z", status=state, conclusion=conclusion, completed_at=end
+    )
+    _assert_check_selection(snapshot, False)
+
+
+@pytest.mark.parametrize(("start", "allowed"), [("2026-07-27T10:20:00Z", False), ("2026-07-27T10:21:00Z", True)])
+def test_later_success_requires_a_distinct_attempt(start: str, allowed: bool) -> None:
+    snapshot = _association_snapshot([[_association()], [_association()]])
+    snapshot["checks"][0]["conclusion"] = "failure"
+    snapshot["checks"][1]["started_at"] = start
+    _assert_check_selection(snapshot, allowed)
+
+
+def test_newest_attempt_follows_completion_time_instead_of_check_id() -> None:
+    snapshot = _association_snapshot([[_association()], [_association()]])
+    newest = snapshot["checks"][1]
+    newest.update(id=29, started_at="2026-07-27T10:21:00Z")
+    _assert_check_selection(snapshot, True)
+    newest["conclusion"] = "failure"
+    _assert_check_selection(snapshot, False)
+
+
+@pytest.mark.parametrize("state", [[], {}])
+def test_both_readers_reject_non_scalar_review_states(state: Any) -> None:
+    snapshot = provider_snapshot()
+    snapshot["reviews"][0]["state"] = state
+    _assert_check_selection(snapshot, False)
 
 
 def test_newer_stale_provider_review_never_mints_pass(tmp_path: Path) -> None:

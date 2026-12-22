@@ -275,6 +275,48 @@ def _contains_forbidden_publication_text(value: str) -> bool:
     return any(bytes.fromhex(encoded) in lowered for encoded in PUBLICATION_FORBIDDEN_TEXT_HEX)
 
 
+def _require_merge_identity(blockers: object) -> None:
+    """Keep merge-time enforcement in the release requirements until audited."""
+    expected = {
+        "id": "same-head-latest-attempt-enforcement",
+        "requirement": (
+            "A source-bound ruleset workflow or dedicated external publisher App must prove that newer "
+            "cancelled or zero-job startup_failure attempts and close-to-reopen or draft-to-ready transitions "
+            "invalidate older successful manual contexts on the same SHA. "
+            "Before activation, independent enforcement at merge must bind the repository, pull request, "
+            "current lifecycle, base and head revisions and latest attempt. "
+            "A named commit context alone cannot authorize a merge, even from a trusted source."
+        ),
+    }
+    if not isinstance(blockers, list):
+        raise ValueError("merge-time identity requirement missing")
+    matching = [item for item in blockers if isinstance(item, dict) and item.get("id") == expected["id"]]
+    if matching != [expected]:
+        raise ValueError("merge-time identity requirement missing, changed or duplicated")
+
+
+def _require_provider_recovery(blockers: object) -> None:
+    """Require independent hosted proof before relying on review recovery."""
+    expected = {
+        "id": "provider-native-evidence-canaries",
+        "requirement": (
+            "CodeRabbit must prove exact-head review, App delivery, successful App check, and complete "
+            "resolved-thread behavior; Codex remains disabled until a hosted canary proves its exact "
+            "native review and App delivery shapes, and then only an exact current native review body "
+            "of PASS followed by App delivery can pass. Synthetic PASS envelopes are forbidden. Before "
+            "activation, retain authenticated hosted evidence that ambiguous CodeRabbit ownership "
+            "blocks same-commit retries and that recovery requires a corrected source and fresh "
+            "review, delivery and check on a new head. A changed pull request association cannot "
+            "transfer an older check to the new head."
+        ),
+    }
+    if not isinstance(blockers, list):
+        raise ValueError("provider recovery requirement missing")
+    matching = [item for item in blockers if isinstance(item, dict) and item.get("id") == expected["id"]]
+    if matching != [expected]:
+        raise ValueError("provider recovery requirement missing, changed or duplicated")
+
+
 def validate_publication_boundary(root: Path) -> None:
     """Validate the sanitized, canary-only public pre-release boundary."""
     manifest_path = root / PUBLIC_PRERELEASE_MANIFEST
@@ -338,6 +380,8 @@ def validate_publication_boundary(root: Path) -> None:
     ):
         raise ValueError("public pre-release publication is not separated from cutover authority")
     blockers = rollout.get("blocking_requirements")
+    _require_merge_identity(blockers)
+    _require_provider_recovery(blockers)
     blocker_ids = (
         {item.get("id") for item in blockers if isinstance(item, dict)} if isinstance(blockers, list) else set()
     )

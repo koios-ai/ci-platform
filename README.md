@@ -402,6 +402,52 @@ have no inline thread to resolve. A later comment on the
 same commit cannot clear them. Review the fix on a new commit, with fresh
 provider evidence. Unresolved inline threads still block across commits.
 
+Both readers first validate all same-name checks on the commit. Every
+entry needs a unique ID and a valid time interval. A completion time can
+sort correctly even when it precedes the start of its own check. The
+readers reject that history even if the invalid entry currently identifies
+another pull request. A pull request association at read time cannot prove
+who owned a check throughout its lifetime. This rule can delay a valid
+review, but keeps the history validation independent of that association.
+
+Both readers then bind each check to one pull request, repository and head.
+A valid failure on another pull request cannot replace the current result.
+If only other pull requests have checks, the current one stays pending
+until its own check arrives or polling expires. Unknown ownership or
+overlapping attempts for the current pull request block that revision.
+Correct the source of the ambiguity and review a new revision. A retry
+cannot repair malformed history.
+
+**Recovering a review with ambiguous ownership**
+
+A new success on the same commit cannot repair an earlier check whose
+owner is unknown. A pull request link can follow the branch to its new
+head while the check still describes the earlier commit.
+
+1. Pause promotion. Record the check IDs, App identities, check revisions
+   and pull request associations from the complete history before merging.
+   Keep the evidence private. A missing association after the pull request
+   closes cannot reconstruct what was verified earlier.
+2. Identify and correct the cause, such as a second writer using the same
+   check name. If the cause is unresolved, keep the hold. Do not retry
+   the same commit, reassign old results or remove review threads.
+3. On the next reviewed change, require a new provider review, delivery and
+   check for the new head. Verify their order, repository identities and
+   pull request. Confirm the full thread history remains resolved.
+
+Before activation, demonstrate both the refusal and the recovery on a
+hosted pull request. Preserve the two revisions and their separate evidence.
+An offline fixture can check reader behavior but cannot prove provider delivery.
+
+The AI and final context publishers check for other open pull requests
+using the same head on `main`. Each check reads one complete response including
+drafts. At 100 or more open pull requests targeting that branch, or if the
+response indicates pagination or a partial result, publication of success
+stops. Both publishers repeat the check after writing and after readback.
+A later change can invalidate this observation. A trusted
+merge decision must still bind the pull request, its current lifecycle and
+the revision being admitted. A named commit check alone cannot do this.
+
 Codex has no assumed native check and remains disabled unless a protected
 hosted-canary flag proves the exact native review/App-delivery shapes. Even
 with that flag, only a current-head native Codex review whose complete trimmed
@@ -668,7 +714,12 @@ read back successful, same-run, platform-owned checks, the metadata-only
 immutable platform source, current Actions run, complete workflow history, and
 both checks. It then adds `ai-review-ready`, reads the label back, repeats the
 current-head/run validation and checks the [issue event history](https://docs.github.com/en/rest/issues/events#list-issue-events).
-Newest-attempt validation happens immediately before the label write.
+Before writing the label and again during readback, the promoter checks
+the newest attempt and repeats the publishers' complete open PR inventory.
+A shared head or an incomplete inventory stops promotion. If the label
+was written, the promoter checks ownership before attempting rollback.
+These observations do not cover a later change in PR membership. Recheck
+the PR, revision and lifecycle independently at merge.
 Success and rollback both require exactly one new ready-label transition by
 the GitHub Actions bot compared with the pre-write history. Interrupted
 verification enters rollback. If the event is missing or another writer has
@@ -1049,9 +1100,15 @@ pre-release canary work are authorized:
    merge-gate workflow on `~DEFAULT_BRANCH`. Assign `ci_profile` explicitly;
    do not rely on a default, inheritance, or an empty value. Start all five in
    Evaluate mode and use a named, audited break-glass actor only.
-7. Only after the same gate, require all six contexts in `contract/v1.json`,
-   bound to their observed
-   publishers where GitHub supports source binding.
+7. **Before activation, prove independent enforcement at merge.** The
+   decision must bind the repository, pull request, current lifecycle, base
+   and head revisions and latest attempt. Verify that a different pull
+   request with the same head cannot reuse a result, and that reopening or
+   superseding a run invalidates the previous decision. Missing or stale
+   evidence must prevent merging. Keep activation blocked until the merge
+   authority enforces these conditions. Then require all six contexts in
+   `contract/v1.json`, bound to their observed publishers where supported.
+   A named commit context alone cannot authorize a merge.
 8. Require the strict “branch must be up to date” ruleset setting. Until every
    required context is produced for a synthetic merge-group SHA, this is the
    only hosted rule preventing an unchanged PR head from reusing evidence that
