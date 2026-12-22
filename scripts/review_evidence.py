@@ -176,20 +176,37 @@ def check_pull(subject: Subject, pull: Any) -> None:
         raise EvidenceError("pull request moved after this run started")
 
 
+def _workflow_entry(item: Any) -> bool:
+    return (
+        isinstance(item, Mapping)
+        and _positive(item.get("repository_id"))
+        and isinstance(item.get("path"), str)
+        and all(item.get(key) is None or isinstance(item[key], str) for key in ("ref", "sha"))
+    )
+
+
 def check_pinned_workflow(subject: Subject, rules: list[Mapping[str, Any]]) -> None:
     """Require the live branch rules to pin exactly the platform commit that is running.
 
     The runner reports only the branch a ruleset workflow was selected from, so
-    a rule without a pin would look the same from inside the job.
+    a rule without a pin would look the same from inside the job. Another
+    required workflow only adds a condition to the merge, so it may stay.
     """
     required: list[Mapping[str, Any]] = []
     for rule in rules:
-        if rule.get("type") != "workflows":
+        if not isinstance(rule.get("type"), str):
+            raise EvidenceError("branch rule is malformed")
+        if rule["type"] != "workflows":
             continue
         workflows = _mapping(rule.get("parameters"), "workflow rule").get("workflows")
-        if not isinstance(workflows, list) or not all(isinstance(item, Mapping) for item in workflows):
+        source = rule.get("ruleset_source_type")
+        if (
+            not isinstance(workflows, list)
+            or not all(_workflow_entry(item) for item in workflows)
+            or source not in ("Organization", "Repository", "Enterprise")
+        ):
             raise EvidenceError("workflow rule is malformed")
-        if rule.get("ruleset_source_type") == "Organization":
+        if source == "Organization":
             required.extend(item for item in workflows if item.get("repository_id") == PLATFORM_REPOSITORY)
     if len(required) != 1:
         raise EvidenceError("the branch rules do not require exactly one platform workflow")
@@ -373,7 +390,8 @@ class Reader:
             if not isinstance(items, list) or not all(isinstance(item, Mapping) for item in items):
                 raise EvidenceError("API page is malformed")
             rows.extend(items)
-            if len(items) < 100:
+            # A short page does not prove the end of the list. Only an empty one does.
+            if not items:
                 if key and payload.get("total_count") != len(rows):
                     raise EvidenceError("API pages are incomplete")
                 return rows

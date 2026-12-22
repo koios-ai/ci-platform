@@ -516,3 +516,87 @@ def test_inventory_against_producer_discovery(tmp_path: Path, monkeypatch: pytes
         module._check_xml(report, Path("coverage.xml").read_bytes(), ["app"])
         with pytest.raises(ValueError, match="tracked source"):
             module._check_source_inventory(report, head, ["app"])
+
+
+def commit_files(files: dict[str, bytes | None]) -> str:
+    for name, content in files.items():
+        if content is None:
+            Path(name).unlink()
+        else:
+            Path(name).parent.mkdir(parents=True, exist_ok=True)
+            Path(name).write_bytes(content)
+    git("add", "--all")
+    git("-c", "user.name=CI", "-c", "user.email=ci@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "x")
+    return git("rev-parse", "HEAD")
+
+
+@pytest.fixture
+def history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    monkeypatch.chdir(tmp_path)
+    git("init", "--quiet")
+    body = b"".join(b"VALUE_%d = %d\n" % (number, number) for number in range(1, 9))
+    return commit_files({"src/a.py": body, "src/gone.py": b"OLD = 1\n", "src/notes.txt": body})
+
+
+CHANGED = b"VALUE_1 = 1\nVALUE_2 = 20\n" + b"".join(b"VALUE_%d = %d\n" % (n, n) for n in range(3, 9)) + b"NEW = 9\n"
+
+
+@pytest.mark.parametrize("attribute", [None, "* -diff", "*.py binary", "* diff=custom", "*.py -text"])
+def test_changed_lines_ignore_attributes_of_the_target(history: str, attribute: str | None) -> None:
+    files: dict[str, bytes | None] = {"src/a.py": CHANGED, "src/gone.py": None}
+    if attribute:
+        files[".gitattributes"] = attribute.encode() + b"\n"
+    assert load_module().changed_python_lines(history, commit_files(files)) == {"src/a.py": {2, 9}}
+
+
+@pytest.mark.parametrize("name", ["src/gr\u00f6\u00dfe.py", "src/with space.py", 'src/quo"te.py', "src/tab\there.py"])
+def test_changed_lines_keep_unusual_file_names(history: str, name: str) -> None:
+    changed = load_module().changed_python_lines(history, commit_files({name: b"A = 1\nB = 2\n"}))
+    assert changed.keys() == {name}
+    assert {1, 2} <= changed[name]
+
+
+def test_content_that_looks_like_a_diff_header_changes_nothing(history: str) -> None:
+    source = b'TEXT = """\n++ b/src/other.py\n@@ -1 +900 @@\n"""\nA = 1\n'
+    changed = load_module().changed_python_lines(history, commit_files({"src/gone.py": source}))
+    assert changed.keys() == {"src/gone.py"}
+    assert {1, 2, 3, 4, 5} <= changed["src/gone.py"] <= set(range(1, 7))
+
+
+def test_renames_keep_their_history_but_text_turned_into_code_is_new(history: str) -> None:
+    module = load_module()
+    text = Path("src/notes.txt").read_bytes()
+    moved = commit_files({"src/a.py": None, "src/moved.py": CHANGED})
+    assert module.changed_python_lines(history, moved) == {"src/moved.py": {2, 9}}
+    code = commit_files({"src/notes.txt": None, "src/notes.py": text})
+    assert module.changed_python_lines(moved, code) == {"src/notes.py": set(range(1, 10))}
+
+
+@pytest.mark.parametrize("source", [b"A = 1\rB = 2\n", b"A = 1\r"])
+def test_ambiguous_line_endings_are_rejected(history: str, source: bytes) -> None:
+    with pytest.raises(ValueError, match="ambiguous line endings"):
+        load_module().changed_python_lines(history, commit_files({"src/b.py": source}))
+    assert load_module().changed_python_lines(history, commit_files({"src/b.py": b"A = 1\r\n"}))
+
+
+def test_symbolic_links_and_unrelated_histories_are_rejected(history: str) -> None:
+    Path("src/link.py").symlink_to("a.py")
+    with pytest.raises(ValueError, match="ordinary tracked files"):
+        load_module().changed_python_lines(history, commit_files({}))
+    git("checkout", "--quiet", "--orphan", "other")
+    with pytest.raises((ValueError, subprocess.CalledProcessError)):
+        load_module().changed_python_lines(history, commit_files({}))
+
+
+def test_line_ranges_that_do_not_reconcile_are_rejected(history: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module()
+    head = commit_files({"src/a.py": CHANGED})
+    original = module._source_git
+
+    def shortened(*args: str, objects: bytes = b"") -> bytes:
+        output: bytes = original(*args, objects=objects)
+        return output[: output.rindex(b"@@ -")] if args[0] == "diff" else output
+
+    monkeypatch.setattr(module, "_source_git", shortened)
+    with pytest.raises(ValueError, match="do not reconcile"):
+        module.changed_python_lines(history, head)

@@ -126,6 +126,8 @@ def _head_blob(
     required: bool,
 ) -> bytes | None:
     path = root / pathlib.PurePosixPath(relative)
+    if path.is_symlink() or path.resolve() != path:
+        raise ValueError(f"head {relative} must not be reached through a symbolic link")
     if not path.is_file():
         if required:
             raise ValueError(f"pull-request head has no {relative}")
@@ -180,12 +182,6 @@ def validate_test_policy_non_regression(
         base["disabled_plugins"],
         head["disabled_plugins"],
         field="disabled_plugins",
-        reversed_strength=True,
-    )
-    _set_non_regression(
-        base.get("accepted_limits", []),
-        head.get("accepted_limits", []),
-        field="accepted_limits",
         reversed_strength=True,
     )
     _set_non_regression(

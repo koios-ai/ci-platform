@@ -69,16 +69,6 @@ def validate_first_release_scope(contract: dict[str, Any]) -> None:
             "dispatch-finalization",
             "merge-queue",
         ],
-        "accepted_limits": [
-            {
-                "id": "in-process-test-completion",
-                "meaning": "target-code-can-forge-its-own-test-pass",
-                "opt_in": "protected-base-test-policy",
-                "profiles": ["python"],
-                "maximum_consumers": 1,
-                "closes_blockers": [],
-            }
-        ],
         "protected_main_validation": "retained-consumer-native-ci",
         "required_before_release": list(FIRST_RELEASE_BLOCKERS),
         "deferred_to_later_releases": {group: list(ids) for group, ids in LATER_RELEASE_BLOCKERS.items()},

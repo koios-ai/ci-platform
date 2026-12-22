@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import copy
 import importlib.util
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "policy_non_regression.py"
@@ -216,3 +220,78 @@ def test_npm_scope_changes_require_a_migration(tmp_path: Path, monkeypatch: pyte
         (tmp_path / name).write_bytes(b"version = 1\n[targets]\n")
     with pytest.raises(ValueError, match="audited platform migration"):
         module.validate_protected_configs(tmp_path, "d" * 40)
+
+
+def test_head_policy_behind_a_symbolic_link_is_rejected(tmp_path: Path) -> None:
+    module = load_module("policy_non_regression_symlink")
+    root = tmp_path.resolve()
+    (root / "real").mkdir()
+    (root / "real" / "ci-platform-test-policy.json").write_text("{}", encoding="utf-8")
+    (root / ".github").symlink_to("real")
+    (root / "ruff.toml").symlink_to("real/ci-platform-test-policy.json")
+    for relative in (module.TEST_POLICY_PATH, "ruff.toml"):
+        with pytest.raises(ValueError, match="symbolic link"):
+            module._head_blob(root, relative, required=False)
+
+
+@pytest.mark.parametrize("gate", sorted((ROOT / ".github/workflows").glob("merge-gate*-v1.yml")), ids=lambda p: p.stem)
+@pytest.mark.parametrize("mutation", ["remove", "ignore", "condition", "head", "late", "shell"])
+def test_every_gate_enforces_the_policy_floor_first(gate: Path, mutation: str) -> None:
+    sys.path.insert(0, str(SCRIPT.parent))
+    try:
+        import validate_ci_platform_v1 as validator
+    finally:
+        sys.path.pop(0)
+    jobs = yaml.safe_load(gate.read_text(encoding="utf-8"))["jobs"]
+    validator._check_profile_lanes(jobs)
+    steps = jobs["deterministic"]["steps"]
+    index = steps.index(validator.POLICY_NON_REGRESSION_STEP)
+    step = steps[index] = copy.deepcopy(steps[index])
+    if mutation == "remove":
+        steps.pop(index)
+    elif mutation == "ignore":
+        step["continue-on-error"] = True
+    elif mutation == "condition":
+        step["if"] = "false"
+    elif mutation == "head":
+        step["env"]["BASE_SHA"] = "${{ needs.fast-scope.outputs.head_sha }}"
+    elif mutation == "late":
+        steps.append(steps.pop(index))
+    else:
+        step["run"] += " || true"
+    with pytest.raises(ValueError, match="policy floor"):
+        validator._check_profile_lanes(jobs)
+
+
+@pytest.mark.parametrize("weaken", [False, True])
+def test_gate_command_compares_the_head_with_the_protected_base(tmp_path: Path, weaken: bool) -> None:
+    """Run the exact command of the generated Python gate against a real checkout."""
+    target = tmp_path / "target"
+    (target / ".github").mkdir(parents=True)
+    (tmp_path / "platform").symlink_to(ROOT)
+    materialize(target)
+    policy = sample_policy()
+    environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+
+    def commit() -> str:
+        (target / ".github/ci-platform-test-policy.json").write_text(json.dumps(policy), encoding="utf-8")
+        for arguments in (
+            ["init", "--quiet"],
+            ["add", "."],
+            ["-c", "user.name=CI", "-c", "user.email=ci@example.invalid", "commit", "-qm", "x", "--allow-empty"],
+        ):
+            subprocess.run(["git", *arguments], cwd=target, check=True, env=environment)
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=target, text=True, env=environment).strip()
+
+    base = commit()
+    if weaken:
+        policy["critical_tests"]["leakage"] = []
+    commit()
+    gate = yaml.safe_load((ROOT / ".github/workflows/merge-gate-python-v1.yml").read_text(encoding="utf-8"))
+    step = next(item for item in gate["jobs"]["deterministic"]["steps"] if "non-regression" in item.get("name", ""))
+    environment |= {"BASE_SHA": base, "RUNNER_TEMP": str(tmp_path / "runner")}
+    environment["PATH"] = f"{Path(sys.executable).parent}{os.pathsep}{environment['PATH']}"
+    result = subprocess.run(["bash", "-c", step["run"]], cwd=target, capture_output=True, text=True, env=environment)
+    assert (result.returncode != 0) is weaken, result.stderr
+    if weaken:
+        assert "critical_tests.leakage removed protected entries" in result.stderr

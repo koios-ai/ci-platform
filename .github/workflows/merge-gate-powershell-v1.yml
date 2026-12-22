@@ -182,6 +182,15 @@ jobs:
         run: |
           python -I -m pip --isolated install --disable-pip-version-check --only-binary=:all: --require-hashes --force-reinstall --requirement platform/requirements-dev-linux.lock
           python -I -m pip check
+      - name: Enforce protected-base CI policy non-regression
+        shell: bash
+        working-directory: target
+        env:
+          BASE_SHA: ${{ needs.fast-scope.outputs.base_sha }}
+        run: >-
+          python -E -s -B ../platform/scripts/policy_non_regression.py
+          --base-sha "$BASE_SHA"
+          --output "$RUNNER_TEMP/ci-platform-policy/non-regression-summary.json"
       - name: Run deterministic profile
         shell: bash
         env:
@@ -356,14 +365,11 @@ jobs:
           --profile "$CI_PROFILE" --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA"
           --platform-sha "$PLATFORM_SHA" --workflow-attempt "$WORKFLOW_ATTEMPT"
           --coverage-output "$RUNNER_TEMP/ci-platform-coverage-summary.json"
-      - name: Fail closed unless the protected base accepts forgeable test completion
+      - name: Fail closed pending unforgeable target-supervisor hosted canary
         shell: bash
-        env:
-          CI_PROFILE: ${{ needs.fast-scope.outputs.profile }}
-          BASE_SHA: ${{ needs.fast-scope.outputs.base_sha }}
-        run: >-
-          python -E -s -B platform/scripts/completion_acceptance.py
-          --root target --base-sha "$BASE_SHA" --profile "$CI_PROFILE"
+        run: |
+          echo "Runtime bytes are diagnostic only until the target UID cannot forge test completion evidence." >&2
+          exit 1
 
   codex-evidence:
     name: Koios CI / Codex evidence

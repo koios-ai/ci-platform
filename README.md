@@ -69,21 +69,8 @@ must remove those parts before it adds the templates back.
 
 Affected-test selection is excluded as well. The Python profile depends on
 the full isolated suite instead, so only the other profiles still stop at
-that step.
-
-Python code under test shares a process with the test runner, so malicious
-code could forge its own pass. The coverage job therefore still fails by
-default. A repository opens it only when the test policy on its protected base
-lists `in-process-test-completion` in `accepted_limits`:
-
-- only the `python` profile may accept the limit, and only one consumer may do
-  so, with explicit maintainer approval;
-- a pull request cannot add the entry for itself. The gate reads the protected
-  base, and the non-regression check rejects a head that adds it;
-- the code still runs without network, secrets or write access, protected
-  tests stay byte-bound to the base, and the Codex review still applies.
-
-Accepting the limit proves nothing about isolation and closes no blocker.
+that step. Python remains blocked by the coverage stop until isolated
+execution has hosted proof.
 
 The split decides which release needs a blocker. It closes none of them:
 
@@ -249,6 +236,21 @@ whether the rule is pinned. Every reader therefore reads the live rules of
 pinned to the path and commit that are running. An unpinned rule, a second
 platform workflow or a ruleset in evaluate mode blocks. After moving the pin,
 start a new run; re-running an older one stays blocked.
+
+The rule readback has limits. The first two stay covered by open release
+blockers for the supported release and the ruleset readback:
+
+- It proves which commit is pinned, not that the commit is an approved
+  release. The maintainer who sets the pin decides that.
+- GitHub returns only active rules and does not tell the job who may bypass
+  them. Check the bypass list in the ruleset itself.
+- Another required workflow next to the platform's only adds a condition, so
+  it does not block.
+- A rule, a review thread or another pull request can change after the last
+  read. Resolved conversations and up-to-date branches in the repository's own
+  rules cover the time until the merge.
+- The gate does not run `scripts/validate_consumer.py`. That check belongs to
+  the excluded consumer templates.
 
 The boundary is read again after the evidence. The accepted signals are:
 
@@ -1090,9 +1092,8 @@ Every consumer also carries
 `.github/ci-platform-test-policy.json`, validated against the closed
 `contract/test-policy-v1.schema.json`. It contains only bounded test roots,
 allowlisted marker exclusions and registrations, protected support files, the
-optional `benchmark` plugin disablement, coverage module/path selectors, the
-optional `accepted_limits` entry described above, and explicit leakage,
-lineage, model, parity, and schema test manifests. It cannot
+optional `benchmark` plugin disablement, coverage module/path selectors, and
+explicit leakage, lineage, model, parity, and schema test manifests. It cannot
 contain a command or arbitrary pytest arguments, and
 `unexpected_skip_policy` is fixed to `fail`.
 
@@ -1107,7 +1108,14 @@ native-hook, and test-manifest authority comes from the exact protected-base
 `quality_debt.yml` and test policy. An independent non-regression evaluator
 rejects lower floors, removed roots/sources/critical tests, new exclusions, or
 disabled hooks; protected lint/test/security configuration changes require a
-separately audited platform migration.
+separately audited platform migration. The merge gate runs it in the
+deterministic lane, on the exact head, before any other step uses that
+checkout. A repository without a test policy on its protected base stays
+blocked.
+
+Patch coverage reads the changed Python files and lines from exact Git objects.
+Target attributes and unusual file names cannot take a file out, and lines that
+do not reconcile with both versions of a file stop the verification.
 
 The generic frozen pre-v1 consumer fixture intentionally lacks
 `registered_markers` and `protected_support_files`, so cutover remains blocked
@@ -1205,7 +1213,7 @@ pre-release canary work are authorized:
    CodeRabbit policy. Keep old releases supported during the canaries in
    step 11, then retire them deliberately; never accept arbitrary historical
    SHAs.
-5. Require GitHub-authored actions plus the pinned Codecov action, and enforce
+5. Require GitHub-authored actions only for the first release, and enforce
    full-length action SHAs.
 6. After every blocker in `x-first-release.required_before_release` is removed
    and re-audited, create only the `python` organization required-workflow

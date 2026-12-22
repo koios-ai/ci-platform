@@ -109,6 +109,7 @@ class GitHub:
         self.edits: dict[int, dict[str, Any]] = {}
         self.on_pull: Callable[[int], None] = lambda count: None
         self.pull_reads = 0
+        self.page_size = 0
 
     def node(self, identifier: int) -> dict[str, Any]:
         row = next(item for item in self.comments if item["id"] == identifier)
@@ -136,18 +137,28 @@ class GitHub:
             return {"data": {"repository": {"pullRequest": {"reviewThreads": threads}}}}
         assert method == "GET"
         path = path.removeprefix(f"/repos/{REPO}")
+        if "&page=" in path or "?page=" in path:
+            rows = self.listed(path)
+            size = self.page_size or max(len(rows), 1)
+            start = (int(path.rsplit("page=", 1)[1]) - 1) * size
+            if path.startswith("/actions/runs?"):
+                return {"total_count": len(rows), "workflow_runs": rows[start : start + size]}
+            return rows[start : start + size]
         if path == "/pulls/7":
             self.pull_reads += 1
             self.on_pull(self.pull_reads)
             return copy.deepcopy(self.pull)
+        if path == f"/actions/runs/{RUN}":
+            return self.run_row
+        raise AssertionError(f"unexpected request {path}")
+
+    def listed(self, path: str) -> list[dict[str, Any]]:
         if path.startswith("/rules/branches/main?"):
             return self.rules
         if path.startswith("/pulls?state=open&"):
             return [*self.other_pulls, self.pull]
-        if path == f"/actions/runs/{RUN}":
-            return self.run_row
         if path.startswith("/actions/runs?"):
-            return {"total_count": len(self.runs), "workflow_runs": self.runs}
+            return self.runs
         if path.startswith("/pulls/7/reviews?"):
             return self.reviews
         if path.startswith("/issues/7/comments?"):
@@ -229,7 +240,9 @@ def test_rerunning_an_older_run_cannot_hide_a_newer_one(github: GitHub, name: st
         ({"sha": None}, "do not pin"),
         ({"path": ".github/workflows/merge-gate-v1.yml"}, "do not pin"),
         ({"repository_id": 42}, "exactly one"),
-        ({"repository_id": "1319429979"}, "exactly one"),
+        ({"repository_id": "1319429979"}, "malformed"),
+        ({"path": None}, "malformed"),
+        ({"sha": 1}, "malformed"),
     ],
 )
 def test_branch_rules_must_pin_the_running_platform_commit(
@@ -255,6 +268,8 @@ def test_branch_rules_must_hold_exactly_one_organization_entry(github: GitHub) -
         ([github.rule, github.rule], "exactly one"),
         ([{**github.rule, "parameters": {"workflows": [github.required, second]}}], "exactly one"),
         ([{**github.rule, "ruleset_source_type": "Repository"}], "exactly one"),
+        ([{**github.rule, "ruleset_source_type": "organization"}], "malformed"),
+        ([{**github.rule, "type": None}], "malformed"),
         ([{**github.rule, "parameters": None}], "malformed"),
         ([{**github.rule, "parameters": {"workflows": None}}], "malformed"),
         ([{**github.rule, "parameters": {"workflows": ["x"]}}], "malformed"),
@@ -262,6 +277,16 @@ def test_branch_rules_must_hold_exactly_one_organization_entry(github: GitHub) -
         github.rules = rules
         with pytest.raises(reader.EvidenceError, match=message):
             evaluate("codex")
+
+
+@pytest.mark.parametrize("name", reader.READERS)
+def test_a_short_page_is_not_the_end_of_a_list(github: GitHub, name: str) -> None:
+    """GitHub can return fewer rows than asked for although more pages follow."""
+    github.page_size = 1
+    evaluate(name)
+    github.rules.append(github.rule)
+    with pytest.raises(reader.EvidenceError, match="exactly one"):
+        evaluate(name)
 
 
 @pytest.mark.parametrize("name", reader.READERS)

@@ -736,18 +736,6 @@
       "dispatch-finalization",
       "merge-queue"
     ],
-    "accepted_limits": [
-      {
-        "id": "in-process-test-completion",
-        "meaning": "target-code-can-forge-its-own-test-pass",
-        "opt_in": "protected-base-test-policy",
-        "profiles": [
-          "python"
-        ],
-        "maximum_consumers": 1,
-        "closes_blockers": []
-      }
-    ],
     "protected_main_validation": "retained-consumer-native-ci",
     "required_before_release": [
       "same-head-latest-attempt-enforcement",
