@@ -1688,6 +1688,47 @@ def test_ai_publisher_rechecks_open_head_around_write(
     _exercise_publication(monkeypatch, tmp_path, True, "shared-" + phase)
 
 
+def _open_publication_pulls(pull: dict[str, Any], phase: str, stage: str) -> list[dict[str, Any]]:
+    if phase == "shared-interrupted" and stage == "after-write":
+        raise ConnectionResetError
+    if phase == "shared-" + stage:
+        return [pull, {**pull, "number": 43, "draft": True}]
+    return [pull]
+
+
+def _publication_main(phase: str, stage: str) -> dict[str, Any]:
+    if phase == "unavailable" and stage == "after-write":
+        raise RuntimeError("live base unavailable")
+    if phase == "interrupted" and stage == "after-write":
+        raise ConnectionResetError
+    return _main_ref(SHA if stage == phase else BASE_SHA)
+
+
+def _publication_readback(check: dict[str, Any], phase: str, writes: list[str]) -> dict[str, Any]:
+    if phase == "shared-read-error" and writes == ["success"]:
+        raise RuntimeError("open pull request check unavailable")
+    if phase == "shared-read-shape" and writes == ["success"]:
+        return {**check, "id": 987}
+    return check.copy()
+
+
+def _assert_publication_outcome(module: ModuleType, output: Path, phase: str, writes: list[str]) -> None:
+    if phase == "stable":
+        module.main()
+        assert writes == ["success"]
+        assert "published=true" in output.read_text(encoding="utf-8")
+    else:
+        expected = "open pull request" if phase.startswith("shared-") else r"live base|pull request base changed"
+        if phase == "shared-read-shape":
+            expected = "malformed AI check readback"
+        with pytest.raises((ValueError, RuntimeError), match=expected):
+            module.main()
+        assert not output.exists()
+        assert writes == (
+            [] if phase in {"initial", "before-write", "shared-before-write"} else ["success", "cancelled"]
+        )
+
+
 def _exercise_publication(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ai: bool, phase: str) -> None:
     module = load_module(
         "publish-ai-context/publish_ai_context.py" if ai else "publish-final-contexts/publish_final_contexts.py",
@@ -1729,11 +1770,7 @@ def _exercise_publication(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ai: b
         assert kwargs["token"] == "redacted"
         if method == "GET":
             if ai and path.startswith("/repos/koios-ai/example/pulls?"):
-                if phase == "shared-interrupted" and stage == "after-write":
-                    raise ConnectionResetError
-                if phase == "shared-" + stage:
-                    return [pull, {**pull, "number": 43, "draft": True}]
-                return [pull]
+                return _open_publication_pulls(pull, phase, stage)
             if path.endswith("/pulls/42"):
                 if phase == "changed-pull" and stage == "after-write":
                     return {**pull, "base": {**pull["base"], "sha": SHA}}
@@ -1741,18 +1778,10 @@ def _exercise_publication(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ai: b
             if path.endswith("/actions/runs/456"):
                 return run
             if path == "/repos/koios-ai/example/git/ref/heads/main":
-                if phase == "unavailable" and stage == "after-write":
-                    raise RuntimeError("live base unavailable")
-                if phase == "interrupted" and stage == "after-write":
-                    raise ConnectionResetError
-                return _main_ref(SHA if stage == phase else BASE_SHA)
+                return _publication_main(phase, stage)
             if path.endswith("/check-runs/1234"):
                 stage = "readback"
-                if phase == "shared-read-error" and writes == ["success"]:
-                    raise RuntimeError("open pull request check unavailable")
-                if phase == "shared-read-shape" and writes == ["success"]:
-                    return {**check, "id": 987}
-                return check.copy()
+                return _publication_readback(check, phase, writes)
         if (method, path) in {
             ("POST", "/repos/koios-ai/example/check-runs"),
             ("PATCH", "/repos/koios-ai/example/check-runs/1234"),
@@ -1766,20 +1795,7 @@ def _exercise_publication(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ai: b
     monkeypatch.setattr(core, "api_request", request)
     monkeypatch.setattr(core, "paginated_workflow_runs", lambda *args, **kwargs: [run])
     monkeypatch.setattr(core, "paginated_check_runs", list_checks)
-    if phase == "stable":
-        module.main()
-        assert writes == ["success"]
-        assert "published=true" in output.read_text(encoding="utf-8")
-    else:
-        expected = "open pull request" if phase.startswith("shared-") else r"live base|pull request base changed"
-        if phase == "shared-read-shape":
-            expected = "malformed AI check readback"
-        with pytest.raises((ValueError, RuntimeError), match=expected):
-            module.main()
-        assert not output.exists()
-        assert writes == (
-            [] if phase in {"initial", "before-write", "shared-before-write"} else ["success", "cancelled"]
-        )
+    _assert_publication_outcome(module, output, phase, writes)
 
 
 def _main_ref(sha: str = BASE_SHA) -> dict[str, Any]:

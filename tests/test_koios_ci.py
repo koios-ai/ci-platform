@@ -1345,7 +1345,9 @@ def test_other_pull_check_alone_keeps_bounded_polling(tmp_path: Path, arrives: b
 @pytest.mark.parametrize("ambiguous", ["overlap", "unknown", "wrong-app", "none"])
 def test_distinct_later_success_does_not_clear_ambiguous_history(ambiguous: str) -> None:
     snapshot = _association_snapshot([[_association()], [_association()]])
-    first, second = snapshot["checks"]
+    assert len(snapshot["checks"]) == 2
+    first = snapshot["checks"][0]
+    second = snapshot["checks"][1]
     second["started_at"] = "2026-07-27T10:21:00Z"
     newest = dict(copy.deepcopy(second), id=103, started_at="2026-07-27T10:31:00Z", completed_at="2026-07-27T10:40:00Z")
     snapshot["checks"].append(newest)
