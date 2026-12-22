@@ -17,7 +17,7 @@ final-review cadence by themselves.
 > scheduled heavy validation, plus an organization-level same-repository
 > feature-branch Actions secret/token boundary.
 > The final blocker is a hosted-proven, exact-head provider-native PASS
-> attestation for CodeRabbit and Codex, plus a bounded supported-release
+> attestation for Codex, plus a bounded supported-release
 > manifest for staged fleet upgrades. The no-PAT dispatch topology is locally
 > implemented but remains hosted-unverified.
 > Hosted canary generation 2 exposed a least-privilege mismatch: a same-repo
@@ -55,9 +55,19 @@ Their controller still requires the hosted single-flight and label
 invalidation proofs, which stay open for the release that adds it.
 
 `CI / required` is therefore the only required context of the first release.
-Its terminal job already needs the security, coverage, CodeRabbit, Codex and
-findings jobs of the same run. The other five contexts come from the excluded
+Its terminal job already needs the security, coverage, review and findings
+jobs of the same run. The other five contexts come from the excluded
 consumer publishers and become required with the release that adds them.
+
+Codex is the only required review provider. CodeRabbit, DeepSource and Codecov
+are withdrawn, so no part of the first release may require, wait for or upload
+to them. Codex is therefore a single point of failure on purpose: a missing,
+pending, stale, rate-limited or ambiguous Codex review blocks the merge, and
+nothing else can stand in for it. The merge gate still contains the CodeRabbit
+stop job until a separately reviewed change removes it. The sections below
+that describe the withdrawn services document the excluded consumer
+templates. A later release must remove those parts before it adds the
+templates back.
 
 Affected-test selection is excluded as well. The Python workflow still stops
 at that step on purpose, so it cannot pass yet. Before the first release, a
@@ -67,10 +77,12 @@ change.
 
 The split decides which release needs a blocker. It closes none of them:
 
-- all 19 items in `required_before_release` must be proven, audited and
+- all 17 items in `required_before_release` must be proven, audited and
   removed before the first release;
 - each deferred item stays open and still blocks the release that adds its
   feature;
+- each `withdrawn-services` item stays open until an authenticated readback
+  shows that the service is gone, and applies in full if the service returns;
 - the validator requires every open blocker to belong to exactly one release.
 
 `x-canary-ruleset-exception` permits one organization ruleset, created with

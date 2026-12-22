@@ -348,7 +348,12 @@ def test_first_release_scope_classifies_every_open_blocker_once() -> None:
     open_blockers += contract["x-merge-gate-v1"]["release_blockers"]
 
     assert sorted([*scope["required_before_release"], *deferred]) == sorted(open_blockers)
-    assert (len(scope["required_before_release"]), len(deferred)) == (19, 15)
+    assert (len(scope["required_before_release"]), len(deferred)) == (17, 17)
+    assert scope["review_providers"] == ["codex"]
+    # Nothing the first release needs may depend on a service that is gone.
+    assert not [
+        item for item in scope["required_before_release"] for name in scope["withdrawn_services"] if name in item
+    ]
     assert scope["disposition"] == "NOT READY"
     assert set(scope["required_contexts"]) < set(contract["x-required-contexts"])
     load_validator().validate_first_release_scope(contract)
@@ -362,6 +367,9 @@ def test_first_release_scope_classifies_every_open_blocker_once() -> None:
         ("x-first-release", "profiles", ["python", "critical-ml"]),
         ("x-first-release", "required_contexts", []),
         ("x-first-release", "required_contexts", ["Security / required"]),
+        ("x-first-release", "review_providers", []),
+        ("x-first-release", "review_providers", ["codex", "coderabbit"]),
+        ("x-first-release", "withdrawn_services", ["codecov"]),
         ("x-first-release", "excluded", ["critical-consumers", "dependabot"]),
         ("x-first-release", "excluded", ["critical-consumers", "dependabot", "merge-queue"]),
         ("x-canary-ruleset-exception", "target", "organization"),
