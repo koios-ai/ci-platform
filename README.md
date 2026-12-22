@@ -9,8 +9,9 @@ final-review cadence by themselves.
 > **NOT READY — CUTOVER IS FORBIDDEN.** Publication is permitted only as the
 > sanitized root snapshot attested by `contract/public-prerelease-v1.json`.
 > Publication does not authorize a consumer pin, required context, ruleset,
-> merge, deployment, or release of the merge freeze. All hosted canary results
-> remain non-authoritative. In addition to hosted
+> merge, deployment, or release of the merge freeze. The only exceptions are the
+> canary ruleset and the pilot ruleset described under the first release. All
+> hosted canary results remain non-authoritative. In addition to hosted
 > canaries, `contract/v1.json` records the unresolved architectural blockers:
 > same-head zero-job attempt enforcement, fresh-job isolation after
 > PR-controlled execution, closed Dependabot admission, and protected-main /
@@ -113,7 +114,18 @@ there. The exception never covers a consumer, its results are not cutover
 evidence, and the ruleset is removed after the canary round. The maintainer
 who approves it also owns its removal, including after an interrupted round,
 and reads back that it is gone.
-`ruleset_activation_permitted` stays false.
+
+`x-pilot-ruleset-exception` permits one more organization ruleset, for a pilot
+in one consumer repository. It is the repository whose commitment also stands in
+`accepted_limits`, so its identity stays private. The ruleset names one exact
+audited platform commit and starts in evaluate mode, where it blocks nothing.
+Activating it needs a second explicit maintainer approval that looks at the
+evaluate results. The repository keeps its own CI and its required checks. The
+ruleset is removed on 31 March 2027, or earlier when the pilot stops. A longer
+pilot needs a new audited change. Pilot results close no blocker by themselves,
+and no other consumer is covered.
+
+`ruleset_activation_permitted` stays false. Neither exception is a cutover.
 
 ## Source-bound merge gate v1 (blocked release)
 
