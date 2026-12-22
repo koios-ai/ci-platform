@@ -123,6 +123,7 @@ jobs:
           --config platform/contract/secret-scan-v1.json
           --expected-config-sha256 19f447a775d4f15bf6a4f5be044d1a258166af06c3d253ca4a0b6122a740eb5c
       - name: Fail closed pending protected affected-test supervisor canary
+        if: needs.fast-scope.outputs.profile != 'python'
         shell: bash
         run: |
           echo "Affected-test execution remains non-authoritative until candidate code cannot forge completion evidence." >&2
@@ -361,50 +362,64 @@ jobs:
           echo "Runtime bytes are diagnostic only until the target UID cannot forge test completion evidence." >&2
           exit 1
 
-  coderabbit-evidence:
-    name: Koios CI / CodeRabbit evidence
-    needs: [fast-scope, final-candidate]
-    if: github.repository != 'koios-ai/ci-platform' && needs.final-candidate.result == 'success' && needs.final-candidate.outputs.admitted == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      pull-requests: read
-      checks: read
-    steps:
-      - name: Fail closed pending exact-head hosted evidence integration
-        shell: bash
-        run: exit 1
-
   codex-evidence:
     name: Koios CI / Codex evidence
-    needs: [fast-scope, final-candidate]
-    if: github.repository != 'koios-ai/ci-platform' && needs.final-candidate.result == 'success' && needs.final-candidate.outputs.admitted == 'true'
+    needs: [fast-scope, final-candidate, deterministic, security, runtime-evidence, coverage]
+    if: github.repository != 'koios-ai/ci-platform' && needs.final-candidate.result == 'success' && needs.final-candidate.outputs.admitted == 'true' && needs.deterministic.result == 'success' && needs.security.result == 'success' && needs.runtime-evidence.result == 'success' && needs.coverage.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
+      actions: read
       contents: read
       pull-requests: read
-      checks: read
     steps:
-      - name: Fail closed pending exact-head hosted evidence integration
+      - name: Check out immutable platform source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: platform
+          persist-credentials: false
+      - name: Set up pinned Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.12.13"
+      - name: Read live Codex evidence for the exact head
         shell: bash
-        run: exit 1
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python -I -B platform/scripts/review_evidence.py --reader codex
 
   findings-resolved:
     name: Koios CI / findings resolved
-    needs: [final-candidate, coderabbit-evidence, codex-evidence]
-    if: github.repository != 'koios-ai/ci-platform' && needs.final-candidate.result == 'success' && needs.final-candidate.outputs.admitted == 'true' && needs.coderabbit-evidence.result == 'success' && needs.codex-evidence.result == 'success'
+    needs: [fast-scope, final-candidate, deterministic, security, runtime-evidence, coverage, codex-evidence]
+    if: github.repository != 'koios-ai/ci-platform' && needs.final-candidate.result == 'success' && needs.final-candidate.outputs.admitted == 'true' && needs.deterministic.result == 'success' && needs.security.result == 'success' && needs.runtime-evidence.result == 'success' && needs.coverage.result == 'success' && needs.codex-evidence.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
+      actions: read
       contents: read
       pull-requests: read
-      checks: read
     steps:
-      - name: Fail closed pending provider-native unresolved-finding evidence
+      - name: Check out immutable platform source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: platform
+          persist-credentials: false
+      - name: Set up pinned Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.12.13"
+      - name: Recheck the review and require resolved findings
         shell: bash
-        run: exit 1
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python -I -B platform/scripts/review_evidence.py --reader codex
+          python -I -B platform/scripts/review_evidence.py --reader threads
 
   merge:
     name: CI / required
@@ -416,7 +431,6 @@ jobs:
       - security
       - runtime-evidence
       - coverage
-      - coderabbit-evidence
       - codex-evidence
       - findings-resolved
     if: github.repository != 'koios-ai/ci-platform' && always()
@@ -436,6 +450,5 @@ jobs:
           test '${{ needs.security.result }}' = success
           test '${{ needs.runtime-evidence.result }}' = success
           test '${{ needs.coverage.result }}' = success
-          test '${{ needs.coderabbit-evidence.result }}' = success
           test '${{ needs.codex-evidence.result }}' = success
           test '${{ needs.findings-resolved.result }}' = success

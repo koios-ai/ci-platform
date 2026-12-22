@@ -64,8 +64,6 @@ def pull_request_context(**overrides: object) -> dict[str, object]:
         "workflow_file_path": f".github/workflows/{workflow_path}",
         "default_profile": profile,
         "requested_profile": profile,
-        "providers": {"coderabbit": "success", "codex": "success"},
-        "final_candidate": {"admitted": True, "head_sha": HEAD_SHA},
         "changed_files": ["package.json", "package-lock.json"],
     }
     value.update(overrides)
@@ -94,15 +92,27 @@ def test_policy_explicitly_rejects_fork_pull_requests() -> None:
         module.evaluate(context)
 
 
-def test_policy_blocks_draft_and_unobservable_ready_transition() -> None:
-    """Catches draft or ready-for-review activity synthesizing final admission."""
+def test_policy_runs_quality_lanes_on_drafts_but_never_on_a_ready_transition() -> None:
+    """Catches ready-for-review activity synthesizing admission or a malformed draft flag passing."""
     module = load_policy()
-    draft = pull_request_context()
-    draft["event"]["pull_request"]["draft"] = True
-    assert module.evaluate(draft)["blocker"] == "draft-to-ready-hosted-rerun-canary"
-    ready = pull_request_context()
-    ready["event"]["action"] = "ready_for_review"
-    assert module.evaluate(ready)["blocker"] == "draft-to-ready-hosted-rerun-canary"
+    context = pull_request_context(default_profile="python")
+    for draft in (True, False):
+        context["event"]["pull_request"]["draft"] = draft
+        result = module.evaluate(context)
+        assert result["admitted"] is True and result["blocker"] == ""
+    context["event"]["pull_request"]["draft"] = None
+    assert module.evaluate(context)["blocker"] == "draft-to-ready-hosted-rerun-canary"
+    context["event"]["pull_request"]["draft"] = False
+    context["event"]["action"] = "ready_for_review"
+    result = module.evaluate(context)
+    assert result["admitted"] is False and result["blocker"] == "draft-to-ready-hosted-rerun-canary"
+
+
+@pytest.mark.parametrize("profile", ["baseline", "node", "powershell", "critical-ml"])
+def test_policy_admits_only_the_first_release_profile(profile: str) -> None:
+    """Catches a deferred profile gaining admission before its release blockers are cleared."""
+    result = load_policy().evaluate(pull_request_context(default_profile=profile))
+    assert result["admitted"] is False and result["blocker"] == "profile-not-in-first-release"
 
 
 def test_policy_rapid_multipush_cancels_by_pr_but_binds_each_head() -> None:
@@ -111,7 +121,6 @@ def test_policy_rapid_multipush_cancels_by_pr_but_binds_each_head() -> None:
     first = module.evaluate(pull_request_context())
     second_context = pull_request_context()
     second_context["event"]["pull_request"]["head"]["sha"] = "c" * 40
-    second_context["final_candidate"]["head_sha"] = "c" * 40
     second = module.evaluate(second_context)
     assert first["concurrency_group"] == second["concurrency_group"] == "merge-gate-v1-node-123-pr-17"
     assert first["head_sha"] == HEAD_SHA
@@ -126,13 +135,17 @@ def test_policy_concurrency_is_profile_scoped() -> None:
     assert node["concurrency_group"] != python["concurrency_group"]
 
 
-def test_policy_fails_closed_on_provider_timeout() -> None:
-    """Catches an inconclusive hosted provider response being promoted to PASS."""
-    module = load_policy()
-    context = pull_request_context(providers={"coderabbit": "timeout", "codex": "success"})
-    result = module.evaluate(context)
-    assert result["admitted"] is False
-    assert result["blocker"] == "provider-coderabbit-timeout"
+@pytest.mark.parametrize(
+    "claim",
+    [
+        {"providers": {"coderabbit": "success", "codex": "success"}},
+        {"final_candidate": {"admitted": True, "head_sha": HEAD_SHA}},
+    ],
+)
+def test_policy_rejects_caller_supplied_review_results(claim: dict[str, object]) -> None:
+    """Catches review evidence entering the gate as an input instead of a live read."""
+    with pytest.raises(ValueError, match="never a scope input"):
+        load_policy().evaluate(pull_request_context(default_profile="python", **claim))
 
 
 @pytest.mark.parametrize("profile", ["node", "powershell"])
@@ -211,7 +224,7 @@ def test_bot_runtime_requires_complete_matching_fields(field: str, value: object
         context["runtime"].pop(field, None)
         context["runtime"].update(data)
         result = module.evaluate(context)
-        assert not result["admitted"] and not result["provider_results"]
+        assert not result["admitted"]
         assert result["blocker"] == "dependabot-identity-or-scope-unverified"
         assert not result["dependabot_scope_digest"]
 
@@ -221,7 +234,7 @@ def test_bot_run_identity_cannot_fall_through_to_contributor_path(field: str) ->
     context = pull_request_context()
     context["runtime"] = {field: bot_context()["runtime"][field]}
     result = load_policy().evaluate(context)
-    assert not result["admitted"] and not result["provider_results"]
+    assert not result["admitted"]
     assert result["blocker"] == "dependabot-identity-or-scope-unverified"
 
 
@@ -232,7 +245,7 @@ def test_bot_digest_separates_events_attempts_and_platform_revisions() -> None:
     def digest(data: dict) -> str:
         result = module.evaluate(data)
         assert result["blocker"] == "dependabot-no-secret-finalization"
-        assert not result["admitted"] and not result["provider_results"]
+        assert not result["admitted"]
         return result["dependabot_scope_digest"]
 
     seen = {digest(context), digest(bot_context("python"))}
@@ -266,7 +279,6 @@ def test_policy_dependabot_is_closed_without_secrets_or_synthetic_pass() -> None
     result = module.evaluate(context)
     assert result["admitted"] is False
     assert result["blocker"] == "dependabot-no-secret-finalization"
-    assert result["provider_results"] == {}
     assert result["dependabot_scope_digest"]
 
 
@@ -302,7 +314,7 @@ def test_policy_dependabot_identity_and_scope_are_bound_to_exact_head() -> None:
     for candidate in (forged, mismatched_identity):
         result = module.evaluate(candidate)
         assert result["blocker"] == "dependabot-identity-or-scope-unverified"
-        assert not result["admitted"] and not result["provider_results"]
+        assert not result["admitted"]
         assert not result["dependabot_scope_digest"]
 
 
@@ -369,7 +381,7 @@ def test_bot_scope_requires_consistent_event_and_paths(defect: str) -> None:
         context["changed_files"] = ["package.json", "src/other.js"]
     result = module.evaluate(context)
     assert result["blocker"] == "dependabot-identity-or-scope-unverified"
-    assert not result["admitted"] and not result["provider_results"]
+    assert not result["admitted"]
     assert not result["dependabot_scope_digest"]
 
 
@@ -383,7 +395,7 @@ def test_bot_digest_covers_both_revisions_repository_pull_and_paths() -> None:
 
     def digest() -> str:
         result = module.evaluate(context)
-        assert not result["admitted"] and not result["provider_results"]
+        assert not result["admitted"]
         assert result["blocker"] == "dependabot-no-secret-finalization"
         assert len(result["dependabot_scope_digest"]) == 64
         return result["dependabot_scope_digest"]
@@ -694,7 +706,6 @@ def test_policy_merge_group_binds_synthetic_sha_and_never_copies_ai_pass() -> No
     assert result["head_sha"] == "d" * 40
     assert result["admitted"] is False
     assert result["blocker"] == "merge-group-ai-mapping-canary"
-    assert result["provider_results"] == {}
 
 
 @pytest.mark.parametrize("event_name", ["push", "schedule"])

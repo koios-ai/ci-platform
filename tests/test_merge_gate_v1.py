@@ -68,6 +68,8 @@ PROFILE_WORKFLOWS = {
 SOURCE_REPOSITORY = "koios-ai/ci-platform"
 SOURCE_REPOSITORY_GUARD = f"github.repository != '{SOURCE_REPOSITORY}'"
 
+REVIEW_JOB_IDS = ("codex-evidence", "findings-resolved")
+
 
 def profile_workflow_display_name(profile: str) -> str:
     return f"Koios CI / merge gate / {profile}"
@@ -1843,7 +1845,7 @@ def test_final_candidate_blocks_false_and_allows_true_without_inverting_admissio
         step = final["steps"][0]
         assert "if [[ '${{ needs.fast-scope.outputs.admitted }}' != 'true' ]]" in step["run"]
         assert "exit 1" in step["run"]
-        for job_id in ("deterministic", "security", "coverage", "coderabbit-evidence", "codex-evidence"):
+        for job_id in ("deterministic", "security", "coverage", "codex-evidence"):
             job = workflow["jobs"][job_id]
             assert "final-candidate" in job["needs"]
             assert "needs.final-candidate.result == 'success'" in job["if"]
@@ -1877,7 +1879,6 @@ def test_non_final_candidates_cannot_launch_profile_commands() -> None:
             "security",
             "runtime-evidence",
             "coverage",
-            "coderabbit-evidence",
             "codex-evidence",
             "findings-resolved",
         ):
@@ -1904,6 +1905,58 @@ def test_v1_contract_validator_rejects_heavy_work_smuggled_into_the_fast_lane(tm
 
     with pytest.raises(ValueError, match="fast deterministic lane"):
         load_validator().validate_workflow(fixture)
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "message"),
+    [
+        ("--reader codex\n", "--reader codex || true\n", "closed read-only review reader"),
+        ("      pull-requests: read\n", "      pull-requests: write\n", "closed read-only review reader"),
+        (
+            "needs.coverage.result == 'success' && needs.codex-evidence",
+            "needs.codex-evidence",
+            "closed read-only review reader",
+        ),
+        (
+            "--reader codex\n          python -I -B platform/scripts/review_evidence.py --reader threads",
+            "--reader threads",
+            "closed read-only review reader",
+        ),
+        (
+            "          CI_PROFILE: ${{ needs.fast-scope.outputs.profile }}\n        run: >-",
+            "          CI_PROFILE: ${{ needs.fast-scope.outputs.profile }}\n"
+            "          TOKEN: ${{ github.token }}\n        run: >-",
+            "forbidden capability: github.token",
+        ),
+        (
+            "        if: needs.fast-scope.outputs.profile != 'python'\n",
+            "        if: false\n",
+            "fast deterministic lane",
+        ),
+    ],
+)
+def test_v1_contract_validator_pins_the_review_readers(tmp_path: Path, old: str, new: str, message: str) -> None:
+    """Catches a review job that swallows a failure, skips a recheck, or a token leaking to another lane."""
+    fixture = copy_contract_fixture(tmp_path)
+    path = fixture / ".github/workflows/merge-gate-v1.yml"
+    raw = path.read_text(encoding="utf-8")
+    assert old in raw
+    path.write_text(raw.replace(old, new, 1), encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        load_validator().validate_workflow(fixture)
+
+
+def test_review_jobs_run_last_with_read_only_access_and_no_target_checkout() -> None:
+    """Catches reviews deciding before the quality lanes or target code meeting the job token."""
+    for workflow_name in PROFILE_WORKFLOWS.values():
+        jobs = yaml.safe_load((ROOT / ".github/workflows" / workflow_name).read_text(encoding="utf-8"))["jobs"]
+        for job_id in REVIEW_JOB_IDS:
+            job = jobs[job_id]
+            assert {"deterministic", "security", "runtime-evidence", "coverage"} <= set(job["needs"])
+            assert set(job["permissions"].values()) == {"read"}
+            assert "outputs.head_sha" not in json.dumps(job["steps"])
+        for job_id, job in jobs.items():
+            assert ("github.token" in json.dumps(job)) == (job_id in REVIEW_JOB_IDS)
 
 
 @pytest.mark.parametrize("mutation", ["missing-result", "weak-result", "inverted-admission"])
@@ -2235,6 +2288,18 @@ def test_v1_contract_keeps_merge_gate_release_explicitly_not_ready() -> None:
             "target_code_execution": False,
         },
         "policy_model": "scripts/merge_gate_policy.py",
+        "review_evidence": {
+            "reader": "scripts/review_evidence.py",
+            "jobs": ["codex-evidence", "findings-resolved"],
+            "runs_after": ["deterministic", "security", "runtime-evidence", "coverage"],
+            "token_access": "read-only",
+            "codex": "completed-app-summary-state-without-findings-for-exact-head",
+            "unresolved_threads": 0,
+            "summary_edited_by_others": "blocked",
+            "caller_supplied_results": "rejected",
+            "final_attempt": "re-run-failed-jobs-of-the-newest-run-for-the-same-head",
+            "hosted_verification": "not-run",
+        },
         "profile_runner": "scripts/profile_runner.py --execute --lane <lane>",
         "legacy_v1_candidates": [],
         "local_validation_authority": "structural-only-non-authoritative",

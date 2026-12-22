@@ -1,0 +1,415 @@
+"""Read the live review evidence for one exact pull-request head, fail closed.
+
+The merge gate runs this from the immutable platform checkout with a read-only
+token. It never waits, writes or accepts a caller-supplied result. A missing,
+stale, pending, rate-limited, edited or ambiguous signal blocks the gate.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import re
+import sys
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+SCRIPTS = Path(__file__).resolve().parent
+PUBLISHER = SCRIPTS.parent / ".github/actions/publish-final-contexts/publish_final_contexts.py"
+SHA = re.compile(r"[0-9a-f]{40}")
+REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}")
+BASE_BRANCH = "main"
+MAX_BODY = 262_144
+MAX_PAGES = 10
+MAX_EVENT_BYTES = 4 * 1024 * 1024
+# Codex is the only review provider. See x-first-release in contract/v1.json.
+READERS = ("codex", "threads")
+CODEX_USER = 199175422
+
+CODEX_SUMMARY = "<!-- codex-pull-request-review-summary -->"
+CODEX_STATE = re.compile(r"<!-- codex-review-state:v1 (\{[^\r\n]*\}) -->")
+CODEX_FIELDS = {"commit_sha", "has_any_findings", "has_unresolved_findings", "status"}
+
+COMMENT_QUERY = """
+query ReviewSummary($id: ID!, $cursor: String) {
+  node(id: $id) {
+    ... on IssueComment {
+      databaseId
+      body
+      lastEditedAt
+      author { __typename ... on Bot { databaseId } }
+      editor { __typename ... on Bot { databaseId } }
+      userContentEdits(first: 100, after: $cursor) {
+        nodes { editedAt editor { __typename ... on Bot { databaseId } } }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}
+"""
+THREAD_QUERY = """
+query ReviewThreads($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $cursor) {
+        nodes { id isResolved }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}
+"""
+
+
+class EvidenceError(RuntimeError):
+    """Evidence is absent or unusable. The message never repeats provider text."""
+
+
+@dataclass(frozen=True)
+class Subject:
+    repository: str
+    repository_id: int
+    number: int
+    head_sha: str
+    base_sha: str
+    run_id: int
+    run_attempt: int
+
+
+def _load(name: str, path: Path) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("platform review reader is incomplete")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+koios_ci = _load("_ci_koios", SCRIPTS / "koios_ci.py")
+publisher = _load("_ci_publisher", PUBLISHER)
+Request = Callable[[str, str, dict[str, Any] | None], Any]
+
+
+def _mapping(value: Any, name: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise EvidenceError(f"{name} is malformed")
+    return value
+
+
+def _positive(value: Any) -> bool:
+    return type(value) is int and value > 0
+
+
+def _json(raw: str, name: str) -> Mapping[str, Any]:
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise EvidenceError(f"{name} repeats a field")
+        return result
+
+    try:
+        return _mapping(json.loads(raw, object_pairs_hook=unique), name)
+    except (json.JSONDecodeError, RecursionError) as error:
+        raise EvidenceError(f"{name} is malformed") from error
+
+
+def read_subject(event: Any, environment: Mapping[str, str]) -> Subject:
+    """Take identity only from the runner's event and its immutable run variables."""
+    payload = _mapping(event, "event")
+    pull = _mapping(payload.get("pull_request"), "event pull request")
+    repository = _mapping(payload.get("repository"), "event repository")
+    head = _mapping(pull.get("head"), "event head")
+    base = _mapping(pull.get("base"), "event base")
+    name = environment.get("GITHUB_REPOSITORY", "")
+    run = environment.get("GITHUB_RUN_ID", "")
+    attempt = environment.get("GITHUB_RUN_ATTEMPT", "")
+    if (
+        environment.get("GITHUB_EVENT_NAME") != "pull_request"
+        or not REPOSITORY.fullmatch(name)
+        or repository.get("full_name") != name
+        or not _positive(repository.get("id"))
+        or environment.get("GITHUB_REPOSITORY_ID") != str(repository["id"])
+        or not _positive(pull.get("number"))
+        or not all(isinstance(side.get("sha"), str) and SHA.fullmatch(side["sha"]) for side in (head, base))
+        or not all(re.fullmatch(r"[1-9][0-9]{0,19}", value) for value in (run, attempt))
+    ):
+        raise EvidenceError("event identity is malformed")
+    return Subject(name, repository["id"], pull["number"], head["sha"], base["sha"], int(run), int(attempt))
+
+
+def check_pull(subject: Subject, pull: Any) -> None:
+    pull = _mapping(pull, "live pull request")
+    sides = {name: _mapping(pull.get(name), f"live {name}") for name in ("head", "base")}
+    if any(_mapping(side.get("repo"), "live repository").get("id") != subject.repository_id for side in sides.values()):
+        raise EvidenceError("pull request is not from this repository")
+    if pull.get("number") != subject.number or pull.get("state") != "open":
+        raise EvidenceError("pull request is not open")
+    if pull.get("draft") is not False:
+        raise EvidenceError("pull request is a draft")
+    if sides["base"].get("ref") != BASE_BRANCH:
+        raise EvidenceError("pull request does not target the protected base")
+    if sides["head"].get("sha") != subject.head_sha or sides["base"].get("sha") != subject.base_sha:
+        raise EvidenceError("pull request moved after this run started")
+
+
+def _own_run(subject: Subject, value: Any) -> Mapping[str, Any]:
+    run = _mapping(value, "workflow run")
+    if (
+        run.get("id") != subject.run_id
+        or run.get("run_attempt") != subject.run_attempt
+        or run.get("event") != "pull_request"
+        or run.get("head_sha") != subject.head_sha
+        or not _positive(run.get("workflow_id"))
+        or not _positive(run.get("run_number"))
+        or not isinstance(run.get("path"), str)
+        or not run["path"]
+    ):
+        raise EvidenceError("workflow run identity is malformed or superseded")
+    return run
+
+
+def check_run(subject: Subject, run: Any, siblings: list[Mapping[str, Any]]) -> None:
+    """An older run must not become green after a newer run of the same gate."""
+    run = _own_run(subject, run)
+    own = 0
+    for row in siblings:
+        if row.get("head_sha") != subject.head_sha or not _positive(row.get("id")):
+            raise EvidenceError("workflow run inventory is malformed")
+        if row["id"] == subject.run_id:
+            own += 1
+        elif row["id"] > subject.run_id and any(row.get(key) == run[key] for key in ("workflow_id", "path")):
+            raise EvidenceError("a newer run of this gate exists for the same head")
+    if own != 1:
+        raise EvidenceError("workflow run inventory omits this run")
+
+
+def _codex(actor: Any) -> bool:
+    return (
+        isinstance(actor, Mapping)
+        and actor.get("__typename") == "Bot"
+        and type(actor.get("databaseId")) is int
+        and actor["databaseId"] == CODEX_USER
+    )
+
+
+def _written_by_app(comment: Mapping[str, Any], user: Mapping[str, Any]) -> bool:
+    identity = next(item for item in koios_ci.DEFAULT_PROVIDERS if item.name == "codex")
+    return (
+        user.get("login") == identity.login
+        and user.get("type") == "Bot"
+        and koios_ci._provider_app_matches(comment.get("performed_via_github_app"), identity)
+        and isinstance(comment.get("node_id"), str)
+        and _positive(comment.get("id"))
+    )
+
+
+def select_summary(comments: list[Mapping[str, Any]]) -> Mapping[str, Any]:
+    """Return the single summary written by the Codex App."""
+    matches = []
+    for comment in comments:
+        user = comment.get("user")
+        body = comment.get("body")
+        if not isinstance(user, Mapping) or user.get("id") != CODEX_USER:
+            continue
+        if not isinstance(body, str) or len(body) > MAX_BODY:
+            raise EvidenceError("codex comment is malformed or oversized")
+        if CODEX_SUMMARY not in body:
+            continue
+        if not _written_by_app(comment, user):
+            raise EvidenceError("codex summary has an untrusted identity")
+        matches.append(comment)
+    if not matches:
+        raise EvidenceError("codex summary is missing")
+    if len(matches) != 1:
+        raise EvidenceError("codex summary is ambiguous")
+    return matches[0]
+
+
+def check_authorship(comment: Mapping[str, Any], pages: list[Mapping[str, Any]]) -> None:
+    """Writers can edit a bot comment, and a later bot edit can keep their text. Trust only Codex's own."""
+    for node in pages:
+        edited = node.get("lastEditedAt") is not None
+        if (
+            node.get("databaseId") != comment["id"]
+            or node.get("body") != comment["body"]
+            or not _codex(node.get("author"))
+            or (edited and not _codex(node.get("editor")))
+            or (not edited and node.get("editor") is not None)
+        ):
+            raise EvidenceError("codex summary changed or was last edited by someone else")
+        rows = _mapping(node.get("userContentEdits"), "codex edit history").get("nodes")
+        if not isinstance(rows, list) or not all(isinstance(row, Mapping) for row in rows):
+            raise EvidenceError("codex edit history is malformed")
+        if edited and not rows:
+            raise EvidenceError("codex edit history is missing")
+        if not all(_codex(row.get("editor")) for row in rows):
+            raise EvidenceError("codex summary was edited by someone else")
+
+
+def check_reviews(reviews: list[Mapping[str, Any]], head_sha: str) -> None:
+    """Codex posts a review only when it has something to report."""
+    for review in reviews:
+        user = review.get("user")
+        if not isinstance(user, Mapping) or user.get("id") != CODEX_USER:
+            continue
+        commit = review.get("commit_id")
+        if not isinstance(commit, str) or not SHA.fullmatch(commit):
+            raise EvidenceError("codex review is malformed")
+        if commit == head_sha:
+            raise EvidenceError("codex reported findings on this head")
+
+
+def check_codex_summary(body: str, head_sha: str) -> None:
+    states = CODEX_STATE.findall(body)
+    if len(states) != 1:
+        raise EvidenceError("codex state is missing or ambiguous")
+    state = _json(states[0], "codex state")
+    if set(state) != {"code_review", "security_review"}:
+        raise EvidenceError("codex state has an unknown shape")
+    code = _mapping(state["code_review"], "codex code review")
+    security = _mapping(state["security_review"], "codex security review")
+    if set(code) != CODEX_FIELDS or set(security) != CODEX_FIELDS:
+        raise EvidenceError("codex state has an unknown shape")
+    if code["commit_sha"] != head_sha:
+        raise EvidenceError("codex summary does not cover this head")
+    if code["status"] != "completed":
+        raise EvidenceError("codex review is not completed")
+    if code["has_any_findings"] is not False or code["has_unresolved_findings"] is not False:
+        raise EvidenceError("codex reported findings on this head")
+    # The security review is optional. Once requested, it must be finished and clear.
+    if any(value is not None for value in security.values()) and (
+        security["status"] != "completed" or security["has_unresolved_findings"] is not False
+    ):
+        raise EvidenceError("codex security review is unfinished or has findings")
+
+
+class Reader:
+    """Collect evidence through one read-only installation token."""
+
+    def __init__(self, token: str, request: Request | None = None) -> None:
+        if not token.startswith("ghs_"):
+            raise EvidenceError("only the job's own GitHub Actions token is accepted")
+        self._token = token
+        self._request = request or self._http
+
+    def _http(self, method: str, path: str, payload: dict[str, Any] | None) -> Any:
+        return publisher.api_request(method, path, token=self._token, payload=payload)
+
+    def get(self, path: str) -> Any:
+        return self._request("GET", path, None)
+
+    def pages(self, path: str, key: str | None = None) -> list[Mapping[str, Any]]:
+        rows: list[Mapping[str, Any]] = []
+        separator = "&" if "?" in path else "?"
+        for page in range(1, MAX_PAGES + 1):
+            payload = self.get(f"{path}{separator}per_page=100&page={page}")
+            items = _mapping(payload, "API page").get(key) if key else payload
+            if not isinstance(items, list) or not all(isinstance(item, Mapping) for item in items):
+                raise EvidenceError("API page is malformed")
+            rows.extend(items)
+            if len(items) < 100:
+                if key and payload.get("total_count") != len(rows):
+                    raise EvidenceError("API pages are incomplete")
+                return rows
+        raise EvidenceError("API result exceeds the page limit")
+
+    def graphql(self, query: str, variables: dict[str, Any]) -> Mapping[str, Any]:
+        payload = _mapping(
+            self._request("POST", "/graphql", {"query": query, "variables": variables}), "GraphQL response"
+        )
+        if payload.get("errors"):
+            raise EvidenceError("GraphQL returned errors")
+        return _mapping(payload.get("data"), "GraphQL data")
+
+    def _next(self, connection: Mapping[str, Any]) -> str | None:
+        page = _mapping(connection.get("pageInfo"), "GraphQL page")
+        if page.get("hasNextPage") is False:
+            return None
+        cursor = page.get("endCursor")
+        if page.get("hasNextPage") is not True or not isinstance(cursor, str) or not cursor:
+            raise EvidenceError("GraphQL page is malformed")
+        return cursor
+
+    def comment_history(self, node_id: str) -> list[Mapping[str, Any]]:
+        pages: list[Mapping[str, Any]] = []
+        cursor: str | None = None
+        for _ in range(MAX_PAGES):
+            node = _mapping(self.graphql(COMMENT_QUERY, {"id": node_id, "cursor": cursor}).get("node"), "comment")
+            pages.append(node)
+            cursor = self._next(_mapping(node.get("userContentEdits"), "edit history"))
+            if cursor is None:
+                return pages
+        raise EvidenceError("comment edit history exceeds the page limit")
+
+    def check_threads(self, subject: Subject) -> None:
+        owner, name = subject.repository.split("/")
+        cursor: str | None = None
+        for _ in range(MAX_PAGES):
+            data = self.graphql(
+                THREAD_QUERY, {"owner": owner, "name": name, "number": subject.number, "cursor": cursor}
+            )
+            pull = _mapping(_mapping(data.get("repository"), "repository").get("pullRequest"), "pull request")
+            threads = _mapping(pull.get("reviewThreads"), "review threads")
+            nodes = threads.get("nodes")
+            if not isinstance(nodes, list) or not all(
+                isinstance(node, Mapping) and type(node.get("isResolved")) is bool for node in nodes
+            ):
+                raise EvidenceError("review threads are malformed")
+            if not all(node["isResolved"] for node in nodes):
+                raise EvidenceError("a review thread is unresolved")
+            cursor = self._next(threads)
+            if cursor is None:
+                return
+        raise EvidenceError("review threads exceed the page limit")
+
+    def check_boundary(self, subject: Subject) -> None:
+        root = f"/repos/{subject.repository}"
+        check_pull(subject, self.get(f"{root}/pulls/{subject.number}"))
+        runs = self.pages(f"{root}/actions/runs?event=pull_request&head_sha={subject.head_sha}", "workflow_runs")
+        check_run(subject, self.get(f"{root}/actions/runs/{subject.run_id}"), runs)
+
+    def check_codex(self, subject: Subject) -> None:
+        root = f"/repos/{subject.repository}"
+        check_reviews(self.pages(f"{root}/pulls/{subject.number}/reviews"), subject.head_sha)
+        comment = select_summary(self.pages(f"{root}/issues/{subject.number}/comments"))
+        check_codex_summary(comment["body"], subject.head_sha)
+        check_authorship(comment, self.comment_history(comment["node_id"]))
+
+    def run(self, subject: Subject, reader: str) -> None:
+        self.check_boundary(subject)
+        if reader == "threads":
+            self.check_threads(subject)
+        else:
+            self.check_codex(subject)
+        # The pull request can move while evidence is collected.
+        self.check_boundary(subject)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--reader", choices=READERS, required=True)
+    args = parser.parse_args(argv)
+    try:
+        event_path = Path(os.environ["GITHUB_EVENT_PATH"])
+        if event_path.stat().st_size > MAX_EVENT_BYTES:
+            raise EvidenceError("event payload is oversized")
+        subject = read_subject(json.loads(event_path.read_bytes()), os.environ)
+        Reader(os.environ.get("GITHUB_TOKEN", "")).run(subject, args.reader)
+    except EvidenceError as error:
+        print(f"{args.reader} evidence blocked: {error}", file=sys.stderr)
+        return 1
+    except Exception as error:  # Any unexpected failure must block without echoing API data.
+        print(f"{args.reader} evidence blocked: {type(error).__name__}", file=sys.stderr)
+        return 1
+    print(f"{args.reader} evidence is clean for {subject.head_sha}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

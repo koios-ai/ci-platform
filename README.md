@@ -63,17 +63,14 @@ Codex is the only required review provider. CodeRabbit, DeepSource and Codecov
 are withdrawn, so no part of the first release may require, wait for or upload
 to them. Codex is therefore a single point of failure on purpose: a missing,
 pending, stale, rate-limited or ambiguous Codex review blocks the merge, and
-nothing else can stand in for it. The merge gate still contains the CodeRabbit
-stop job until a separately reviewed change removes it. The sections below
-that describe the withdrawn services document the excluded consumer
-templates. A later release must remove those parts before it adds the
-templates back.
+nothing else can stand in for it. The sections below that describe the
+withdrawn services document the excluded consumer templates. A later release
+must remove those parts before it adds the templates back.
 
-Affected-test selection is excluded as well. The Python workflow still stops
-at that step on purpose, so it cannot pass yet. Before the first release, a
-separately reviewed change must make Python depend on the full isolated suite
-instead of a test selection. Clearing the blocker list does not replace that
-change.
+Affected-test selection is excluded as well. The Python profile depends on
+the full isolated suite instead, so only the other profiles still stop at
+that step. Python remains blocked by the coverage stop until isolated
+execution has hosted proof.
 
 The split decides which release needs a blocker. It closes none of them:
 
@@ -90,7 +87,9 @@ explicit maintainer approval, that targets only the private diagnostic canary
 repository. Evaluate mode can read back the profile assignment, but it blocks
 nothing. Proving that GitHub refuses a merge therefore needs an active ruleset
 there. The exception never covers a consumer, its results are not cutover
-evidence, and the ruleset is removed after the canary round.
+evidence, and the ruleset is removed after the canary round. The maintainer
+who approves it also owns its removal, including after an interrupted round,
+and reads back that it is gone.
 `ruleset_activation_permitted` stays false.
 
 ## Source-bound merge gate v1 (blocked release)
@@ -149,10 +148,10 @@ and zero unexpected profile workflows before release.
 
 `scripts/merge_gate_policy.py` validates the closed profile/path pair and
 immutable `workflow_ref`, exact base/head SHA, profile-scoped multipush
-cancellation, draft and merge-group behavior, provider states, and explicit
-required/not-applicable lanes. If the author, sender or run
-identity indicates Dependabot, the policy blocks admission and returns no
-provider results. A diagnostic digest requires the exact bot author and
+cancellation, merge-group behavior, and explicit required/not-applicable
+lanes. It admits only the `python` profile in the first release and rejects
+any caller-supplied review result. If the author, sender or run
+identity indicates Dependabot, the policy blocks admission. A diagnostic digest requires the exact bot author and
 sender, matching original and triggering actors, repository and PR ref,
 and a checkout at the PR head. A maintainer rerun gets no digest.
 The digest binds the event action, pinned workflow, run ID and attempt,
@@ -212,9 +211,44 @@ changes to transitive package releases and lockfile reformatting require
 separate review. Run a frozen install and tests independently. This mode
 does not extend the merge policy's list of dependency paths.
 
-Initial, draft, and otherwise non-final runs execute bounded fast scope only:
-provenance, event/head validation, and changed-file classification. Target
-dependencies, tests, scans, and coverage all require a successful
+### Live review evidence
+
+One workflow run carries both the quality lanes and the review evidence.
+Drafts run the quality lanes too. The two review jobs start only after
+deterministic checks, security, isolated runtime and coverage succeed. They run
+`scripts/review_evidence.py` from the immutable platform checkout with the
+job's read-only token and never check out target code. Nothing waits, polls,
+labels, dispatches or writes a check.
+
+Every reader first confirms that the pull request is open, is not a draft,
+comes from the same repository, targets `main` and still has the event's exact
+head and base. It also confirms that its own run is the newest run of this gate
+for that head, so re-running an older run cannot hide a newer failure. The
+boundary is read again after the evidence. The accepted signals are:
+
+| Reader | Accepted on the exact head | Blocks, among others |
+|---|---|---|
+| Codex | The state in its one summary comment names the full head, is completed and has no findings, and it left no review there | A summary for another commit, a running or failed review |
+| Threads | No unresolved review thread | Incomplete pagination |
+
+People with write access can edit Codex's comment. The reader compares the
+REST and GraphQL copies and blocks when anyone else ever edited it. Codex
+keeps one summary per pull request, so continue in a new pull request after
+such an edit.
+
+To finish a pull request, mark it ready and wait for the Codex review. Then use
+GitHub's "Re-run failed jobs" on the newest gate run. GitHub keeps the results
+that already passed, so `findings-resolved` reads the Codex evidence again. If
+a new review is needed, repeat the re-run afterwards. Closing and reopening the
+pull request starts a complete run.
+
+The Codex signal follows recorded output, not a documented contract. A changed
+format blocks. The GraphQL reads, the partial re-run and GitHub's use of its
+result still need hosted verification.
+
+### Scope and quality lanes
+
+Target dependencies, tests, scans, and coverage all require a successful
 `admitted=true` final-candidate result. The terminal job is always present and
 fails closed when any required result is failed, skipped, missing, or
 inconclusive.
@@ -757,6 +791,8 @@ A retry or PR change detected
 after dispatch blocks the handoff but does not cancel the controller.
 Revalidate independently before publishing. The broad GitHub rerun
 endpoint remains forbidden because it cannot target an exact attempt safely.
+Only the source-bound merge gate may re-run its failed review jobs. They
+reject a superseded attempt and read all evidence again.
 
 `ci-final` starts deterministic final evidence; it does not directly start AI
 review. After the exact-head Security and Coverage publishers both write and
@@ -1415,7 +1451,7 @@ On Linux, run the same hermetic test harness with
 - Isolated target containers still own their scratch evidence. Prove storage
   enforcement and cleanup on a hosted runner and independently observe test
   completion before relying on any runtime result for admission.
-- The fast affected-test lane is also blocked until a protected supervisor
+- Outside the Python profile, the fast affected-test lane is also blocked until a protected supervisor
   proves the selected tests, and strict mypy needs a hosted adoption ratchet
   for existing consumers.
 - The first critical consumer still needs both the closed v1 test-policy

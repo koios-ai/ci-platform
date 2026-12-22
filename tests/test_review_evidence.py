@@ -1,0 +1,375 @@
+"""Review evidence must come from the provider, for the exact head, right now."""
+
+from __future__ import annotations
+
+import copy
+import importlib.util
+import json
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+REPO = "example/repository"
+HEAD = "a" * 40
+BASE = "b" * 40
+OLD = "c" * 40
+RUN = 500
+WORKFLOW = {"workflow_id": 9, "path": ".github/workflows/merge-gate-python-v1.yml"}
+CODEX = 199175422
+BOT = {"__typename": "Bot", "databaseId": CODEX}
+
+
+def load_reader() -> ModuleType:
+    path = ROOT / "scripts/review_evidence.py"
+    spec = importlib.util.spec_from_file_location("review_evidence", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+reader = load_reader()
+
+
+def codex_body(head: str = HEAD, security: dict[str, Any] | None = None, **review: Any) -> str:
+    empty = dict.fromkeys(("commit_sha", "has_any_findings", "has_unresolved_findings", "status"))
+    code = {
+        "commit_sha": head,
+        "has_any_findings": False,
+        "has_unresolved_findings": False,
+        "status": "completed",
+        **review,
+    }
+    state = {"code_review": code, "security_review": {**empty, **(security or {})}}
+    return f"{reader.CODEX_SUMMARY}\n<!-- codex-review-state:v1 {json.dumps(state, separators=(',', ':'))} -->\n"
+
+
+def comment(body: str) -> dict[str, Any]:
+    return {
+        "id": 71,
+        "node_id": "IC_71",
+        "body": body,
+        "user": {"id": CODEX, "login": "chatgpt-codex-connector[bot]", "type": "Bot"},
+        "performed_via_github_app": {"id": 1144995, "slug": "chatgpt-codex-connector"},
+    }
+
+
+class GitHub:
+    """Serve one mutable, fully clean pull request."""
+
+    def __init__(self) -> None:
+        side = {"ref": "main", "sha": BASE, "repo": {"id": 42}}
+        self.pull: dict[str, Any] = {
+            "number": 7,
+            "state": "open",
+            "draft": False,
+            "base": side,
+            "head": {**side, "ref": "topic", "sha": HEAD},
+        }
+        self.run_row: dict[str, Any] = {
+            "id": RUN,
+            "run_attempt": 2,
+            "run_number": 5,
+            "event": "pull_request",
+            "head_sha": HEAD,
+            **WORKFLOW,
+        }
+        self.runs = [self.run_row]
+        self.reviews: list[dict[str, Any]] = []
+        self.comments = [comment(codex_body())]
+        self.threads: list[dict[str, Any]] = [{"id": "T1", "isResolved": True}]
+        self.edits: dict[int, dict[str, Any]] = {}
+        self.on_pull: Callable[[int], None] = lambda count: None
+        self.pull_reads = 0
+
+    def node(self, identifier: int) -> dict[str, Any]:
+        row = next(item for item in self.comments if item["id"] == identifier)
+        return {
+            "databaseId": identifier,
+            "body": row["body"],
+            "lastEditedAt": "2026-12-01T10:05:00Z",
+            "author": BOT,
+            "editor": BOT,
+            "userContentEdits": {
+                "nodes": [{"editedAt": "2026-12-01T10:05:00Z", "editor": BOT}],
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+            },
+            **self.edits.get(identifier, {}),
+        }
+
+    def __call__(self, method: str, path: str, payload: dict[str, Any] | None) -> Any:
+        if method == "POST":
+            assert path == "/graphql" and payload is not None
+            assert payload["query"].lstrip().startswith("query ")
+            if "node(id" in payload["query"]:
+                return {"data": {"node": self.node(int(payload["variables"]["id"].removeprefix("IC_")))}}
+            page = {"hasNextPage": False, "endCursor": None}
+            threads = {"nodes": self.threads, "pageInfo": page}
+            return {"data": {"repository": {"pullRequest": {"reviewThreads": threads}}}}
+        assert method == "GET"
+        path = path.removeprefix(f"/repos/{REPO}")
+        if path == "/pulls/7":
+            self.pull_reads += 1
+            self.on_pull(self.pull_reads)
+            return copy.deepcopy(self.pull)
+        if path == f"/actions/runs/{RUN}":
+            return self.run_row
+        if path.startswith("/actions/runs?"):
+            return {"total_count": len(self.runs), "workflow_runs": self.runs}
+        if path.startswith("/pulls/7/reviews?"):
+            return self.reviews
+        if path.startswith("/issues/7/comments?"):
+            return self.comments
+        raise AssertionError(f"unexpected request {path}")
+
+
+@pytest.fixture
+def github(monkeypatch: pytest.MonkeyPatch) -> GitHub:
+    api = GitHub()
+
+    def request(method: str, path: str, *, token: str, payload: Any = None, **_: Any) -> Any:
+        assert token == "ghs_example"
+        return api(method, path, payload)
+
+    monkeypatch.setattr(reader.publisher, "api_request", request)
+    return api
+
+
+SUBJECT = reader.Subject(REPO, 42, 7, HEAD, BASE, RUN, 2)
+
+
+def evaluate(name: str) -> None:
+    reader.Reader("ghs_example").run(SUBJECT, name)
+
+
+@pytest.mark.parametrize("name", reader.READERS)
+def test_clean_live_evidence_passes(github: GitHub, name: str) -> None:
+    evaluate(name)
+    assert github.pull_reads == 2
+
+
+@pytest.mark.parametrize("name", reader.READERS)
+@pytest.mark.parametrize(
+    ("side", "field", "value", "message"),
+    [
+        (None, "draft", True, "draft"),
+        (None, "draft", None, "draft"),
+        (None, "state", "closed", "not open"),
+        ("head", "sha", OLD, "moved"),
+        ("base", "sha", OLD, "moved"),
+        ("base", "ref", "release", "protected base"),
+        ("head", "repo", {"id": 43}, "not from this repository"),
+    ],
+)
+def test_pull_request_boundary_blocks(
+    github: GitHub, name: str, side: str | None, field: str, value: Any, message: str
+) -> None:
+    target = github.pull[side] if side else github.pull
+    target[field] = value
+    with pytest.raises(reader.EvidenceError, match=message):
+        evaluate(name)
+
+
+@pytest.mark.parametrize("name", reader.READERS)
+def test_pull_request_moving_during_collection_blocks(github: GitHub, name: str) -> None:
+    def move(count: int) -> None:
+        if count == 2:
+            github.pull["head"]["sha"] = OLD
+
+    github.on_pull = move
+    with pytest.raises(reader.EvidenceError, match="moved"):
+        evaluate(name)
+
+
+@pytest.mark.parametrize("name", reader.READERS)
+@pytest.mark.parametrize("conclusion", ["success", "failure", "startup_failure", None])
+def test_rerunning_an_older_run_cannot_hide_a_newer_one(github: GitHub, name: str, conclusion: str | None) -> None:
+    github.runs.append({**github.run_row, "id": RUN + 1, "run_number": 6, "conclusion": conclusion})
+    with pytest.raises(reader.EvidenceError, match="newer run"):
+        evaluate(name)
+
+
+def test_older_and_unrelated_runs_do_not_block(github: GitHub) -> None:
+    other = {"workflow_id": 10, "path": ".github/workflows/other.yml"}
+    github.runs += [{**github.run_row, "id": RUN - 1}, {**github.run_row, "id": RUN + 1, **other}]
+    evaluate("codex")
+
+
+@pytest.mark.parametrize(
+    "change", [{"run_attempt": 3}, {"event": "workflow_dispatch"}, {"head_sha": OLD}, {"id": RUN + 7}, {"path": ""}]
+)
+def test_superseded_or_foreign_run_blocks(github: GitHub, change: dict[str, Any]) -> None:
+    github.run_row.update(change)
+    with pytest.raises(reader.EvidenceError, match="run"):
+        evaluate("codex")
+
+
+def test_missing_own_run_blocks(github: GitHub) -> None:
+    github.runs = []
+    with pytest.raises(reader.EvidenceError, match="omits this run"):
+        evaluate("codex")
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (codex_body(OLD), "cover this head"),
+        (codex_body(HEAD[:7]), "cover this head"),
+        (codex_body(status="in_progress"), "not completed"),
+        (codex_body(has_any_findings=True), "findings"),
+        (codex_body(has_any_findings=None), "findings"),
+        (codex_body(has_unresolved_findings=True), "findings"),
+        (codex_body(extra=True), "unknown shape"),
+        (codex_body() + codex_body(), "ambiguous"),
+        (codex_body(security={"status": "in_progress"}), "security review"),
+        (codex_body(security={"status": "completed", "has_unresolved_findings": True}), "security review"),
+        (codex_body().replace('"status":"completed"', '"status":"failed","status":"completed"'), "repeats"),
+        (f"{reader.CODEX_SUMMARY}\nPASS", "missing"),
+    ],
+)
+def test_codex_state_must_be_exact_and_clean(github: GitHub, body: str, message: str) -> None:
+    github.comments[0]["body"] = body
+    with pytest.raises(reader.EvidenceError, match=message):
+        evaluate("codex")
+
+
+def test_a_native_review_on_this_head_blocks_but_older_reviews_do_not(github: GitHub) -> None:
+    github.reviews = [{"user": {"id": CODEX}, "commit_id": OLD}, {"user": {"id": 5}, "commit_id": HEAD}]
+    evaluate("codex")
+    github.reviews.append({"user": {"id": CODEX}, "commit_id": HEAD})
+    with pytest.raises(reader.EvidenceError, match="reported findings"):
+        evaluate("codex")
+
+
+@pytest.mark.parametrize("user", [136622811, 5])
+def test_no_other_reviewer_can_stand_in_for_codex(github: GitHub, user: int) -> None:
+    """Codex is a single point of failure on purpose. Without its own summary the gate stays closed."""
+    github.comments[0]["user"] = {"id": user, "login": "other[bot]", "type": "Bot"}
+    with pytest.raises(reader.EvidenceError, match="codex summary is missing"):
+        evaluate("codex")
+
+
+@pytest.mark.parametrize("change", ["missing", "duplicate", "human", "no-app", "other-app", "copied"])
+def test_summary_identity_cannot_be_borrowed(github: GitHub, change: str) -> None:
+    row = github.comments[0]
+    if change == "missing":
+        github.comments = []
+    elif change == "duplicate":
+        github.comments.append({**row, "id": 99, "node_id": "IC_99"})
+    elif change == "human":
+        row["user"] = {"id": 5, "login": "someone", "type": "User"}
+    elif change == "no-app":
+        row["performed_via_github_app"] = None
+    elif change == "other-app":
+        row["performed_via_github_app"] = {"id": 15368, "slug": "github-actions"}
+    else:
+        row["user"] = {**row["user"], "login": "someone[bot]"}
+    with pytest.raises(reader.EvidenceError, match=r"missing|ambiguous|untrusted"):
+        evaluate("codex")
+
+
+HUMAN = {"__typename": "User"}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"editor": HUMAN},
+        {"editor": {"__typename": "Bot", "databaseId": 1}},
+        {"editor": None},
+        {"author": HUMAN},
+        {"body": "changed meanwhile"},
+        {"databaseId": 1},
+        {"lastEditedAt": None},
+    ],
+)
+def test_a_summary_last_edited_by_anyone_else_blocks(github: GitHub, change: dict[str, Any]) -> None:
+    github.edits[71] = change
+    with pytest.raises(reader.EvidenceError, match="edited by someone else"):
+        evaluate("codex")
+
+
+@pytest.mark.parametrize("editor", [HUMAN, None])
+def test_a_later_codex_edit_cannot_launder_another_edit(github: GitHub, editor: Any) -> None:
+    """Codex can keep earlier text when it edits its own comment again."""
+    rows = [
+        {"editedAt": "2026-12-01T10:05:00Z", "editor": BOT},
+        {"editedAt": "2026-11-30T10:00:00Z", "editor": editor},
+    ]
+    github.edits[71] = {"userContentEdits": {"nodes": rows, "pageInfo": {"hasNextPage": False, "endCursor": None}}}
+    with pytest.raises(reader.EvidenceError, match="edited by someone else"):
+        evaluate("codex")
+
+
+def test_an_unedited_summary_is_accepted(github: GitHub) -> None:
+    empty = {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}
+    github.edits[71] = {"lastEditedAt": None, "editor": None, "userContentEdits": empty}
+    evaluate("codex")
+    github.edits[71] = {"userContentEdits": empty}
+    with pytest.raises(reader.EvidenceError, match="history is missing"):
+        evaluate("codex")
+
+
+def test_unresolved_or_malformed_threads_block(github: GitHub) -> None:
+    for node in ({"id": "T2", "isResolved": False}, {"id": "T2", "isResolved": None}, {"id": "T2"}):
+        github.threads = [{"id": "T1", "isResolved": True}, node]
+        with pytest.raises(reader.EvidenceError, match="thread"):
+            evaluate("threads")
+
+
+EVENT = {
+    "pull_request": {"number": 7, "head": {"sha": HEAD}, "base": {"sha": BASE}},
+    "repository": {"id": 42, "full_name": REPO},
+}
+ENVIRONMENT = {
+    "GITHUB_EVENT_NAME": "pull_request",
+    "GITHUB_REPOSITORY": REPO,
+    "GITHUB_REPOSITORY_ID": "42",
+    "GITHUB_RUN_ID": str(RUN),
+    "GITHUB_RUN_ATTEMPT": "2",
+}
+
+
+def test_subject_comes_from_the_event_and_run() -> None:
+    assert reader.read_subject(EVENT, ENVIRONMENT) == SUBJECT
+    for name, value in (
+        ("GITHUB_EVENT_NAME", "merge_group"),
+        ("GITHUB_EVENT_NAME", "pull_request_target"),
+        ("GITHUB_REPOSITORY", "example/other"),
+        ("GITHUB_REPOSITORY_ID", "43"),
+        ("GITHUB_RUN_ID", "0"),
+        ("GITHUB_RUN_ATTEMPT", ""),
+    ):
+        with pytest.raises(reader.EvidenceError, match="event identity"):
+            reader.read_subject(EVENT, {**ENVIRONMENT, name: value})
+
+
+def test_only_the_job_token_is_accepted() -> None:
+    for token in ("", "ghp_example", "github_pat_example"):
+        with pytest.raises(reader.EvidenceError, match="own GitHub Actions token"):
+            reader.Reader(token)
+
+
+def test_command_blocks_without_echoing_api_data(
+    github: GitHub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps(EVENT), encoding="utf-8")
+    for name, value in {**ENVIRONMENT, "GITHUB_EVENT_PATH": str(event), "GITHUB_TOKEN": "ghs_example"}.items():
+        monkeypatch.setenv(name, value)
+    assert reader.main(["--reader", "codex"]) == 0
+
+    def fail(*_: Any, **__: Any) -> Any:
+        raise RuntimeError("::error::provider text")
+
+    monkeypatch.setattr(reader.publisher, "api_request", fail)
+    assert reader.main(["--reader", "codex"]) == 1
+    output = capsys.readouterr()
+    assert "provider text" not in output.out + output.err
+    assert "RuntimeError" in output.err

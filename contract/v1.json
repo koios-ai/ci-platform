@@ -605,6 +605,26 @@
       "target_code_execution": false
     },
     "policy_model": "scripts/merge_gate_policy.py",
+    "review_evidence": {
+      "reader": "scripts/review_evidence.py",
+      "jobs": [
+        "codex-evidence",
+        "findings-resolved"
+      ],
+      "runs_after": [
+        "deterministic",
+        "security",
+        "runtime-evidence",
+        "coverage"
+      ],
+      "token_access": "read-only",
+      "codex": "completed-app-summary-state-without-findings-for-exact-head",
+      "unresolved_threads": 0,
+      "summary_edited_by_others": "blocked",
+      "caller_supplied_results": "rejected",
+      "final_attempt": "re-run-failed-jobs-of-the-newest-run-for-the-same-head",
+      "hosted_verification": "not-run"
+    },
     "profile_runner": "scripts/profile_runner.py --execute --lane <lane>",
     "legacy_v1_candidates": [],
     "local_validation_authority": "structural-only-non-authoritative",
@@ -678,7 +698,7 @@
       },
       {
         "id": "provider-native-evidence-canaries",
-        "requirement": "Codex is the only required review provider. It remains disabled until a hosted canary proves its exact native review and App delivery shapes and complete resolved-thread behavior, and then only an exact current native review body of PASS followed by App delivery can pass. Synthetic PASS envelopes are forbidden. A missing, pending, stale, rate-limited or ambiguous Codex review must block, and no other service or person can stand in for it. Before activation, retain authenticated hosted evidence that a blocked review recovers only through a fresh review of the exact head and that a review of an older head cannot transfer to the new head."
+        "requirement": "Codex is the only required review provider. It remains disabled until a hosted canary proves its exact native review and App delivery shapes and complete resolved-thread behavior, and then only an exact current native review body of PASS followed by App delivery can pass. Synthetic PASS envelopes are forbidden. The merge gate instead reads the live App-owned summary, which must report a completed review of the exact head without findings. A draft, a newer run of the same gate or a summary edited by anyone else must block. A missing, pending, stale, rate-limited or ambiguous Codex review must block, and no other service or person can stand in for it. Before activation, retain authenticated hosted evidence that a blocked review recovers only through a fresh review of the exact head and that a review of an older head cannot transfer to the new head."
       },
       {
         "id": "supported-release-manifest",
