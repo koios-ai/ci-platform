@@ -305,18 +305,13 @@ def _python_plan(
         return commands
     if lane == "security":
         bandit_config = platform_root / "contract" / "bandit-v1.ini"
-        commands.append(
-            _python_module(
-                platform_root,
-                "bandit",
-                "--ini",
-                str(bandit_config),
-                "-r",
-                ".",
-                "-x",
-                "tests,.venv,venv",
-            )
-        )
+        scan = ("bandit", "--ini", str(bandit_config), "-r")
+        # Bandit matches this text against each path, so the final slash keeps
+        # a sibling such as ./tests_helper.py in the first scan.
+        commands.append(_python_module(platform_root, *scan, ".", "-x", "./tests/"))
+        if (root / "tests").is_dir():
+            # Tests need assert. Every other rule still applies to them.
+            commands.append(_python_module(platform_root, *scan, "./tests/", "-s", "B101"))
         return commands
     if lane != "coverage":
         raise ValueError(f"unsupported Python lane: {lane}")

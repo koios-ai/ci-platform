@@ -472,6 +472,40 @@ def test_pr_owned_bandit_config_cannot_hide_host_security_findings(tmp_path: Pat
     assert str(ROOT / "contract" / "bandit-v1.ini") in bandit
 
 
+@pytest.mark.parametrize(
+    ("path", "source", "finding"),
+    [
+        ("tests/test_app.py", "def test_app() -> None:\n    assert True\n", None),
+        ("tests/unit/test_app.py", "def test_app() -> None:\n    assert True\n", None),
+        ("tests/test_app.py", "VALUE = eval('1')\n", "B307"),
+        ("app.py", "assert True\n", "B101"),
+        ("tests_helper.py", "assert True\n", "B101"),
+        ("tests_extra/app.py", "assert True\n", "B101"),
+        ("src/tests/app.py", "assert True\n", "B101"),
+        ("venv/app.py", "VALUE = eval('1')\n", "B307"),
+    ],
+)
+def test_security_scan_allows_only_asserts_inside_the_test_root(
+    tmp_path: Path, path: str, source: str, finding: str | None
+) -> None:
+    """Catches ordinary tests being rejected, or code escaping the scan through a test-like path."""
+    module = load_runner()
+    target = tmp_path / "target"
+    (target / path).parent.mkdir(parents=True)
+    (target / "requirements.txt").write_text("", encoding="utf-8")
+    (target / path).write_text(source, encoding="utf-8")
+    scans = [
+        command for command in module.plan("python", target, lane="security", platform_root=ROOT) if "bandit" in command
+    ]
+
+    results = [
+        module.subprocess.run(command, cwd=target, check=False, capture_output=True, text=True) for command in scans
+    ]
+
+    assert any(result.returncode for result in results) is (finding is not None)
+    assert finding is None or finding in "".join(result.stdout for result in results)
+
+
 @pytest.mark.parametrize("profile", ["baseline", "python", "node", "powershell", "critical-ml"])
 def test_every_profile_security_lane_includes_common_pinned_secret_scan(tmp_path: Path, profile: str) -> None:
     """Catches baseline or PowerShell bypassing the all-repository secret floor."""
