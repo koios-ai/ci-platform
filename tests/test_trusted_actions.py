@@ -5,9 +5,11 @@ import http.client
 import importlib.util
 import json
 import urllib.error
+import urllib.response
 from email.message import Message
+from io import BytesIO
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -1618,19 +1620,27 @@ def test_publisher_accepts_live_prt_head_shape_and_binds_protected_base() -> Non
             )
 
 
-@pytest.mark.parametrize(
-    "case",
-    ["stable", "missing", "draft", "fork", "duplicate", "changed", "bad-number", "bad-head", "bad-base", "incomplete"],
-)
-def test_unique_open_head_requires_single_complete_page(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
-    module = load_module("publish-final-contexts/publish_final_contexts.py", "single_open_heads")
+def _inventory_target(case: str) -> dict[str, Any]:
+    last = _live_prt_pull()
+    if case == "changed":
+        last["head"]["sha"] = BASE_SHA
+    elif case == "bad-number":
+        last["number"] = 42.0
+    elif case == "bad-head":
+        last["head"]["sha"] = None
+    elif case == "bad-base":
+        last["base"]["repo"]["id"] = 123.0
+    return last
+
+
+def _listed_pulls(case: str) -> Any:
     pull = _live_prt_pull()
     rows = [
         {**pull, "number": n, "head": {**pull["head"], "sha": BASE_SHA}}
         for n in range(101, 199 if case == "stable" else 102)
     ]
-    last = _live_prt_pull()
-    tail: Any = [last]
+    last = _inventory_target(case)
+    tail = [last]
     if case == "missing":
         tail = []
     elif case in {"draft", "fork"}:
@@ -1641,16 +1651,17 @@ def test_unique_open_head_requires_single_complete_page(monkeypatch: pytest.Monk
         tail.append(sibling)
     elif case == "duplicate":
         tail.append(rows[0])
-    elif case == "changed":
-        last["head"]["sha"] = BASE_SHA
-    elif case == "bad-number":
-        last["number"] = 42.0
-    elif case == "bad-head":
-        last["head"]["sha"] = None
-    elif case == "bad-base":
-        last["base"]["repo"]["id"] = 123.0
     elif case == "incomplete":
-        tail = {"message": "unavailable"}
+        return {"message": "unavailable"}
+    return rows + tail
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["stable", "missing", "draft", "fork", "duplicate", "changed", "bad-number", "bad-head", "bad-base", "incomplete"],
+)
+def test_unique_open_head_requires_single_complete_page(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    module = load_module("publish-final-contexts/publish_final_contexts.py", "single_open_heads")
     pages: list[str] = []
 
     def request(method: str, path: str, *, token: str, single_page: bool) -> Any:
@@ -1659,7 +1670,7 @@ def test_unique_open_head_requires_single_complete_page(monkeypatch: pytest.Monk
         assert path == (
             "/repos/koios-ai/example/pulls?state=open&base=main&sort=created&direction=asc&per_page=100&page=1"
         )
-        return rows + tail if isinstance(tail, list) else tail
+        return _listed_pulls(case)
 
     monkeypatch.setattr(module, "api_request", request)
     if case == "stable":
@@ -1710,33 +1721,17 @@ def test_complete_open_inventory_response(
 ) -> None:
     module = load_module("publish-final-contexts/publish_final_contexts.py", "complete_inventory")
 
-    class InventoryResponse:
-        def __init__(self, url: str) -> None:
-            self.url = url
-            self.status = status
-            if fields is not None:
-                self.headers = Message()
-                for key, value in fields:
-                    self.headers.add_header(key, value)
+    def open_inventory(request: Any, timeout: int) -> Any:
+        assert timeout > 0
+        headers = None
+        if fields is not None:
+            headers = Message()
+            for key, value in fields:
+                headers.add_header(key, value)
+        payload = BytesIO(json.dumps([_live_prt_pull()]).encode())
+        return urllib.response.addinfourl(payload, headers, request.full_url, status)
 
-        def __enter__(self) -> InventoryResponse:
-            return self
-
-        def __exit__(self, *args: Any) -> None:
-            del args
-
-        def geturl(self) -> str:
-            return self.url
-
-        def read(self) -> bytes:
-            return json.dumps([_live_prt_pull()]).encode()
-
-    class InventoryOpener:
-        def open(self, request: Any, timeout: int) -> InventoryResponse:
-            del timeout
-            return InventoryResponse(request.full_url)
-
-    monkeypatch.setattr(module, "_opener", InventoryOpener)
+    monkeypatch.setattr(module, "_opener", lambda: SimpleNamespace(open=open_inventory))
     if status == 200 and fields == ():
         module.assert_unique_open_head("koios-ai/example", 123, 42, SHA, token="redacted")
     else:
