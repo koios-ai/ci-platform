@@ -308,7 +308,10 @@ def _combined_percentage(files: Mapping[str, Mapping[str, Any]]) -> float:
 
 
 def _patch_coverage(
-    files: Mapping[str, Mapping[str, Any]], changed: Mapping[str, set[int]], policy: CoveragePolicy
+    files: Mapping[str, Mapping[str, Any]],
+    changed: Mapping[str, set[int]],
+    policy: CoveragePolicy,
+    failure_lines: Mapping[str, set[int]],
 ) -> tuple[float, float]:
     """Hold the changed lines, and separately the critical ones, to their floors."""
     diff_hit = diff_total = critical_hit = critical_total = 0
@@ -318,7 +321,7 @@ def _patch_coverage(
         if excluded_changed:
             sample = ",".join(str(line) for line in excluded_changed[:20])
             raise ValueError(f"coverage report contains excluded changed lines: {path}:{sample}")
-        measurable = lines & (executed | missing)
+        measurable = (lines & (executed | missing)) - failure_lines.get(path, set())
         diff_hit += len(measurable & executed)
         diff_total += len(measurable)
         if any(_matches(path, marker) for marker in policy.critical_paths):
@@ -342,6 +345,7 @@ def evaluate_report(
     existing_python_paths: set[str],
     policy: CoveragePolicy,
     test_roots: Sequence[str] = (),
+    test_failure_lines: Mapping[str, set[int]] | None = None,
 ) -> dict[str, Any]:
     totals = report.get("totals")
     files = report.get("files")
@@ -371,10 +375,13 @@ def evaluate_report(
         raise ValueError(f"global coverage {global_coverage:.2f} is below floor {policy.global_floor:.2f}")
     changed = {path: lines for path, lines in changed.items() if path in existing}
     diff_coverage, critical_coverage = _patch_coverage(
-        product, {path: lines for path, lines in changed.items() if path in product}, policy
+        product, {path: lines for path, lines in changed.items() if path in product}, policy, {}
     )
     test_diff_coverage, _ = _patch_coverage(
-        normal_files, {path: lines for path, lines in changed.items() if path not in product}, policy
+        normal_files,
+        {path: lines for path, lines in changed.items() if path not in product},
+        policy,
+        test_failure_lines or {},
     )
 
     group_results: dict[str, dict[str, float | int]] = {}
@@ -547,15 +554,17 @@ def changed_python_lines(
 
 
 def _failure_lines(source: bytes) -> set[int]:
-    """Find the lines that only report a failed check, which a passing test never reaches."""
+    """Find the lines that only report a failed check and hold no other logic."""
     failures: set[int] = set()
     others: set[int] = set()
     for node in ast.walk(ast.parse(source)):
         if not isinstance(node, ast.stmt):
             continue
-        error = node.exc if isinstance(node, ast.Raise) else None
-        if isinstance(error, ast.Call):
-            error = error.func
+        error = node.exc if isinstance(node, ast.Raise) and node.cause is None else None
+        if isinstance(error, ast.Call) and not error.keywords:
+            # Anything but plain text could run code that no test reaches.
+            plain = all(isinstance(value, ast.Constant) and isinstance(value.value, str) for value in error.args)
+            error = error.func if plain else None
         reports = isinstance(error, ast.Name) and error.id == "AssertionError"
         (failures if reports else others).add(node.lineno)
     return failures - others
@@ -812,9 +821,11 @@ def main() -> None:
     if arguments.profile in {"python", "critical-ml"}:
         sources, test_roots = _protected_paths(arguments.base_sha, arguments.profile)
     changed = changed_python_lines(arguments.base_sha, arguments.head_sha, sources, test_roots)
-    for path in changed:
-        if _measured_as(path, sources, test_roots) == "test":
-            changed[path] -= _failure_lines(_source_git("cat-file", "blob", f"{arguments.head_sha}:{path}"))
+    test_failure_lines = {
+        path: _failure_lines(_source_git("cat-file", "blob", f"{arguments.head_sha}:{path}"))
+        for path in changed
+        if _measured_as(path, sources, test_roots) == "test"
+    }
     policy = load_policy_from_base(pathlib.Path.cwd(), arguments.base_sha)
     if arguments.profile == "baseline":
         summary = {
@@ -835,6 +846,7 @@ def main() -> None:
             existing_python_paths=set(changed),
             policy=policy,
             test_roots=test_roots,
+            test_failure_lines=test_failure_lines,
         )
         if sources:
             _check_source_inventory(report, arguments.head_sha, sources, test_roots)

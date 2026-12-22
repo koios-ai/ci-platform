@@ -710,7 +710,9 @@ def rows(**files: tuple[int, int]) -> dict[str, Any]:
     )
 
 
-def result(report: dict[str, Any], changed: dict[str, set[int]]) -> dict[str, Any]:
+def result(
+    report: dict[str, Any], changed: dict[str, set[int]], failure_lines: dict[str, set[int]] | None = None
+) -> dict[str, Any]:
     module = load_module()
     value: dict[str, Any] = module.evaluate_report(
         report,
@@ -718,6 +720,7 @@ def result(report: dict[str, Any], changed: dict[str, set[int]]) -> dict[str, An
         existing_python_paths=set(changed),
         policy=module.load_policy(None),
         test_roots=["checks"],
+        test_failure_lines=failure_lines,
     )
     return value
 
@@ -747,8 +750,33 @@ if not e:
     raise ValueError()
 raise
 raise errors.AssertionError()
+raise AssertionError("one", "two")
+raise AssertionError
+raise AssertionError(compute())
+raise AssertionError(f"{compute()}")
+raise AssertionError("text" + compute())
+raise AssertionError(*compute())
+raise AssertionError(**compute())
+raise AssertionError("text") from compute()
+raise AssertionError([compute()])
 """
-    assert load_module()._failure_lines(source) == {2, 4}
+    assert load_module()._failure_lines(source) == {2, 4, 14, 15}
+
+
+def test_failure_lines_are_left_out_of_tests_only() -> None:
+    report = rows(app__a=(1, 1), checks__test_a=(1, 1))
+    left_out = {"app/a.py": {2}, "checks/test_a.py": {2}}
+    assert result(report, {"checks/test_a.py": {1, 2}}, left_out)["test_diff_coverage"] == 100.0
+    with pytest.raises(ValueError, match="diff coverage 50"):
+        result(report, {"app/a.py": {1, 2}}, left_out)
+
+
+def test_an_excluded_failure_line_still_blocks() -> None:
+    report = rows(app__a=(2, 0), checks__test_a=(1, 0))
+    report["files"]["checks/test_a.py"]["excluded_lines"] = [2]
+    report = measured(report)
+    with pytest.raises(ValueError, match="excluded changed lines"):
+        result(report, {"checks/test_a.py": {2}}, {"checks/test_a.py": {2}})
 
 
 def test_tests_do_not_raise_the_global_coverage() -> None:
@@ -796,3 +824,54 @@ def test_mirrored_test_names_are_told_apart(tmp_path: Path, monkeypatch: pytest.
         module._check_source_inventory(report, head, ["app"], [])
     with pytest.raises(ValueError, match=r"ambiguous|disagrees"):
         module._check_xml(report, raw.replace(b'hits="0"', b'hits="1"'), ["app", "checks"])
+
+
+@pytest.mark.parametrize(
+    ("line", "error"),
+    [
+        (b"raise AssertionError('no')", ""),
+        (b"raise AssertionError(len('no'))", "diff coverage 75"),
+        (b"raise AssertionError('no')  # pragma: no cover", "excluded changed lines"),
+    ],
+)
+def test_the_command_leaves_out_only_plain_failure_lines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, line: bytes, error: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    git("init", "-q")
+    policy = {
+        "version": 1,
+        "test_roots": ["checks"],
+        "marker_exclusions": [],
+        "registered_markers": [],
+        "disabled_plugins": [],
+        "protected_support_files": [],
+        "coverage_sources": ["app"],
+        "critical_tests": {name: [] for name in ("schema", "parity", "model", "leakage", "lineage")},
+        "unexpected_skip_policy": "fail",
+    }
+    base = commit_files(
+        {
+            ".github/ci-platform-test-policy.json": json.dumps(policy).encode(),
+            "app/__init__.py": b"",
+            "app/a.py": b"def f(x):\n    return x\n",
+        }
+    )
+    check = b"import runpy\nif not runpy.run_path('app/a.py')['f'](True):\n    %b\nDONE = True\n" % line
+    head = commit_files({"checks/run.py": check})
+    measure("app,checks", "checks/run.py", fixture_environment())
+    arguments = ["--profile", "python", "--base-sha", base, "--head-sha", head]
+    arguments += ["--coverage-json", "coverage.json", "--output", "result.json"]
+    completed = subprocess.run(
+        [sys.executable, "-I", "-B", str(SCRIPT), *arguments],
+        env=fixture_environment(),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if error:
+        assert completed.returncode != 0 and error in completed.stderr, completed.stderr
+        assert not Path("result.json").exists()
+    else:
+        assert completed.returncode == 0, completed.stderr
+        assert json.loads(Path("result.json").read_bytes())["test_diff_coverage"] == 100.0

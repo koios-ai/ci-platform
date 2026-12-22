@@ -932,8 +932,10 @@ name. A second static pass checks possible branch destinations even when
 a partial-branch annotation suppresses reporting of missing exits.
 
 The accompanying `coverage.xml` must match the JSON file inventory,
-line hits and overall line and branch counts. Ambiguous source paths
-stop verification. These consistency checks cannot establish that a
+line hits and overall line and branch counts. An XML name that could mean
+several files is matched by its line and branch data. If none of them has
+the same data, verification stops. Files with equal data are
+interchangeable. These consistency checks cannot establish that a
 reported hit actually occurred or that an external service received
 the file. Keep independent execution and publication verification in place.
 
@@ -1162,12 +1164,14 @@ most 20,000 distinct versions and 50 MB.
 
 Patch coverage measures every changed Python file in the protected
 `coverage_sources` and `test_roots`. The tests must reach the same floor as the
-product, but count separately, so that neither can hide a gap in the other.
-Tests do not count towards the global and path-group floors. A line in a test
-that only raises `AssertionError` is left out, because a passing test never
-reaches it. A test that the
-policy excludes by marker does not run, so its changed lines count as missed. A
-changed Python file anywhere else, such as a script or a migration, stops the
+product, but count separately. Code in a test folder is held only to the test
+floor, even when the product imports it, so well-covered tests can hide untested
+product code there. Review must keep product code out of the test folders. Tests
+do not count towards the global and path-group floors. In a test, a line that
+only raises `AssertionError`, bare or with a plain text message, is left out,
+because it normally runs only when a check fails. A test that the policy excludes
+by marker does not run. Its lines that run on import, such as `def`, count as
+covered, and its other changed lines count as missed. A changed Python file anywhere else, such as a script or a migration, stops the
 verification until the protected base lists its folder. A file that moves into
 the sources or the tests from elsewhere counts as new in full. Sources and test
 roots must not overlap. A source name must not match both a folder and a
