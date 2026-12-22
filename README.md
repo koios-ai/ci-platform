@@ -418,6 +418,27 @@ overlapping attempts for the current pull request block that revision.
 Correct the source of the ambiguity and review a new revision. A retry
 cannot repair malformed history.
 
+**Recovering a review with ambiguous ownership**
+
+A new success on the same commit cannot repair an earlier check whose
+owner is unknown. A pull request link can follow the branch to its new
+head while the check still describes the earlier commit.
+
+1. Pause promotion. Record the check IDs, App identities, check revisions
+   and pull request associations from the complete history before merging.
+   Keep the evidence private. A missing association after the pull request
+   closes cannot reconstruct what was verified earlier.
+2. Identify and correct the cause, such as a second writer using the same
+   check name. If the cause is unresolved, keep the hold. Do not retry
+   the same commit, reassign old results or remove review threads.
+3. On the next reviewed change, require a new provider review, delivery and
+   check for the new head. Verify their order, repository identities and
+   pull request. Confirm the full thread history remains resolved.
+
+Before activation, demonstrate both the refusal and the recovery on a
+hosted pull request. Preserve the two revisions and their separate evidence.
+An offline fixture can check reader behavior but cannot prove provider delivery.
+
 The AI and final context publishers check for other open pull requests
 using the same head on `main`. Each check reads one complete response including
 drafts. At 100 or more open pull requests targeting that branch, or if the

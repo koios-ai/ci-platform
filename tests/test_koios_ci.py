@@ -1256,7 +1256,7 @@ def test_native_check_requires_one_current_pull_request(attempts: list[list[Any]
 
 
 def _assert_check_selection(
-    snapshot: dict[str, Any], allowed: bool, *, malformed: bool = False, waiting: bool = False
+    snapshot: dict[str, Any], allowed: bool, *, head_sha: str = HEAD, malformed: bool = False, waiting: bool = False
 ) -> None:
     platform = load_module("koios_ci_association")
     path = ROOT / "templates/consumer/.github/ci/evaluate_ai_provider.py"
@@ -1265,13 +1265,13 @@ def _assert_check_selection(
     consumer = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(consumer)
     statuses, blockers, pending = platform._evaluate_provider_snapshot(
-        snapshot, HEAD, platform.DEFAULT_PROVIDERS, number=42, repository_id=123
+        snapshot, head_sha, platform.DEFAULT_PROVIDERS, number=42, repository_id=123
     )
     passed, details, _ = consumer.evaluate_provider(
         "coderabbit",
         number=42,
         repository_id=123,
-        head_sha=HEAD,
+        head_sha=head_sha,
         reviews=snapshot["reviews"],
         issue_comments=snapshot["issue_comments"],
         review_comments=snapshot["review_comments"],
@@ -1369,6 +1369,38 @@ def test_distinct_later_success_does_not_clear_ambiguous_history(ambiguous: str)
     elif ambiguous == "wrong-app":
         first["app"]["id"] = 1
     _assert_check_selection(snapshot, ambiguous == "none")
+
+
+@pytest.mark.parametrize("ambiguity", ["missing", "wrong-app", "moved"])
+def test_check_recovery_requires_new_revision_evidence(ambiguity: str) -> None:
+    original = _association_snapshot([[_association()], [_association()]])
+    first, retry = original["checks"]
+    retry["started_at"] = "2026-07-27T10:21:00Z"
+    if ambiguity == "missing":
+        first["pull_requests"] = []
+    elif ambiguity == "wrong-app":
+        first["app"]["id"] = 1
+    else:
+        first["pull_requests"] = [_association(head_sha=NEW_HEAD)]
+    _assert_check_selection(original, False)
+
+    # A branch association can move to the new head while the check stays on the old commit.
+    fresh = provider_snapshot(head_sha=NEW_HEAD)
+    for group, field in (
+        ("reviews", "submitted_at"),
+        ("issue_comments", "updated_at"),
+        ("review_comments", "updated_at"),
+    ):
+        for row in fresh[group]:
+            row["id"] += 100
+            row[field] = row[field].replace("T10:", "T11:")
+    fresh_check = fresh["checks"][0]
+    fresh_check.update(id=131, started_at="2026-07-27T11:00:00Z", completed_at="2026-07-27T11:20:00Z")
+    moved = dict(fresh_check, head_sha=HEAD)
+    fresh["checks"] = [moved]
+    _assert_check_selection(fresh, False, head_sha=NEW_HEAD)
+    fresh["checks"] = [fresh_check]
+    _assert_check_selection(fresh, True, head_sha=NEW_HEAD)
 
 
 def test_separate_check_cannot_replace_the_latest_current_failure() -> None:
