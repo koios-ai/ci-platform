@@ -191,9 +191,7 @@ def validate_test_policy_non_regression(
 ) -> tuple[str, str]:
     base = validate_test_policy(parse_policy_bytes(base_raw), root=root)
     head = validate_test_policy(parse_policy_bytes(head_raw), root=root)
-    # Tests are not measured, so a new test root would also widen that exemption.
-    if set(base["test_roots"]) != set(head["test_roots"]):
-        raise ValueError("test_roots differ from the protected base")
+    _set_non_regression(base["test_roots"], head["test_roots"], field="test_roots")
     _set_non_regression(
         base["coverage_sources"],
         head["coverage_sources"],

@@ -69,6 +69,7 @@
           "authorization": {
             "description": "Private random nonce behind the commitment in the platform contract.",
             "type": "string",
+            "maxLength": 64,
             "pattern": "^[0-9a-f]{64}$"
           }
         }

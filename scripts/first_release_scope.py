@@ -22,6 +22,7 @@ FIRST_RELEASE_BLOCKERS = (
     "github-code-quality-org-no-repositories-enforced-readback",
     "github-code-quality-billing-cessation-readback",
     "hash-locked-platform-toolchain-or-digest-pinned-image",
+    "consumer-test-policy-template-required-fields",
 )
 LATER_RELEASE_BLOCKERS = {
     "dependabot-main-and-schedules": ("dependabot-admission", "protected-main-and-scheduled-validation"),
@@ -44,7 +45,6 @@ LATER_RELEASE_BLOCKERS = {
         "mypy-adoption-ratchet-hosted-canary",
         "first-critical-consumer-test-policy-v1-migration",
         "first-critical-consumer-python-manifest-v1-migration",
-        "consumer-test-policy-template-required-fields",
     ),
     "node-and-powershell": (
         "node-corepack-manager-artifact-digests",

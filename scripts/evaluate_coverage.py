@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import tokenize
 import xml.etree.ElementTree as ET
-from collections.abc import Collection, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, NamedTuple
 
 import coverage
@@ -298,12 +298,50 @@ def _recount(report: Mapping[str, Any], files: Mapping[str, Mapping[str, Any]]) 
     return _check_counts(report["totals"], totals)
 
 
+def _combined_percentage(files: Mapping[str, Mapping[str, Any]]) -> float:
+    """Combine statements and branches like coverage.py. The counts were checked before."""
+    summaries = [entry["summary"] for entry in files.values()]
+    total = sum(item["num_statements"] + item["num_branches"] for item in summaries)
+    if not total:
+        raise ValueError("coverage contains no measured statements")
+    return 100.0 * sum(item["covered_lines"] + item["covered_branches"] for item in summaries) / total
+
+
+def _patch_coverage(
+    files: Mapping[str, Mapping[str, Any]], changed: Mapping[str, set[int]], policy: CoveragePolicy
+) -> tuple[float, float]:
+    """Hold the changed lines, and separately the critical ones, to their floors."""
+    diff_hit = diff_total = critical_hit = critical_total = 0
+    for path, lines in changed.items():
+        executed, missing, excluded = _entry_lines(files[path], path)
+        excluded_changed = sorted(lines & excluded)
+        if excluded_changed:
+            sample = ",".join(str(line) for line in excluded_changed[:20])
+            raise ValueError(f"coverage report contains excluded changed lines: {path}:{sample}")
+        measurable = lines & (executed | missing)
+        diff_hit += len(measurable & executed)
+        diff_total += len(measurable)
+        if any(_matches(path, marker) for marker in policy.critical_paths):
+            critical_hit += len(measurable & executed)
+            critical_total += len(measurable)
+    diff_coverage = 100.0 if diff_total == 0 else diff_hit * 100.0 / diff_total
+    critical_coverage = 100.0 if critical_total == 0 else critical_hit * 100.0 / critical_total
+    if diff_coverage + 1e-9 < policy.diff_floor:
+        raise ValueError(f"diff coverage {diff_coverage:.2f} is below floor {policy.diff_floor:.2f}")
+    if critical_coverage + 1e-9 < policy.critical_patch_floor:
+        raise ValueError(
+            f"critical patch coverage {critical_coverage:.2f} is below floor {policy.critical_patch_floor:.2f}"
+        )
+    return diff_coverage, critical_coverage
+
+
 def evaluate_report(
     report: Mapping[str, Any],
     *,
     changed_lines: Mapping[str, set[int]],
     existing_python_paths: set[str],
     policy: CoveragePolicy,
+    test_roots: Sequence[str] = (),
 ) -> dict[str, Any]:
     totals = report.get("totals")
     files = report.get("files")
@@ -322,46 +360,28 @@ def evaluate_report(
     changed = {
         _normalise_path(path): lines for path, lines in changed_lines.items() if _normalise_path(path).endswith(".py")
     }
-    if (changed.keys() & existing) - normal_files.keys():
-        raise ValueError("changed Python file is absent from coverage report")
-    global_coverage = _recount(report, normal_files)
+    absent = sorted((changed.keys() & existing) - normal_files.keys())
+    if absent:
+        raise ValueError(f"changed Python file is absent from coverage report: {absent[:20]!r}")
+    _recount(report, normal_files)
+    # Well-covered tests must not hide a gap in the product, or the reverse.
+    product = {path: entry for path, entry in normal_files.items() if not _under(path, test_roots)}
+    global_coverage = _combined_percentage(product)
     if global_coverage + 1e-9 < policy.global_floor:
         raise ValueError(f"global coverage {global_coverage:.2f} is below floor {policy.global_floor:.2f}")
-    diff_hit = diff_total = critical_hit = critical_total = 0
-    excluded_changed_total = 0
-    touched_critical = False
-    for path, lines in changed.items():
-        if path not in existing:
-            continue
-        entry = normal_files[path]
-        executed, missing, excluded = _entry_lines(entry, path)
-        excluded_changed = set(lines) & excluded
-        excluded_changed_total += len(excluded_changed)
-        if excluded_changed:
-            sample = ",".join(str(line) for line in sorted(excluded_changed)[:20])
-            raise ValueError(f"coverage report contains excluded changed lines: {path}:{sample}")
-        measurable = set(lines) & (executed | missing)
-        diff_hit += len(measurable & executed)
-        diff_total += len(measurable)
-        if any(_matches(path, marker) for marker in policy.critical_paths):
-            touched_critical = True
-            critical_hit += len(measurable & executed)
-            critical_total += len(measurable)
-
-    diff_coverage = 100.0 if diff_total == 0 else diff_hit * 100.0 / diff_total
-    critical_coverage = 100.0 if critical_total == 0 else critical_hit * 100.0 / critical_total
-    if diff_coverage + 1e-9 < policy.diff_floor:
-        raise ValueError(f"diff coverage {diff_coverage:.2f} is below floor {policy.diff_floor:.2f}")
-    if touched_critical and critical_coverage + 1e-9 < policy.critical_patch_floor:
-        raise ValueError(
-            f"critical patch coverage {critical_coverage:.2f} is below floor {policy.critical_patch_floor:.2f}"
-        )
+    changed = {path: lines for path, lines in changed.items() if path in existing}
+    diff_coverage, critical_coverage = _patch_coverage(
+        product, {path: lines for path, lines in changed.items() if path in product}, policy
+    )
+    test_diff_coverage, _ = _patch_coverage(
+        normal_files, {path: lines for path, lines in changed.items() if path not in product}, policy
+    )
 
     group_results: dict[str, dict[str, float | int]] = {}
     for prefix, group in policy.path_groups.items():
         covered = total = 0
         matched = False
-        for path, entry in normal_files.items():
+        for path, entry in product.items():
             if not _matches(path, prefix):
                 continue
             matched = True
@@ -386,15 +406,24 @@ def evaluate_report(
         "critical_patch_coverage_floor": policy.critical_patch_floor,
         "diff_coverage": diff_coverage,
         "diff_coverage_floor": policy.diff_floor,
-        "excluded_changed_lines": excluded_changed_total,
+        "excluded_changed_lines": 0,
         "global_coverage": global_coverage,
         "global_coverage_floor": policy.global_floor,
         "path_groups": group_results,
+        "test_diff_coverage": test_diff_coverage,
         "status": "passed",
     }
 
 
-def _changed_entries(base: str, head: str) -> list[tuple[str, bytes | None, bytes]]:
+def _measured_as(path: str, sources: Sequence[str], test_roots: Sequence[str]) -> str | None:
+    if _under(path, [*sources, *(source + ".py" for source in sources)]):
+        return "product"
+    return "test" if _under(path, test_roots) else None
+
+
+def _changed_entries(
+    base: str, head: str, sources: Sequence[str], test_roots: Sequence[str]
+) -> list[tuple[str, bytes | None, bytes]]:
     """List every Python file that the head adds or changes, as (path, old blob, new blob)."""
     ancestors = _source_git("merge-base", "--all", base, head).split()
     if len(ancestors) != 1:
@@ -417,8 +446,15 @@ def _changed_entries(base: str, head: str) -> list[tuple[str, bytes | None, byte
             continue
         if mode not in {b"100644", b"100755"} or "\\" in path:
             raise ValueError("changed Python paths require ordinary tracked files")
-        # Text that only now becomes a Python file is new code in full.
-        fresh = status == b"A" or not names[0].endswith(b".py") or fields[position - len(names) - 1][1:4] != b"100"
+        # Text that only now becomes a Python file is new code in full. So is a file
+        # that moves into the product or the tests, because its old lines never met this floor.
+        origin = names[0].decode("utf-8")
+        fresh = (
+            status == b"A"
+            or not origin.endswith(".py")
+            or fields[position - len(names) - 1][1:4] != b"100"
+            or _measured_as(origin, sources, test_roots) != _measured_as(path, sources, test_roots)
+        )
         entries.append((path, None if fresh else old, new))
     return entries
 
@@ -485,7 +521,9 @@ def _blobs(identifiers: list[bytes]) -> dict[bytes, bytes]:
     return result
 
 
-def changed_python_lines(base_sha: str, head_sha: str) -> dict[str, set[int]]:
+def changed_python_lines(
+    base_sha: str, head_sha: str, sources: Sequence[str] = (), test_roots: Sequence[str] = ()
+) -> dict[str, set[int]]:
     """Map every added or changed Python file to its new line numbers.
 
     Paths and contents come from exact Git objects. Neither the target's
@@ -493,7 +531,7 @@ def changed_python_lines(base_sha: str, head_sha: str) -> dict[str, set[int]]:
     """
     if not re.fullmatch(r"[0-9a-f]{40}", base_sha) or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
         raise ValueError("base/head SHA is malformed")
-    entries = _changed_entries(base_sha, head_sha)
+    entries = _changed_entries(base_sha, head_sha, sources, test_roots)
     blobs = _blobs(sorted({item for _, old, new in entries for item in (old, new) if item is not None}))
     changed: dict[str, set[int]] = {}
     for path, old, new in entries:
@@ -508,12 +546,28 @@ def changed_python_lines(base_sha: str, head_sha: str) -> dict[str, set[int]]:
     return changed
 
 
+def _failure_lines(source: bytes) -> set[int]:
+    """Find the lines that only report a failed check, which a passing test never reaches."""
+    failures: set[int] = set()
+    others: set[int] = set()
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.stmt):
+            continue
+        error = node.exc if isinstance(node, ast.Raise) else None
+        if isinstance(error, ast.Call):
+            error = error.func
+        reports = isinstance(error, ast.Name) and error.id == "AssertionError"
+        (failures if reports else others).add(node.lineno)
+    return failures - others
+
+
 def _source_git(*args: str, objects: bytes = b"") -> bytes:
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     return subprocess.check_output(["git", "--no-replace-objects", *args], env=env, input=objects, timeout=60)
 
 
-def _tracked_sources(head: str, sources: list[str]) -> dict[str, tuple[str, int]]:
+def _source_entries(head: str, sources: list[str]) -> Iterator[tuple[str, bytes, bytes, int, set[str]]]:
+    """List every tracked file that a protected source names, with the names it matches."""
     raw = _source_git("ls-tree", "-rzlt", "--full-tree", head)
     records = [line.split(b"\t", 1) for line in raw.split(b"\0") if line]
     exact = {name.decode("utf-8") for _, name in records}
@@ -521,89 +575,47 @@ def _tracked_sources(head: str, sources: list[str]) -> dict[str, tuple[str, int]
     if any({src, src + ".py"} <= exact for src in sources):
         raise ValueError("coverage source names both a path and a module")
     fallbacks = set(sources) - exact
-    files: dict[str, tuple[str, int]] = {}
-    found: set[str] = set()
-    size = 0
     for header, name in records:
-        mode, kind, oid, raw_size = header.split()
-        if kind == b"tree":
-            continue
+        mode, kind, oid, size = header.split()
         path = name.decode("utf-8")
         matching = {src for src in sources if _under(path, [src]) or (src in fallbacks and path == src + ".py")}
-        if not matching:
-            continue
-        if kind != b"blob" or mode not in {b"100644", b"100755"} or "\\" in path:
+        if kind != b"tree" and matching:
+            yield path, mode, oid, int(size) if kind == b"blob" else -1, matching
+
+
+def _tracked_sources(head: str, sources: list[str]) -> dict[str, tuple[str, int]]:
+    files: dict[str, tuple[str, int]] = {}
+    found: set[str] = set()
+    total = 0
+    for path, mode, oid, size, matching in _source_entries(head, sources):
+        if size < 0 or mode not in {b"100644", b"100755"} or "\\" in path:
             raise ValueError("coverage sources require ordinary tracked files")
         if not path.endswith(".py"):
             continue
-        size += int(raw_size)
-        if size > 25_000_000 or int(raw_size) > 2_000_000 or len(files) >= 10_000:
+        total += size
+        if total > 25_000_000 or size > 2_000_000 or len(files) >= 10_000:
             raise ValueError("coverage source inventory exceeds verification limits")
-        files[path] = (oid.decode("ascii"), int(raw_size))
+        files[path] = (oid.decode("ascii"), size)
         found.update(matching)
     if not files or found != set(sources):
         raise ValueError("coverage source contains no tracked Python files")
     return files
 
 
-def _is_test_file(path: str, test_roots: list[str]) -> bool:
-    name = path.rpartition("/")[2]
-    named = name == "conftest.py" or name.startswith("test_") or name.endswith("_test.py")
-    return named and _under(path, test_roots)
-
-
-def _patch_scope(
-    changed: Mapping[str, set[int]], head: str, sources: list[str], test_roots: list[str]
-) -> dict[str, set[int]]:
-    """Leave out changed test files. Every other changed Python file must be measured."""
-    measured = _tracked_sources(head, sources).keys()
-    tests = {path for path in changed.keys() - measured if _is_test_file(path, test_roots)}
-    for path in sorted(changed.keys() - measured - tests):
-        raise ValueError(f"changed Python file is neither a protected coverage source nor a test: {path!r}")
-    return {path: lines for path, lines in changed.items() if path not in tests}
-
-
-def _test_modules(head: str, measured: Collection[str], test_roots: list[str]) -> set[str]:
-    """Name every way in which an import could reach the unmeasured tests."""
-    listing = _source_git("ls-tree", "-rz", "--name-only", "--full-tree", head).decode("utf-8").split("\0")
-    paths = [path for path in listing if path.endswith(".py") and path not in measured and _under(path, test_roots)]
-    names = {".".join(root.split("/")[start:]) for root in test_roots for start in range(root.count("/") + 1)}
-    for path in paths:
-        parts = path.removesuffix(".py").removesuffix("/__init__").split("/")
-        names.update(".".join(parts[start:]) for start in range(len(parts) - 1))
-        if _is_test_file(path, test_roots):
-            names.add(parts[-1])
-    return names
-
-
-def _check_imports(path: str, source: bytes, test_modules: set[str]) -> None:
-    """Product code that lives in a test file would escape the measurement."""
-    for node in ast.walk(ast.parse(source)):
-        if isinstance(node, ast.Import):
-            imported = [alias.name for alias in node.names]
-        elif isinstance(node, ast.ImportFrom):
-            prefix = [node.module] if node.module else []
-            imported = [*prefix, *(".".join([*prefix, alias.name]) for alias in node.names)]
-        else:
-            continue
-        for name in imported:
-            parts = name.split(".")
-            if not test_modules.isdisjoint(".".join(parts[:end]) for end in range(1, len(parts) + 1)):
-                raise ValueError(f"coverage source {path!r} imports test code: {name!r}")
-
-
-def _under(path: str, roots: list[str]) -> bool:
+def _under(path: str, roots: Sequence[str]) -> bool:
     return any(path == root or path.startswith(root + "/") for root in roots)
 
 
 def _check_source_inventory(report: Mapping[str, Any], head: str, sources: list[str], test_roots: list[str]) -> None:
     """Parse immutable blobs without importing them or using target configuration."""
     files = _tracked_sources(head, sources)
+    tests = _tracked_sources(head, test_roots) if test_roots else {}
     rows = report["files"]
     by_path = {name.replace("\\", "/"): entry for name, entry in rows.items()}
-    if by_path.keys() != files.keys() or len(by_path) != len(rows):
+    # The producer may leave out a test file that never ran. A changed one must be there.
+    if not files.keys() <= by_path.keys() <= files.keys() | tests.keys() or len(by_path) != len(rows):
         raise ValueError("coverage file inventory differs from protected sources")
-    test_modules = _test_modules(head, files.keys(), test_roots)
+    files.update({path: entry for path, entry in tests.items() if path in by_path})
     ids = "".join(oid + "\n" for oid, _ in files.values()).encode("ascii")
     blobs = io.BytesIO(_source_git("cat-file", "--batch", objects=ids))
     with tempfile.TemporaryDirectory() as scratch:
@@ -615,7 +627,6 @@ def _check_source_inventory(report: Mapping[str, Any], head: str, sources: list[
             source = blobs.read(size)
             if blobs.read(1) != b"\n":
                 raise ValueError("truncated coverage source")
-            _check_imports(path, source, test_modules)
             temp = pathlib.Path(scratch) / f"module{index}.py"
             temp.write_bytes(source)
             pending[str(temp)] = path
@@ -696,6 +707,16 @@ def _xml_branches(item: ET.Element, row: Mapping[str, Any]) -> None:
         raise ValueError("incomplete coverage XML branches")
 
 
+def _xml_agrees(item: ET.Element, row: Mapping[str, Any]) -> bool:
+    lines = {(line.get("number"), line.get("hits")) for line in item.findall("lines/line")}
+    wanted = {(str(n), "1") for n in row["executed_lines"]} | {(str(n), "0") for n in row["missing_lines"]}
+    try:
+        _xml_branches(item, row)
+    except ValueError:
+        return False
+    return lines == wanted
+
+
 def _check_xml(report: Mapping[str, Any], raw: bytes, sources: list[str]) -> None:
     """Compare the companion upload's inventory, line hits and totals to the JSON."""
     if len(raw) > 10_000_000 or b"\0" in raw or b"<!DOCTYPE" in raw:
@@ -732,7 +753,12 @@ def _check_xml(report: Mapping[str, Any], raw: bytes, sources: list[str]) -> Non
     for item in classes:
         filename = item.get("filename", "")
         matches = {f"{prefix}/{filename}" if prefix else filename for prefix in prefixes} & rows.keys()
-        if len(matches) != 1 or seen & matches:
+        matches -= seen
+        if len(matches) > 1:
+            # Tests often mirror the product's file names. The data tells them apart, and
+            # rows with equal data are interchangeable, because every row must be used once.
+            matches = set(sorted(path for path in matches if _xml_agrees(item, rows[path]))[:1])
+        if len(matches) != 1:
             raise ValueError("ambiguous coverage XML filename")
         path = matches.pop()
         seen.add(path)
@@ -781,7 +807,14 @@ def main() -> None:
     report = json.loads(arguments.coverage_json.read_text(encoding="utf-8"), object_pairs_hook=_unique_items)
     if not isinstance(report, Mapping):
         raise ValueError("coverage JSON root must be a mapping")
-    changed = changed_python_lines(arguments.base_sha, arguments.head_sha)
+    sources: list[str] = []
+    test_roots: list[str] = []
+    if arguments.profile in {"python", "critical-ml"}:
+        sources, test_roots = _protected_paths(arguments.base_sha, arguments.profile)
+    changed = changed_python_lines(arguments.base_sha, arguments.head_sha, sources, test_roots)
+    for path in changed:
+        if _measured_as(path, sources, test_roots) == "test":
+            changed[path] -= _failure_lines(_source_git("cat-file", "blob", f"{arguments.head_sha}:{path}"))
     policy = load_policy_from_base(pathlib.Path.cwd(), arguments.base_sha)
     if arguments.profile == "baseline":
         summary = {
@@ -796,22 +829,19 @@ def main() -> None:
             "status": "passed",
         }
     else:
-        sources: list[str] = []
-        if arguments.profile in {"python", "critical-ml"}:
-            sources, test_roots = _protected_paths(arguments.base_sha, arguments.profile)
-            changed = _patch_scope(changed, arguments.head_sha, sources, test_roots)
         summary = evaluate_report(
             report,
             changed_lines=changed,
             existing_python_paths=set(changed),
             policy=policy,
+            test_roots=test_roots,
         )
         if sources:
             _check_source_inventory(report, arguments.head_sha, sources, test_roots)
             xml_path = arguments.coverage_json.with_name("coverage.xml")
             if xml_path.is_symlink() or not xml_path.is_file() or xml_path.stat().st_size > 10_000_000:
                 raise ValueError("missing or oversized coverage XML")
-            _check_xml(report, xml_path.read_bytes(), sources)
+            _check_xml(report, xml_path.read_bytes(), [*sources, *test_roots])
     arguments.output.parent.mkdir(parents=True, exist_ok=True)
     arguments.output.write_text(
         json.dumps(summary, indent=2, sort_keys=True) + "\n",

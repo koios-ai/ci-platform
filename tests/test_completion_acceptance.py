@@ -12,6 +12,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+import jsonschema
 import pytest
 import yaml
 
@@ -192,6 +193,11 @@ def test_schema_offers_the_same_single_limit_as_the_reader() -> None:
     assert field["items"]["properties"]["id"]["const"] == load("test_policy").IN_PROCESS_COMPLETION_LIMIT
     assert field["items"]["additionalProperties"] is False
     assert (field["maxItems"], field["uniqueItems"]) == (1, True)
+    nonce = field["items"]["properties"]["authorization"]
+    jsonschema.validate("5a" * 32, nonce)
+    for value in ("5a" * 32 + "\n", "5a" * 31, "5A" * 32):
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(value, nonce)
 
 
 @pytest.mark.parametrize("gate", GATES, ids=lambda path: path.stem)

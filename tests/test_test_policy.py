@@ -104,6 +104,7 @@ def test_closed_test_policy_accepts_generic_critical_consumer_selectors(tmp_path
     assert "-p\0no:benchmark" in serialized
     for source in policy["coverage_sources"]:
         assert f"--cov={source}" in command
+    assert [item for item in command if item.startswith("--cov=")] == ["--cov=src", "--cov=tools", "--cov=tests"]
     assert command[-1] == "tests"
     assert "--cov-branch" in command
     assert "-p\0xdist.plugin" not in serialized
@@ -422,6 +423,9 @@ def test_generic_pre_v1_policy_remains_a_named_migration_blocker(
         ({"disabled_plugins": ["cov"]}, "plugin"),
         ({"test_roots": ["../tests"]}, "path"),
         ({"coverage_sources": ["--cov=attacker"]}, "coverage"),
+        ({"coverage_sources": ["tests"]}, "overlap"),
+        ({"coverage_sources": ["tests/helpers"]}, "overlap"),
+        ({"coverage_sources": ["src", "."]}, "overlap|path"),
     ],
 )
 def test_test_policy_rejects_commands_weakening_and_unsafe_paths(

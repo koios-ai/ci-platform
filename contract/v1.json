@@ -772,7 +772,8 @@
       "complete-same-pr-head-run-inventory-no-newer-failure",
       "github-code-quality-org-no-repositories-enforced-readback",
       "github-code-quality-billing-cessation-readback",
-      "hash-locked-platform-toolchain-or-digest-pinned-image"
+      "hash-locked-platform-toolchain-or-digest-pinned-image",
+      "consumer-test-policy-template-required-fields"
     ],
     "deferred_to_later_releases": {
       "dependabot-main-and-schedules": [
@@ -798,8 +799,7 @@
         "protected-affected-test-supervisor-canary",
         "mypy-adoption-ratchet-hosted-canary",
         "first-critical-consumer-test-policy-v1-migration",
-        "first-critical-consumer-python-manifest-v1-migration",
-        "consumer-test-policy-template-required-fields"
+        "first-critical-consumer-python-manifest-v1-migration"
       ],
       "node-and-powershell": [
         "node-corepack-manager-artifact-digests",

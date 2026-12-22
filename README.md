@@ -87,8 +87,9 @@ the platform contract authorizes that repository:
   base, and the non-regression check rejects a head that adds it;
 - the entry therefore reaches the protected base before the gate is required
   there: in a normal, separately reviewed pull request that the maintainer
-  approves by name. Afterwards, adding or changing the entry, or changing
-  `test_roots`, means that the maintainer first lifts the requirement;
+  approves by name. Afterwards, adding or changing the entry means that the
+  maintainer first lifts the requirement. A normal pull request can remove the
+  entry, and then every later pull request is blocked;
 - the code still runs without network, secrets or write access, protected
   tests stay byte-bound to the base, and the Codex review still applies.
 
@@ -96,7 +97,7 @@ Accepting the limit proves nothing about isolation and closes no blocker.
 
 The split decides which release needs a blocker. It closes none of them:
 
-- all 17 items in `required_before_release` must be proven, audited and
+- all 18 items in `required_before_release` must be proven, audited and
   removed before the first release;
 - each deferred item stays open and still blocks the release that adds its
   feature;
@@ -128,7 +129,11 @@ display names are profile-qualified so hosted suites remain distinguishable:
 
 The baseline file is canonical and
 `scripts/generate_merge_gate_profiles.py --check` rejects drift in the other
-four. Every file has only unfiltered `pull_request` and `merge_group` events,
+four. The validator also compares all gate jobs with a reviewed digest. This
+makes a change to a step, runner or condition visible, but it does not prevent
+one: a pull request can update the digest too, `main` requires no approval, and
+the digest does not cover the scripts that the jobs call. Reviewers must
+therefore read every change to it. Every file has only unfiltered `pull_request` and `merge_group` events,
 read-only permissions, an immutable profile constant, and a literal
 profile-scoped, non-cancelling concurrency key. Ruleset workflows omit
 `cancel-in-progress` because cancellation is unsupported for this rule type.
@@ -366,8 +371,9 @@ The 90-minute job limit leaves a nominal ten minutes for teardown, upload
 and runner overhead. Time before the first step, runner cancellation and
 daemon-side build cleanup still need independent hosted verification.
 
-Candidate code can still forge internally consistent output. Every generated
-workflow retains its unconditional supervisor-canary stop. Release requires
+Candidate code can still forge internally consistent output. The coverage job
+therefore stops unless the protected base of the one authorized repository
+accepts that limit, as described above. Release requires
 independent observation of test completion, fresh reconstruction and hosted
 proof of mount enforcement, cleanup and bounded extraction.
 
@@ -1154,16 +1160,23 @@ source encoding in which Python and Git could count lines differently. A pull
 request needs exactly one merge base, and its changed Python files may hold at
 most 20,000 distinct versions and 50 MB.
 
-Patch coverage measures changed files inside the protected `coverage_sources`.
-Changed test files are not measured: `conftest.py`, `test_*.py` and `*_test.py`
-under `test_roots`. Any other changed Python file, such as a script, a migration
-or a test helper, stops the verification until the protected base lists it in
-`coverage_sources`. Measured code must not import test modules, because product
-code in a test file would escape the measurement. This check reads import
-statements only; it cannot see a module that is loaded by a computed name. The
-policy comparison accepts no change to `test_roots`. A source name must not
-match both a folder and a module, because the folder would replace the
-protected module in the measurement.
+Patch coverage measures every changed Python file in the protected
+`coverage_sources` and `test_roots`. The tests must reach the same floor as the
+product, but count separately, so that neither can hide a gap in the other.
+Tests do not count towards the global and path-group floors. A line in a test
+that only raises `AssertionError` is left out, because a passing test never
+reaches it. A test that the
+policy excludes by marker does not run, so its changed lines count as missed. A
+changed Python file anywhere else, such as a script or a migration, stops the
+verification until the protected base lists its folder. A file that moves into
+the sources or the tests from elsewhere counts as new in full. Sources and test
+roots must not overlap. A source name must not match both a folder and a
+module, because the folder would replace the protected module.
+
+The consumer policy template lacks `registered_markers` and
+`protected_support_files` too, and the reader rejects it for every profile, not
+only for critical consumers. Until it is corrected, each consumer needs its own
+complete policy.
 
 The generic frozen pre-v1 consumer fixture intentionally lacks
 `registered_markers` and `protected_support_files`, so cutover remains blocked

@@ -522,6 +522,13 @@ def validate_test_policy(
         field="coverage_sources",
         maximum=32,
     )
+    # Tests are measured apart from the product, so no path may be both.
+    if any(
+        "." in {source, test_root} or _path_under_roots(source, [test_root]) or _path_under_roots(test_root, [source])
+        for source in coverage_sources
+        for test_root in test_roots
+    ):
+        raise ValueError("coverage_sources and test_roots overlap")
     protected_support_files = _repository_path_list(
         value.get("protected_support_files"),
         field="protected_support_files",
@@ -654,7 +661,8 @@ def build_pytest_command(
     if markers:
         command.extend(("-m", markers))
     command.append(f"--junitxml={pytest_runtime_argument_path(junit_path, target_root)}")
-    for source in policy["coverage_sources"]:
+    # The evaluator also needs changed tests, but counts them separately.
+    for source in (*policy["coverage_sources"], *policy["test_roots"]):
         command.append(f"--cov={source}")
     command.extend(
         (

@@ -393,7 +393,7 @@ def test_static_inventory_matches_measured_branch_data(tmp_path: Path, monkeypat
     assert scheduled_result(report)["global_coverage"] == pytest.approx(100 * 5 / 8)
 
     def check(value: dict[str, Any]) -> None:
-        module._check_source_inventory(value, head, ["src"], ["checks"])
+        module._check_source_inventory(value, head, ["src"], [])
 
     check(report)
     omitted = copy.deepcopy(report)
@@ -401,7 +401,7 @@ def test_static_inventory_matches_measured_branch_data(tmp_path: Path, monkeypat
     with pytest.raises(ValueError, match="inventory"):
         check(omitted)
     with pytest.raises(ValueError, match="no tracked"):
-        module._check_source_inventory(report, head, ["src", "elsewhere"], ["checks"])
+        module._check_source_inventory(report, head, ["src", "elsewhere"], [])
     for key, value in (("missing_lines", [42]), ("missing_branches", [[2, 42]]), ("excluded_lines", [43])):
         changed = copy.deepcopy(report)
         changed["files"][str(Path("src/example.py"))][key] = value
@@ -501,15 +501,15 @@ def test_inventory_against_producer_discovery(tmp_path: Path, monkeypatch: pytes
     if case == "namespace":
         assert str(Path("app/ns/unused.py")) not in report["files"]
         with pytest.raises(ValueError, match="inventory"):
-            module._check_source_inventory(report, head, ["app"], ["checks"])
+            module._check_source_inventory(report, head, ["app"], [])
         return
     if case == "sibling":
         assert set(module._tracked_sources(head, ["other"])) == {"other.py"}
         assert "app.py" not in report["files"]
         with pytest.raises(ValueError, match="both a path and a module"):
-            module._check_source_inventory(report, head, ["app"], ["checks"])
+            module._check_source_inventory(report, head, ["app"], [])
         return
-    module._check_source_inventory(report, head, ["app"], ["checks"])
+    module._check_source_inventory(report, head, ["app"], [])
     module._check_xml(report, Path("coverage.xml").read_bytes(), ["app"])
     if case == "no-branch":
         record = report["files"][str(Path("app/run.py"))]
@@ -518,7 +518,7 @@ def test_inventory_against_producer_discovery(tmp_path: Path, monkeypatch: pytes
         scheduled_result(report)
         module._check_xml(report, Path("coverage.xml").read_bytes(), ["app"])
         with pytest.raises(ValueError, match="tracked source"):
-            module._check_source_inventory(report, head, ["app"], ["checks"])
+            module._check_source_inventory(report, head, ["app"], [])
 
 
 def commit_files(files: dict[str, bytes | None]) -> str:
@@ -666,113 +666,133 @@ def test_line_ranges_that_do_not_reconcile_are_rejected(history: str, monkeypatc
         module.changed_python_lines(history, head)
 
 
-OUTSIDE = {
-    "app/core.py": b"A = 1\n",
-    "checks/test_core.py": b"B = 1\n",
-    "tools/run.py": b"C = 1\n",
-    "setup.py": b"D = 1\n",
+MOVED = {
+    "app/old.py": b"A = 1\nB = 2\nC = 3\n",
+    "checks/test_old.py": b"D = 1\nE = 2\nF = 3\n",
+    "tools/old.py": b"G = 1\nH = 2\nI = 3\n",
 }
 
 
 @pytest.mark.parametrize(
-    ("path", "accepted"),
+    ("origin", "target", "lines"),
     [
-        ("app/core.py", True),
-        ("app/new.py", True),
-        ("checks/deep/test_new.py", True),
-        ("checks/deep/new_test.py", True),
-        ("checks/conftest.py", True),
-        ("checks/deep/new.py", False),
-        ("checks/__init__.py", False),
-        ("tools/test_new.py", False),
-        ("tools/run.py", False),
-        ("tools/new.py", False),
-        ("setup.py", False),
-        ("other.py", False),
-        ("other/new.py", False),
-        ("tools/deep/new.py", False),
-        ("application/new.py", False),
-        ("checks_extra/new.py", False),
+        ("app/old.py", "app/new.py", set()),
+        ("checks/test_old.py", "checks/deep/test_new.py", set()),
+        ("checks/test_old.py", "app/new.py", {1, 2, 3}),
+        ("tools/old.py", "app/new.py", {1, 2, 3}),
+        ("app/old.py", "checks/test_new.py", {1, 2, 3}),
+        ("tools/old.py", "checks/helper.py", {1, 2, 3}),
     ],
 )
-def test_patch_coverage_measures_only_protected_sources(history: str, path: str, accepted: bool) -> None:
-    module = load_module()
-    base = commit_files(OUTSIDE)
-    head = commit_files({path: b"X = 2\n"})
-    changed = module.changed_python_lines(base, head)
-    assert changed == {path: {1}}
-    if accepted:
-        scope = module._patch_scope(changed, head, ["app"], ["checks"])
-        assert scope == (changed if path.startswith("app/") else {})
-    else:
-        with pytest.raises(ValueError, match="neither a protected coverage source nor a test"):
-            module._patch_scope(changed, head, ["app"], ["checks"])
+def test_a_move_into_other_measured_code_counts_in_full(
+    history: str, origin: str, target: str, lines: set[int]
+) -> None:
+    """Catches old unmeasured lines that enter the product as an unchanged rename."""
+    base = commit_files(dict(MOVED))
+    head = commit_files({origin: None, target: MOVED[origin]})
+    assert load_module().changed_python_lines(base, head, ["app"], ["checks"]) == {target: lines}
 
 
-def test_code_moved_out_of_the_sources_is_rejected(history: str) -> None:
-    module = load_module()
-    base = commit_files({**OUTSIDE, "app/moved.py": b"E = 1\n"})
-    head = commit_files({"app/moved.py": None, "tools/moved.py": b"E = 1\n"})
-    with pytest.raises(ValueError, match="neither a protected coverage source nor a test"):
-        module._patch_scope(module.changed_python_lines(base, head), head, ["app"], ["checks"])
-
-
-@pytest.mark.parametrize(
-    ("line", "accepted"),
-    [
-        ("from checks.deep.test_impl import run", False),
-        ("from checks.deep import test_impl", False),
-        ("import checks.deep.test_impl as impl", False),
-        ("from checks import deep", False),
-        ("import checks", False),
-        ("from ..checks.deep import test_impl", False),
-        ("from deep.test_impl import run", False),
-        ("import test_impl", False),
-        ("import conftest", False),
-        ("import helper", True),
-        ("from app.config import test_mode", True),
-        ("from app import test_client", True),
-        ("import checksum", True),
-        ("from . import other", True),
-    ],
-)
-def test_measured_code_cannot_import_unmeasured_tests(history: str, line: str, accepted: bool) -> None:
-    """Catches product code that a pull request moves into a test file."""
-    module = load_module()
-    head = commit_files(
+def rows(**files: tuple[int, int]) -> dict[str, Any]:
+    """Build a report from the number of covered and missed lines of each file."""
+    return measured(
         {
-            "app/core.py": b"A = 1\n",
-            "app/test_client.py": b"A = 1\n",
-            "checks/conftest.py": b"",
-            "checks/helper.py": b"",
-            "checks/deep/__init__.py": b"",
-            "checks/deep/test_impl.py": b"def run(): ...\n",
+            "files": {
+                name.replace("__", "/") + ".py": {
+                    "executed_lines": list(range(1, hit + 1)),
+                    "missing_lines": list(range(hit + 1, hit + missed + 1)),
+                    "excluded_lines": [],
+                    "summary": {"covered_lines": hit, "num_statements": hit + missed},
+                }
+                for name, (hit, missed) in files.items()
+            }
         }
     )
-    measured = module._tracked_sources(head, ["app"]).keys()
-    names = module._test_modules(head, measured, ["checks"])
-    source = f"def load():\n    {line}\n".encode()
-    if accepted:
-        module._check_imports("app/core.py", source, names)
-    else:
-        with pytest.raises(ValueError, match="imports test code"):
-            module._check_imports("app/core.py", source, names)
+
+
+def result(report: dict[str, Any], changed: dict[str, set[int]]) -> dict[str, Any]:
+    module = load_module()
+    value: dict[str, Any] = module.evaluate_report(
+        report,
+        changed_lines=changed,
+        existing_python_paths=set(changed),
+        policy=module.load_policy(None),
+        test_roots=["checks"],
+    )
+    return value
+
+
+def test_tests_and_product_are_held_to_the_floors_separately() -> None:
+    changed = {"app/a.py": {1, 2}, "checks/test_a.py": set(range(1, 101))}
+    passed = result(rows(app__a=(2, 0), checks__test_a=(100, 0)), changed)
+    assert (passed["diff_coverage"], passed["test_diff_coverage"]) == (100.0, 100.0)
+    with pytest.raises(ValueError, match="diff coverage 50"):
+        result(rows(app__a=(1, 1), checks__test_a=(100, 0)), changed)
+    # Product code in a test file is measured like any other.
+    with pytest.raises(ValueError, match="diff coverage 50"):
+        result(rows(app__a=(100, 0), checks__test_a=(1, 1)), {"app/a.py": {1}, "checks/test_a.py": {1, 2}})
+
+
+def test_only_pure_failure_reports_are_left_out_of_tests() -> None:
+    source = b"""if not a:
+    raise AssertionError()
+if not b:
+    raise AssertionError(
+        "text"
+    )
+if not c: raise AssertionError
+if not d:
+    work(); raise AssertionError()
+if not e:
+    raise ValueError()
+raise
+raise errors.AssertionError()
+"""
+    assert load_module()._failure_lines(source) == {2, 4}
+
+
+def test_tests_do_not_raise_the_global_coverage() -> None:
+    assert result(rows(app__a=(6, 4), checks__test_a=(90, 0)), {})["global_coverage"] == 60.0
+    with pytest.raises(ValueError, match="global coverage 40"):
+        result(rows(app__a=(4, 6), checks__test_a=(90, 0)), {})
+    with pytest.raises(ValueError, match="no measured statements"):
+        result(rows(checks__test_a=(90, 0)), {})
+
+
+@pytest.mark.parametrize("path", ["tools/run.py", "setup.py", "application/new.py", "checks/helper.py"])
+def test_every_changed_python_file_must_be_measured(path: str) -> None:
+    with pytest.raises(ValueError, match="absent from coverage report"):
+        result(rows(app__a=(2, 0), checks__test_a=(2, 0)), {path: {1}})
 
 
 def test_a_folder_cannot_replace_a_protected_module(history: str) -> None:
     module = load_module()
-    base = commit_files({"example.py": b"A = 1\n"})
     head = commit_files({"example/__init__.py": b"", "example.py": b"A = 2\n"})
     with pytest.raises(ValueError, match="both a path and a module"):
-        module._patch_scope(module.changed_python_lines(base, head), head, ["example"], ["checks"])
-    package = commit_files({"example.py": None})
-    changed = module.changed_python_lines(base, package)
-    assert module._patch_scope(changed, package, ["example"], ["checks"]) == changed
+        module._tracked_sources(head, ["example"])
+    assert set(module._tracked_sources(commit_files({"example.py": None}), ["example"])) == {"example/__init__.py"}
 
 
-def test_a_source_added_before_its_first_module_is_usable(history: str) -> None:
+def test_mirrored_test_names_are_told_apart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Uses the real producer, whose XML drops the source folder from every name."""
     module = load_module()
-    base = commit_files(OUTSIDE)
-    head = commit_files({"fresh/new.py": b"X = 1\n"})
-    changed = module.changed_python_lines(base, head)
-    assert module._patch_scope(changed, head, ["app", "fresh"], ["checks"]) == changed
+    monkeypatch.chdir(tmp_path)
+    git("init", "-q")
+    head = commit_files(
+        {
+            "app/pkg/__init__.py": b"",
+            "app/pkg/run.py": b"def f(x):\n    if x:\n        return 2\n    return 3\n",
+            "checks/pkg/__init__.py": b"",
+            "checks/pkg/run.py": b"import runpy\nf = runpy.run_path('app/pkg/run.py')['f']\nassert f(True) == 2\n",
+            "checks/data/broken.py": b"never imported\n",
+        }
+    )
+    report = measure("app,checks", "checks/pkg/run.py", fixture_environment())
+    assert str(Path("checks/data/broken.py")) not in report["files"]
+    raw = Path("coverage.xml").read_bytes()
+    module._check_source_inventory(report, head, ["app"], ["checks"])
+    module._check_xml(report, raw, ["app", "checks"])
+    with pytest.raises(ValueError, match="inventory"):
+        module._check_source_inventory(report, head, ["app"], [])
+    with pytest.raises(ValueError, match=r"ambiguous|disagrees"):
+        module._check_xml(report, raw.replace(b'hits="0"', b'hits="1"'), ["app", "checks"])
