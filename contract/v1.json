@@ -689,5 +689,84 @@
         "requirement": "Install and host-verify the immutable final-subject/finalizer dispatch topology before retiring the three legacy pull_request_target:labeled evaluator triggers. Labels written by GITHUB_TOKEN remain notification-only and must never be treated as orchestration authority."
       }
     ]
+  },
+  "x-first-release": {
+    "disposition": "NOT READY",
+    "cutover_permitted": false,
+    "profiles": [
+      "python"
+    ],
+    "excluded": [
+      "critical-consumers",
+      "dependabot",
+      "merge-queue"
+    ],
+    "protected_main_validation": "retained-consumer-native-ci",
+    "required_before_release": [
+      "same-head-latest-attempt-enforcement",
+      "untrusted-execution-isolation",
+      "same-repository-branch-actions-boundary",
+      "provider-native-evidence-canaries",
+      "supported-release-manifest",
+      "platform-source-profile-workflows-disabled-readback",
+      "profile-ruleset-hosted-readback",
+      "draft-to-ready-hosted-rerun-canary",
+      "provider-native-exact-head-canaries",
+      "untrusted-runtime-evidence-hosted-canary",
+      "runtime-output-bounded-supervisor-hosted-canary",
+      "coderabbit-cost-controls-hosted-readback",
+      "codex-cost-controls-hosted-readback",
+      "deepsource-ai-cost-controls-hosted-readback",
+      "complete-graphql-equivalent-review-thread-resolution-readback",
+      "complete-same-pr-head-run-inventory-no-newer-failure",
+      "github-code-quality-org-no-repositories-enforced-readback",
+      "github-code-quality-billing-cessation-readback",
+      "hash-locked-platform-toolchain-or-digest-pinned-image"
+    ],
+    "deferred_to_later_releases": {
+      "dependabot-main-and-schedules": [
+        "dependabot-admission",
+        "protected-main-and-scheduled-validation"
+      ],
+      "dispatch-topology": [
+        "github-token-ai-cadence-dispatch",
+        "trusted-same-run-source-attestation-adapter-wiring",
+        "immutable-workflow-promoter-identities",
+        "exact-label-invalidation-same-sha-lifecycle-controller",
+        "github-native-transactional-single-flight-across-hosted-runners"
+      ],
+      "merge-queue": [
+        "merge-group-ai-mapping-canary"
+      ],
+      "deepsource-replacement": [
+        "deepsource-retain-or-replace-dispositions-and-ai-review-disabled-readback"
+      ],
+      "critical-consumers": [
+        "protected-affected-test-supervisor-canary",
+        "mypy-adoption-ratchet-hosted-canary",
+        "first-critical-consumer-test-policy-v1-migration",
+        "first-critical-consumer-python-manifest-v1-migration"
+      ],
+      "node-and-powershell": [
+        "node-corepack-manager-artifact-digests",
+        "powershell-pester-artifact-digest"
+      ]
+    }
+  },
+  "x-canary-ruleset-exception": {
+    "target": "private-diagnostic-canary-repository-only",
+    "maximum_rulesets": 1,
+    "enforcement": [
+      "evaluate",
+      "active"
+    ],
+    "creation": "explicit-maintainer-approval",
+    "purposes": [
+      "same-head-latest-attempt-enforcement",
+      "profile-ruleset-hosted-readback"
+    ],
+    "consumer_repositories_permitted": false,
+    "cutover_evidence": false,
+    "removal": "after-the-canary-round"
   }
 }

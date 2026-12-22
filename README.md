@@ -42,6 +42,29 @@ There is no command input and no secret input. A consumer must pin every
 platform workflow and action to one literal full commit SHA recorded in
 `.github/ci-platform.lock.json`. `secrets: inherit` is forbidden.
 
+## First release scope
+
+`x-first-release` in `contract/v1.json` limits the first supported release to
+the `python` profile. Merge queues, Dependabot admission and critical
+consumers are excluded. Consumers keep their own CI for protected `main`
+until a later release provides that evidence.
+
+The split decides which release needs a blocker. It closes none of them:
+
+- all 19 items in `required_before_release` must be proven, audited and
+  removed before the first release;
+- each deferred item stays open and still blocks the release that adds its
+  feature;
+- the validator requires every open blocker to belong to exactly one release.
+
+`x-canary-ruleset-exception` permits one organization ruleset, created with
+explicit maintainer approval, that targets only the private diagnostic canary
+repository. Evaluate mode can read back the profile assignment, but it blocks
+nothing. Proving that GitHub refuses a merge therefore needs an active ruleset
+there. The exception never covers a consumer, its results are not cutover
+evidence, and the ruleset is removed after the canary round.
+`ruleset_activation_permitted` stays false.
+
 ## Source-bound merge gate v1 (blocked release)
 
 Five immutable source workflows expose one stable terminal job/check context
@@ -1093,12 +1116,14 @@ pre-release canary work are authorized:
    arbitrary historical SHAs.
 5. Require GitHub-authored actions plus the pinned Codecov action, and enforce
    full-length action SHAs.
-6. After every blocker in `x-rollout-status` is removed and re-audited, create
-   the five non-overlapping organization required-workflow rules from
-   `x-merge-gate-v1.profile_rulesets`. Each
+6. After every blocker in `x-first-release.required_before_release` is removed
+   and re-audited, create only the `python` organization required-workflow
+   rule from `x-merge-gate-v1.profile_rulesets`. Create each of the other
+   four after the blockers of the release that adds its profile are also
+   removed and re-audited. The five rules must not overlap. Each
    `props.ci_profile:<profile>` target must require only its matching immutable
    merge-gate workflow on `~DEFAULT_BRANCH`. Assign `ci_profile` explicitly;
-   do not rely on a default, inheritance, or an empty value. Start all five in
+   do not rely on a default, inheritance, or an empty value. Start each rule in
    Evaluate mode and use a named, audited break-glass actor only.
 7. **Before activation, prove independent enforcement at merge.** The
    decision must bind the repository, pull request, current lifecycle, base
