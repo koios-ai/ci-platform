@@ -1030,6 +1030,6 @@ def test_every_test_file_must_have_been_collected(tmp_path: Path, monkeypatch: p
     report = measure("app,checks", "checks/test_run.py", fixture_environment())
     module._check_source_inventory(report, head, ["app"], ["checks"])
     for name in ("checks/test_lost.py", "checks/deep/lost_test.py"):
-        with pytest.raises(ValueError, match="not collected"):
+        with pytest.raises(ValueError, match="missing from the coverage report"):
             module._check_source_inventory(report, commit_files({**files, name: b"A = 1\n"}), ["app"], ["checks"])
         Path(name).unlink()

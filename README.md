@@ -559,9 +559,9 @@ enter the Docker daemon context.
 
 Bandit scans every `.py` and `.pyw` file outside the Git directory, tests
 included. One rule has an exception: a plain `assert` is allowed inside the test
-folders that the protected base names in `test_roots`. A folder that only the
-pull request names does not count, and every other rule applies to tests as
-well. An inline `# nosec` comment still silences a finding, Bandit skips a file
+folders that the protected base names in `test_roots`. A folder that a pull
+request adds there counts only after the merge, and the policy comparison shows
+a warning that names it. Every other rule applies to tests as well. An inline `# nosec` comment still silences a finding, Bandit skips a file
 that it cannot parse, and Python under any other name is not scanned.
 
 The gate checks a pull request only after its branch was pushed. It cannot
@@ -884,7 +884,8 @@ The steps:
    ruleset leaves Evaluate mode. Disabling the source workflows does not
    replace the five organization ruleset mappings.
 4. Promote the canary-only attestation into a protected supported-release
-   manifest before the first consumer pin. Each allowed full SHA must carry
+   manifest before the first consumer pin, which is the platform commit that a
+   ruleset requires. Each allowed full SHA must carry
    closed digests for the files that a consumer copies from it. Keep old
    releases supported during the canaries in step 11, then retire them
    deliberately; never accept arbitrary historical SHAs.

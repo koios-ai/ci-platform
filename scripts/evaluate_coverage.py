@@ -685,7 +685,7 @@ def _check_source_inventory(report: Mapping[str, Any], head: str, sources: list[
         if size and path not in by_path and re.fullmatch(r"test_.*|.*_test", pathlib.PurePosixPath(path).stem)
     )
     if uncollected:
-        raise ValueError(f"test file was not collected: {uncollected[:20]!r}")
+        raise ValueError(f"test file is missing from the coverage report: {uncollected[:20]!r}")
     if not files.keys() <= by_path.keys() <= files.keys() | tests.keys() or len(by_path) != len(rows):
         raise ValueError("coverage file inventory differs from protected sources")
     files.update({path: entry for path, entry in tests.items() if path in by_path})

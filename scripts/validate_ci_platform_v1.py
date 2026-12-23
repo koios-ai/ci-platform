@@ -447,8 +447,18 @@ def strict_json_load(payload: bytes, name: str) -> Any:
         raise ValueError(f"{name} is not valid JSON") from error
 
 
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """Reject a repeated key, because the parser would silently keep only the last value."""
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        keys = [self.construct_object(key, deep=True) for key, _ in node.value]
+        if any(key in keys[:index] for index, key in enumerate(keys)):
+            raise ValueError(f"workflow repeats a key{node.start_mark}")
+        return super().construct_mapping(node, deep=deep)
+
+
 def load_yaml(path: Path) -> dict[str, Any]:
-    value = yaml.safe_load(path.read_text(encoding="utf-8"))
+    value = yaml.load(path.read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)
     if not isinstance(value, dict):
         raise ValueError(f"workflow is not a mapping: {path}")
     mapping: dict[Any, Any] = value

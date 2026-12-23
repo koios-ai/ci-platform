@@ -383,6 +383,16 @@ def validate_repository_policy(
     return summary
 
 
+def added_test_roots(root: pathlib.Path, base_sha: str, head_sha: str) -> list[str]:
+    """Name new test folders. After the merge, the security lane allows a plain assert in them."""
+    names = []
+    for sha in (base_sha, head_sha):
+        raw = _git_blob(root, sha, TEST_POLICY_PATH, required=True)
+        assert raw is not None
+        names.append(set(parse_policy_bytes(raw)["test_roots"]))
+    return sorted(names[1] - names[0])
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--base-sha", required=True)
@@ -395,6 +405,10 @@ def main() -> None:
         head_sha=arguments.head_sha,
         output=arguments.output,
     )
+    added = added_test_roots(pathlib.Path.cwd(), arguments.base_sha, arguments.head_sha)
+    if added:
+        # Policy paths cannot contain a line break or a colon, so they cannot add a command.
+        print(f"::warning file={TEST_POLICY_PATH}::New test folders, review them: {', '.join(added)}")
 
 
 if __name__ == "__main__":
