@@ -234,6 +234,20 @@ def _common_security_plan(root: Path, platform_root: Path | None) -> list[list[s
     ]
 
 
+def _protected_test_roots(root: Path, base_sha: str | None) -> list[str]:
+    """Read the test folders from the protected base, so that a pull request cannot add one."""
+    if base_sha is None:
+        raise ValueError("Python security lane requires protected-base SHA")
+    reader = Path(__file__).resolve().with_name("test_policy.py")
+    spec = importlib.util.spec_from_file_location("_ci_test_policy_reader", reader)
+    if spec is None or spec.loader is None:
+        raise ValueError("immutable test-policy reader is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    policy, _digest = module.load_policy_from_base(root, base_sha)
+    return list(policy["test_roots"])
+
+
 def _critical_policy(root: Path) -> None:
     path = root / ".github" / "ci-platform-test-policy.json"
     try:
@@ -304,12 +318,13 @@ def _python_plan(
             )
         return commands
     if lane == "security":
-        bandit_config = platform_root / "contract" / "bandit-v1.ini"
-        # Bandit matches this text anywhere in a path, and without it Bandit skips
-        # folders such as .tox. The Git directory is the only path left out.
-        commands.append(
-            _python_module(platform_root, "bandit", "--ini", str(bandit_config), "-r", ".", "-x", "./.git/")
-        )
+        scan = ("bandit", "--ini", str(platform_root / "contract" / "bandit-v1.ini"), "-r", ".")
+        # Without its own "-x", Bandit skips folders such as .tox. A path that Bandit
+        # leaves out by mistake can only hide an assert, because the first scan applies
+        # every other rule to all files outside the Git directory.
+        test_roots = [f"./{path}/" for path in _protected_test_roots(root, base_sha)]
+        commands.append(_python_module(platform_root, *scan, "-x", "./.git/", "-s", "B101"))
+        commands.append(_python_module(platform_root, *scan, "-x", ",".join(["./.git/", *test_roots]), "-t", "B101"))
         return commands
     if lane != "coverage":
         raise ValueError(f"unsupported Python lane: {lane}")

@@ -1347,12 +1347,25 @@ def _check_continuous_commands(continuous_steps: list[Any]) -> None:
         raise ValueError("continuous validation pytest plugin matrix is incomplete")
 
 
+def _check_read_only(workflow: dict[str, Any], name: str) -> None:
+    """Allow no workflow a write permission or a trigger that runs with more trust."""
+    privileged = {"pull_request_target", "workflow_run", "workflow_call"} & workflow_event_names(workflow.get("on"))
+    if privileged:
+        raise ValueError(f"workflow uses a privileged trigger: {name}: {sorted(privileged)}")
+    scopes = [workflow.get("permissions"), *(job.get("permissions", {}) for job in workflow["jobs"].values())]
+    # The default token may write, so every workflow must state its permissions.
+    if any(not isinstance(scope, dict) or not set(scope.values()) <= {"read", "none"} for scope in scopes):
+        raise ValueError(f"workflow permissions are not explicitly read-only: {name}")
+
+
 def _check_source_admission(root: Path) -> None:
     """Allow no other workflow to run source events in this repository."""
     source_triggers = {"pull_request", "merge_group", "push", "schedule"}
     internal_source_workflow = "continuous-validation.yml"
     workflow_directory = root / ".github" / "workflows"
-    for candidate_path in sorted((*workflow_directory.glob("*.yml"), *workflow_directory.glob("*.yaml"))):
+    if any(workflow_directory.glob("*.yaml")):
+        raise ValueError("workflow files must end in .yml, because the other checks read only those")
+    for candidate_path in sorted(workflow_directory.glob("*.yml")):
         candidate = load_yaml(candidate_path)
         candidate_jobs = candidate.get("jobs")
         if not isinstance(candidate_jobs, dict):
@@ -1369,6 +1382,7 @@ def _check_source_admission(root: Path) -> None:
                     raise ValueError(
                         f"workflow context is unavailable at job-level env scope: {candidate_path.name}:{job_id}:{name}"
                     )
+        _check_read_only(candidate, candidate_path.name)
         candidate_event_names = workflow_event_names(candidate.get("on"))
         if not source_triggers & candidate_event_names:
             continue
@@ -1386,7 +1400,7 @@ def _check_source_admission(root: Path) -> None:
 # The checks above explain what each job must do. This digest also stops a change
 # they do not foresee, such as a disabled step or another shell. Update it only
 # with a reviewed change to the gate jobs, which are the same in every profile.
-REVIEWED_GATE_JOBS_SHA256 = "044d3c13baea9e3a59e822fdf9b8ab22e932e4e1e3d78e6aefc01104ff6a3e90"
+REVIEWED_GATE_JOBS_SHA256 = "b6afb1cf90ada2378c3f7383cfdb55186df66f524ad599fe9d7afe4e8d5fdd7b"
 
 
 def _check_reviewed_jobs(workflow: dict[str, Any]) -> None:

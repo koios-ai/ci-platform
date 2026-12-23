@@ -35,8 +35,11 @@ consumers are excluded. Consumers keep their own CI for protected `main`
 until a later release provides that evidence.
 
 `CI / required` is the only required context. Its terminal job needs the
-security, coverage, review and findings jobs of the same run. No workflow may
-write checks or commit statuses, so nothing else can publish that context.
+security, coverage, review and findings jobs of the same run. No workflow in
+this repository may write checks or commit statuses. A workflow in a consumer
+repository can still use the same job name, so the name proves nothing by
+itself. The ruleset must therefore require the platform's workflow, not only
+the context.
 
 Codex is the only required review provider. CodeRabbit, DeepSource and Codecov
 are withdrawn, so no part of the first release may require, wait for or upload
@@ -556,9 +559,11 @@ runtime configs, and five runtime scripts; unrelated checkout bytes never
 enter the Docker daemon context.
 
 Bandit scans every `.py` and `.pyw` file outside the Git directory, tests
-included, with no rule switched off. A plain `assert` in a test therefore stops
-the gate. An inline `# nosec` comment still silences a finding, Bandit skips a
-file that it cannot parse, and Python under any other name is not scanned.
+included. One rule has an exception: a plain `assert` is allowed inside the test
+folders that the protected base names in `test_roots`. A folder that only the
+pull request names does not count, and every other rule applies to tests as
+well. An inline `# nosec` comment still silences a finding, Bandit skips a file
+that it cannot parse, and Python under any other name is not scanned.
 
 The gate checks a pull request only after its branch was pushed. It cannot
 retract a secret already exposed by a malicious same-repository `push` workflow

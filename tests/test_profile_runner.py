@@ -23,6 +23,36 @@ def load_runner() -> ModuleType:
     return module
 
 
+def policy_bytes(*test_roots: str) -> bytes:
+    policy = {
+        "version": 1,
+        "test_roots": list(test_roots),
+        "marker_exclusions": [],
+        "registered_markers": [],
+        "disabled_plugins": [],
+        "coverage_sources": ["src"],
+        "protected_support_files": [],
+        "critical_tests": {name: [] for name in ("leakage", "lineage", "model", "parity", "schema")},
+        "unexpected_skip_policy": "fail",
+    }
+    return json.dumps(policy).encode()
+
+
+def commit_base(target: Path, *test_roots: str) -> str:
+    """Commit the target with a protected test policy and return the commit."""
+    policy = target / ".github" / "ci-platform-test-policy.json"
+    policy.parent.mkdir(exist_ok=True)
+    if test_roots:
+        policy.write_bytes(policy_bytes(*test_roots))
+        for folder in ("src", *test_roots):
+            (target / folder).mkdir(parents=True, exist_ok=True)
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    git = ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.invalid"]
+    for command in (["init", "-q"], ["add", "--all"], ["commit", "-qm", "base"]):
+        subprocess.run([*git, *command], cwd=target, env=env, check=True)
+    return subprocess.check_output([*git, "rev-parse", "HEAD"], cwd=target, env=env, text=True).strip()
+
+
 def write_security_platform(platform: Path) -> None:
     (platform / "contract").mkdir(parents=True, exist_ok=True)
     (platform / "scripts").mkdir(parents=True, exist_ok=True)
@@ -308,7 +338,8 @@ def test_python_profiles_execute_closed_static_security_and_coverage_commands(tm
     assert not any(part == "pytest" or part.endswith("pytest.py") for command in commands for part in command)
 
     commands.clear()
-    module.execute(profile, target, lane="security", platform_root=platform, runner=runner)
+    base = commit_base(target, "tests")
+    module.execute(profile, target, lane="security", platform_root=platform, base_sha=base, runner=runner)
     assert any("secret_scan.py" in part for command in commands for part in command)
     assert any(
         any("run_module_isolated.py" in part for part in command) and "bandit" in command for command in commands
@@ -418,7 +449,8 @@ def test_python_tool_modules_are_isolated_from_untrusted_target_shadowing(tmp_pa
     (target / "pip" / "__main__.py").write_text("raise SystemExit(0)\n", encoding="utf-8")
 
     commands = module.plan("python", target, platform_root=platform)
-    commands += module.plan("python", target, lane="security", platform_root=platform)
+    base = commit_base(target, "tests")
+    commands += module.plan("python", target, lane="security", platform_root=platform, base_sha=base)
     module_commands = [command for command in commands if any("run_module_isolated.py" in part for part in command)]
 
     assert module_commands
@@ -461,7 +493,8 @@ def test_pr_owned_bandit_config_cannot_hide_host_security_findings(tmp_path: Pat
         encoding="utf-8",
     )
     (target / ".bandit").write_text("[bandit]\nskips = B307\n", encoding="utf-8")
-    commands = module.plan("python", target, lane="security", platform_root=ROOT)
+    base = commit_base(target, "tests")
+    commands = module.plan("python", target, lane="security", platform_root=ROOT, base_sha=base)
     bandit = next(command for command in commands if "bandit" in command)
 
     result = module.subprocess.run(bandit, cwd=target, check=False, capture_output=True, text=True)
@@ -472,34 +505,74 @@ def test_pr_owned_bandit_config_cannot_hide_host_security_findings(tmp_path: Pat
     assert str(ROOT / "contract" / "bandit-v1.ini") in bandit
 
 
+ASSERT = "assert True\n"
+EVAL = "VALUE = eval('1')\n"
+
+
 @pytest.mark.parametrize(
     ("path", "source", "finding"),
     [
         ("app.py", "VALUE = 1\n", None),
-        ("tests/test_app.py", "assert True\n", "B101"),
-        ("tests/unit/test_app.py", "VALUE = eval('1')\n", "B307"),
-        ("src/contests/rank.py", "VALUE = eval('1')\n", "B307"),
-        ("src/venv_tools.py", "VALUE = eval('1')\n", "B307"),
-        ("venv/app.py", "VALUE = eval('1')\n", "B307"),
-        ("src/.tox/app.py", "VALUE = eval('1')\n", "B307"),
-        ("src/.git/app.py", "VALUE = eval('1')\n", "B307"),
+        # Only an assert in a protected test folder is allowed.
+        ("tests/test_app.py", ASSERT, None),
+        ("tests/unit/helper.py", ASSERT, None),
+        ("app/tests/test_app.py", ASSERT, None),
+        ("app.py", ASSERT, "B101"),
+        ("src/app.py", ASSERT, "B101"),
+        ("tests_helper.py", ASSERT, "B101"),
+        ("src/tests/test_app.py", ASSERT, "B101"),
+        ("src./tests/test_app.py", ASSERT, "B101"),
+        ("src/.tox/app.py", ASSERT, "B101"),
+        ("added/test_app.py", ASSERT, "B101"),
+        # Every other rule applies to every path.
+        ("tests/unit/test_app.py", EVAL, "B307"),
+        ("tests/CVS/test_app.py", EVAL, "B307"),
+        ("tests/my.github_helper.py", EVAL, "B307"),
+        ("app/tests/test_app.py", EVAL, "B307"),
+        ("src/contests/rank.py", EVAL, "B307"),
+        ("src/venv_tools.py", EVAL, "B307"),
+        ("venv/app.py", EVAL, "B307"),
+        ("src/.tox/app.py", EVAL, "B307"),
+        ("src/.git/app.py", EVAL, "B307"),
     ],
 )
 def test_security_scan_covers_every_python_path(tmp_path: Path, path: str, source: str, finding: str | None) -> None:
-    """Catches code that escapes the scan because its path resembles an excluded one."""
+    """Catches code that escapes a rule because its path resembles an excluded one."""
     module = load_runner()
     target = tmp_path / "target"
-    (target / path).parent.mkdir(parents=True, exist_ok=True)
+    (target / "added").mkdir(parents=True)
     (target / "requirements.txt").write_text("", encoding="utf-8")
+    base = commit_base(target, "app/tests", "tests")
+    # The pull request may name another test folder, but only the base counts.
+    (target / ".github/ci-platform-test-policy.json").write_bytes(policy_bytes("added", "app/tests", "tests"))
+    (target / path).parent.mkdir(parents=True, exist_ok=True)
     (target / path).write_text(source, encoding="utf-8")
-    (scan,) = [
-        command for command in module.plan("python", target, lane="security", platform_root=ROOT) if "bandit" in command
+    plan = module.plan("python", target, lane="security", platform_root=ROOT, base_sha=base)
+
+    results = [
+        module.subprocess.run(command, cwd=target, check=False, capture_output=True, text=True)
+        for command in plan
+        if "bandit" in command
     ]
 
-    result = module.subprocess.run(scan, cwd=target, check=False, capture_output=True, text=True)
+    assert len(results) == 2
+    assert any(result.returncode for result in results) is (finding is not None)
+    assert finding is None or finding in "".join(result.stdout for result in results)
 
-    assert bool(result.returncode) is (finding is not None)
-    assert finding is None or finding in result.stdout
+
+@pytest.mark.parametrize("case", ["no base", "malformed base", "no policy", "malformed policy"])
+def test_security_scan_needs_the_protected_test_folders(tmp_path: Path, case: str) -> None:
+    module = load_runner()
+    (tmp_path / "requirements.txt").write_text("", encoding="utf-8")
+    if case == "malformed policy":
+        (tmp_path / ".github").mkdir()
+        (tmp_path / ".github/ci-platform-test-policy.json").write_text("{}", encoding="utf-8")
+    base = commit_base(tmp_path)
+    # A policy that only the pull request has must not count.
+    (tmp_path / ".github/ci-platform-test-policy.json").write_bytes(policy_bytes("tests"))
+    sha = {"no base": None, "malformed base": "main"}.get(case, base)
+    with pytest.raises(ValueError, match=r"base|policy"):
+        module.plan("python", tmp_path, lane="security", platform_root=ROOT, base_sha=sha)
 
 
 @pytest.mark.parametrize("profile", ["baseline", "python", "node", "powershell", "critical-ml"])
@@ -520,7 +593,8 @@ def test_every_profile_security_lane_includes_common_pinned_secret_scan(tmp_path
             encoding="utf-8",
         )
         (target / "package-lock.json").write_text("{}", encoding="utf-8")
-    commands = module.plan(profile, target, lane="security", platform_root=platform)
+    base = commit_base(target, "tests")
+    commands = module.plan(profile, target, lane="security", platform_root=platform, base_sha=base)
     assert "secret_scan.py" in commands[0][1]
 
 
