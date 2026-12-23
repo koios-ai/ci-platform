@@ -1,4 +1,4 @@
-"""Keep the first release scope and the canary ruleset exception closed."""
+"""Keep the first release scope and the two ruleset exceptions closed."""
 
 from __future__ import annotations
 
@@ -57,7 +57,7 @@ AUTHORIZED_COMMITMENT = "b83bd10ebe647480d9c6cfc972f29e4f695d7cdcc684df31541ce07
 
 
 def validate_first_release_scope(contract: dict[str, Any]) -> None:
-    """Keep the narrower first release and the canary ruleset exception closed.
+    """Keep the narrower first release and the two ruleset exceptions closed.
 
     Splitting the blockers decides which release needs each one. It never
     closes a blocker, so every open blocker must still belong to exactly one.
@@ -106,6 +106,23 @@ def validate_first_release_scope(contract: dict[str, Any]) -> None:
     }
     if contract.get("x-canary-ruleset-exception") != expected_exception:
         raise ValueError("canary ruleset exception is wider than the approved private canary")
+    expected_pilot = {
+        "target": "the-one-repository-of-the-authorized-commitment",
+        "authorized_commitment": AUTHORIZED_COMMITMENT,
+        "maximum_rulesets": 1,
+        "platform_revision": "one-exact-audited-commit",
+        "enforcement_order": ["evaluate", "active"],
+        "creation": "explicit-maintainer-approval",
+        "activation": "second-explicit-maintainer-approval-after-evaluate-results",
+        "native_ci": "retained",
+        "other_consumer_repositories_permitted": False,
+        "closes_blockers": [],
+        "cutover_evidence": False,
+        "ends_on": "2027-03-31",
+        "removal": "at-the-end-date-or-when-the-pilot-stops-whichever-is-first",
+    }
+    if contract.get("x-pilot-ruleset-exception") != expected_pilot:
+        raise ValueError("pilot ruleset exception is wider than the approved pilot")
     rollout = contract.get("x-rollout-status")
     merge_gate = contract.get("x-merge-gate-v1")
     requirements = rollout.get("blocking_requirements") if isinstance(rollout, dict) else None

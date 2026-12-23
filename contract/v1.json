@@ -823,5 +823,23 @@
     "consumer_repositories_permitted": false,
     "cutover_evidence": false,
     "removal": "after-the-canary-round"
+  },
+  "x-pilot-ruleset-exception": {
+    "target": "the-one-repository-of-the-authorized-commitment",
+    "authorized_commitment": "b83bd10ebe647480d9c6cfc972f29e4f695d7cdcc684df31541ce07575db2b5e",
+    "maximum_rulesets": 1,
+    "platform_revision": "one-exact-audited-commit",
+    "enforcement_order": [
+      "evaluate",
+      "active"
+    ],
+    "creation": "explicit-maintainer-approval",
+    "activation": "second-explicit-maintainer-approval-after-evaluate-results",
+    "native_ci": "retained",
+    "other_consumer_repositories_permitted": false,
+    "closes_blockers": [],
+    "cutover_evidence": false,
+    "ends_on": "2027-03-31",
+    "removal": "at-the-end-date-or-when-the-pilot-stops-whichever-is-first"
   }
 }

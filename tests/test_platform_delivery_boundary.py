@@ -377,14 +377,25 @@ def test_first_release_scope_classifies_every_open_blocker_once() -> None:
         ("x-canary-ruleset-exception", "creation", "automatic"),
         ("x-canary-ruleset-exception", "consumer_repositories_permitted", True),
         ("x-canary-ruleset-exception", "cutover_evidence", True),
+        ("x-pilot-ruleset-exception", "target", "organization"),
+        ("x-pilot-ruleset-exception", "authorized_commitment", "0" * 64),
+        ("x-pilot-ruleset-exception", "maximum_rulesets", 2),
+        ("x-pilot-ruleset-exception", "platform_revision", "main"),
+        ("x-pilot-ruleset-exception", "enforcement_order", ["active"]),
+        ("x-pilot-ruleset-exception", "activation", "automatic"),
+        ("x-pilot-ruleset-exception", "native_ci", "removed"),
+        ("x-pilot-ruleset-exception", "other_consumer_repositories_permitted", True),
+        ("x-pilot-ruleset-exception", "closes_blockers", ["same-head-latest-attempt-enforcement"]),
+        ("x-pilot-ruleset-exception", "cutover_evidence", True),
+        ("x-pilot-ruleset-exception", "ends_on", "2099-12-31"),
     ],
 )
-def test_first_release_scope_and_canary_exception_cannot_widen(section: str, field: str, value: object) -> None:
+def test_first_release_scope_and_ruleset_exceptions_cannot_widen(section: str, field: str, value: object) -> None:
     """Catches scope or ruleset authority growing without a matching audited validator change."""
     contract = json.loads((ROOT / "contract/v1.json").read_text(encoding="utf-8"))
     contract[section][field] = value
 
-    with pytest.raises(ValueError, match=r"first release scope|canary ruleset exception"):
+    with pytest.raises(ValueError, match=r"first release scope|(canary|pilot) ruleset exception"):
         load_validator().validate_first_release_scope(contract)
 
 
