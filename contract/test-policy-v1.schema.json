@@ -53,6 +53,28 @@
         "const": "benchmark"
       }
     },
+    "accepted_limits": {
+      "description": "Optional. Accepts that target code shares a process with the test runner and could forge its own pass and coverage. Only the python profile may set it, only the protected base counts, and the platform contract must authorize the repository.",
+      "type": "array",
+      "maxItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "authorization"],
+        "properties": {
+          "id": {
+            "const": "in-process-test-completion"
+          },
+          "authorization": {
+            "description": "Private random nonce behind the commitment in the platform contract.",
+            "type": "string",
+            "maxLength": 64,
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      }
+    },
     "registered_markers": {
       "type": "array",
       "maxItems": 16,

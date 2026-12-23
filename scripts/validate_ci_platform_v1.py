@@ -975,6 +975,8 @@ def validate_profile_contract(root: Path, *, as_of: dt.datetime | None = None) -
         "github-native-transactional-single-flight-across-hosted-runners",
         "node-corepack-manager-artifact-digests",
         "powershell-pester-artifact-digest",
+        "node-test-manifest-protected-base-comparison",
+        "consumer-test-policy-template-required-fields",
         "hash-locked-platform-toolchain-or-digest-pinned-image",
     }
     if (
@@ -1286,12 +1288,16 @@ def _check_profile_lanes(jobs: dict[str, Any]) -> None:
         raise ValueError("merge gate security applicability handling is incomplete")
 
 
-COMPLETION_STOP_STEP = {
-    "name": "Fail closed pending unforgeable target-supervisor hosted canary",
+COMPLETION_ACCEPTANCE_STEP = {
+    "name": "Fail closed unless the protected base accepts forgeable test completion",
     "shell": "bash",
+    "env": {
+        "CI_PROFILE": "${{ needs.fast-scope.outputs.profile }}",
+        "BASE_SHA": "${{ needs.fast-scope.outputs.base_sha }}",
+    },
     "run": (
-        'echo "Runtime bytes are diagnostic only until the target UID cannot forge test completion evidence." >&2\n'
-        "exit 1\n"
+        "python -E -s -B platform/scripts/completion_acceptance.py "
+        '--root target --base-sha "$BASE_SHA" --profile "$CI_PROFILE"'
     ),
 }
 
@@ -1308,12 +1314,14 @@ def _check_runtime_lanes(jobs: dict[str, Any]) -> None:
         or "download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c" not in coverage_raw
     ):
         raise ValueError("isolated runtime evidence is not fresh-verified and fail-closed")
-    if jobs["coverage"].get("steps", [])[-1:] != [COMPLETION_STOP_STEP]:
-        raise ValueError("coverage lane does not end with the unconditional completion stop")
+    if jobs["coverage"].get("steps", [])[-1:] != [COMPLETION_ACCEPTANCE_STEP]:
+        raise ValueError("coverage lane does not end with the protected-base completion acceptance")
 
 
 def _check_terminal(terminal: dict[str, Any]) -> None:
     """Require one terminal job that rejects every non-success result."""
+    if set(terminal) != {"name", "needs", "if", "runs-on", "timeout-minutes", "permissions", "steps"}:
+        raise ValueError("terminal gate job has unexpected or missing settings")
     if terminal.get("name") != "CI / required" or terminal.get("if") != f"{SOURCE_JOB_GUARD} && always()":
         raise ValueError("merge gate has no stable fail-closed terminal job")
     terminal_needs = terminal.get("needs", [])
@@ -1325,6 +1333,7 @@ def _check_terminal(terminal: dict[str, Any]) -> None:
     if (
         len(terminal_steps) != 1
         or not isinstance(terminal_steps[0], dict)
+        or set(terminal_steps[0]) != {"name", "shell", "run"}
         or terminal_steps[0].get("name") != "Enforce one stable fail-closed admission result"
         or terminal_steps[0].get("shell") != "bash"
         or {line.strip() for line in str(terminal_steps[0].get("run", "")).splitlines() if line.strip()}
@@ -1515,6 +1524,20 @@ def _check_legacy_workflows(root: Path) -> None:
         raise ValueError("legacy reusable workflow is not clearly deactivated for v1")
 
 
+# The checks above explain what each job must do. This digest also stops a change
+# they do not foresee, such as a disabled step or another shell. Update it only
+# with a reviewed change to the gate jobs, which are the same in every profile.
+REVIEWED_GATE_JOBS_SHA256 = "f2b1bcc8cb30a89debdc74a2e66530b5198f82dfde196c35e206b1863444923f"
+
+
+def _check_reviewed_jobs(workflow: dict[str, Any]) -> None:
+    if set(workflow) != {"name", "on", "permissions", "env", "concurrency", "jobs"}:
+        raise ValueError("merge gate has unexpected or missing workflow settings")
+    digest = hashlib.sha256(json.dumps(workflow["jobs"], sort_keys=True).encode("utf-8")).hexdigest()
+    if digest != REVIEWED_GATE_JOBS_SHA256:
+        raise ValueError(f"merge gate jobs differ from the reviewed ones: {digest}")
+
+
 def _validate_merge_gate(path: Path, profile: str) -> None:
     workflow = load_yaml(path)
     _check_gate_header(workflow, profile)
@@ -1526,6 +1549,7 @@ def _validate_merge_gate(path: Path, profile: str) -> None:
     _check_runtime_lanes(jobs)
     _check_terminal(jobs["merge"])
     _check_gate_capabilities(path.read_text(encoding="utf-8").lower(), jobs)
+    _check_reviewed_jobs(workflow)
 
 
 def validate_workflow(root: Path) -> None:

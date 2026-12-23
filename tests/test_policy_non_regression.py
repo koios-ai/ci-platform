@@ -103,6 +103,8 @@ def test_test_policy_rejects_root_source_and_critical_manifest_weakening(
 
     for mutation, message in (
         ({"test_roots": []}, "test_roots|outside"),
+        ({"test_roots": ["tests", "src"]}, "overlap"),
+        ({"coverage_sources": [*base["coverage_sources"], "tests"]}, "overlap"),
         ({"coverage_sources": []}, "coverage_sources"),
         (
             {

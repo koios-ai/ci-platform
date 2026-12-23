@@ -1553,7 +1553,7 @@ def test_merge_gate_v1_runs_trusted_policy_and_closed_native_runner_against_exac
     )
     assert "verify_runtime_evidence.py" in verifier["run"]
     assert any(
-        step.get("name") == "Fail closed pending unforgeable target-supervisor hosted canary"
+        step.get("name") == "Fail closed unless the protected base accepts forgeable test completion"
         for step in jobs["coverage"]["steps"]
     )
 
@@ -2005,7 +2005,7 @@ def test_all_profile_execution_lanes_are_real_or_explicitly_not_applicable() -> 
         assert "not-applicable" in not_applicable["run"]
         assert "run_isolated_runtime.py" in raw
         assert "verify_runtime_evidence.py" in raw
-        assert "Fail closed pending unforgeable target-supervisor hosted canary" in raw
+        assert "Fail closed unless the protected base accepts forgeable test completion" in raw
         if profile in {"node", "powershell"}:
             assert "python -m pytest" not in raw
             assert "python -m bandit" not in raw
@@ -2332,6 +2332,8 @@ def test_v1_contract_keeps_merge_gate_release_explicitly_not_ready() -> None:
             "github-code-quality-billing-cessation-readback",
             "node-corepack-manager-artifact-digests",
             "powershell-pester-artifact-digest",
+            "node-test-manifest-protected-base-comparison",
+            "consumer-test-policy-template-required-fields",
             "hash-locked-platform-toolchain-or-digest-pinned-image",
         ],
     }
@@ -2710,12 +2712,12 @@ def test_gate_validation_rejects_ignored_failures(tmp_path: Path, job: str, leve
     else:
         body = body.replace("      - name: ", "      - continue-on-error: true\n        name: ", 1)
     path.write_text(f"{head}\n  {job}:\n{body}", encoding="utf-8")
-    with pytest.raises(ValueError, match="forbidden capability: continue-on-error"):
+    with pytest.raises(ValueError, match=r"forbidden capability: continue-on-error|terminal gate"):
         validator._validate_merge_gate(path, "python")
 
 
-@pytest.mark.parametrize("mutation", ["remove", "ignore", "condition", "shell", "message-only", "trailing"])
-def test_validator_requires_the_exact_coverage_stop(mutation: str) -> None:
+@pytest.mark.parametrize("mutation", ["remove", "ignore", "condition", "head", "profile", "trailing"])
+def test_validator_requires_the_exact_completion_acceptance(mutation: str) -> None:
     validator = load_validator()
     for gate in sorted((ROOT / ".github/workflows").glob("merge-gate*-v1.yml")):
         jobs = yaml.safe_load(gate.read_text(encoding="utf-8"))["jobs"]
@@ -2727,11 +2729,56 @@ def test_validator_requires_the_exact_coverage_stop(mutation: str) -> None:
             steps[-1]["continue-on-error"] = True
         elif mutation == "condition":
             steps[-1]["if"] = "false"
-        elif mutation == "shell":
-            steps[-1]["run"] = steps[-1]["run"].replace("exit 1", "exit 0")
-        elif mutation == "message-only":
-            steps[-1]["run"] = steps[-1]["run"].replace("exit 1\n", "")
+        elif mutation == "head":
+            steps[-1]["env"]["BASE_SHA"] = "${{ needs.fast-scope.outputs.head_sha }}"
+        elif mutation == "profile":
+            steps[-1]["env"]["CI_PROFILE"] = "python"
         else:
             steps.append({"name": "Later", "run": "true"})
-        with pytest.raises(ValueError, match="completion stop"):
+        with pytest.raises(ValueError, match="completion acceptance"):
             validator._check_runtime_lanes(jobs)
+
+
+@pytest.mark.parametrize("mutation", ["or-true", "step-if", "container", "path-step", "runner", "defaults"])
+def test_validator_compares_the_gate_jobs_with_the_reviewed_ones(tmp_path: Path, mutation: str) -> None:
+    validator = load_validator()
+    path = tmp_path / "merge-gate-python-v1.yml"
+    workflow = validator.load_yaml(ROOT / ".github/workflows/merge-gate-python-v1.yml")
+    path.write_text(yaml.safe_dump(workflow), encoding="utf-8")
+    validator._validate_merge_gate(path, "python")
+    coverage = workflow["jobs"]["coverage"]
+    verify = next(step for step in coverage["steps"] if step["name"].startswith("Verify bounded provenance"))
+    if mutation == "or-true":
+        verify["run"] += " || true"
+    elif mutation == "step-if":
+        verify["if"] = "false"
+    elif mutation == "container":
+        coverage["container"] = "example.invalid/image"
+    elif mutation == "path-step":
+        coverage["steps"].insert(-1, {"name": "Path", "run": 'echo /tmp/bin >> "$GITHUB_PATH"'})
+    elif mutation == "runner":
+        workflow["jobs"]["merge"]["runs-on"] = "self-hosted"
+    else:
+        workflow["defaults"] = {"run": {"shell": "true {0}"}}
+    path.write_text(yaml.safe_dump(workflow), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"differ from the reviewed ones|unexpected or missing workflow settings"):
+        validator._validate_merge_gate(path, "python")
+
+
+@pytest.mark.parametrize("mutation", ["step-if", "step-env", "job-env", "job-defaults"])
+def test_validator_accepts_no_extra_setting_on_the_terminal_job(mutation: str) -> None:
+    """A skipped only step would report the terminal job as a success."""
+    validator = load_validator()
+    raw = (ROOT / ".github/workflows/merge-gate-python-v1.yml").read_text(encoding="utf-8")
+    terminal = yaml.safe_load(raw)["jobs"]["merge"]
+    validator._check_terminal(terminal)
+    if mutation == "step-if":
+        terminal["steps"][0]["if"] = "false"
+    elif mutation == "step-env":
+        terminal["steps"][0]["env"] = {"BASH_ENV": "other"}
+    elif mutation == "job-env":
+        terminal["env"] = {"BASH_ENV": "other"}
+    else:
+        terminal["defaults"] = {"run": {"shell": "true {0}"}}
+    with pytest.raises(ValueError, match="terminal gate"):
+        validator._check_terminal(terminal)

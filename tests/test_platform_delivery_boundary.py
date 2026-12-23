@@ -348,7 +348,7 @@ def test_first_release_scope_classifies_every_open_blocker_once() -> None:
     open_blockers += contract["x-merge-gate-v1"]["release_blockers"]
 
     assert sorted([*scope["required_before_release"], *deferred]) == sorted(open_blockers)
-    assert (len(scope["required_before_release"]), len(deferred)) == (17, 17)
+    assert (len(scope["required_before_release"]), len(deferred)) == (18, 18)
     assert scope["review_providers"] == ["codex"]
     # Nothing the first release needs may depend on a service that is gone.
     assert not [

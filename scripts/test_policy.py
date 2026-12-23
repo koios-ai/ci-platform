@@ -30,6 +30,10 @@ POLICY_KEYS = {
     "unexpected_skip_policy",
     "version",
 }
+# Optional on purpose: an absent field keeps the completion stop closed.
+OPTIONAL_POLICY_KEYS = {"accepted_limits"}
+IN_PROCESS_COMPLETION_LIMIT = "in-process-test-completion"
+ACCEPTED_LIMIT_NONCE = re.compile(r"[0-9a-f]{64}")
 CRITICAL_CATEGORIES = {"leakage", "lineage", "model", "parity", "schema"}
 MARKER_EXCLUSION_ALLOWLIST = {
     "external",
@@ -424,6 +428,21 @@ def _closed_string_list(
     return parsed
 
 
+def _accepted_limits(value: Any) -> list[dict[str, str]]:
+    if not isinstance(value, list) or len(value) > 1:
+        raise ValueError("accepted_limits must be a list with at most one entry")
+    for item in value:
+        if (
+            not isinstance(item, Mapping)
+            or set(item) != {"id", "authorization"}
+            or item["id"] != IN_PROCESS_COMPLETION_LIMIT
+            or not isinstance(item["authorization"], str)
+            or not ACCEPTED_LIMIT_NONCE.fullmatch(item["authorization"])
+        ):
+            raise ValueError("accepted_limits contains an unapproved or malformed entry")
+    return [dict(item) for item in value]
+
+
 def _safe_repository_path(value: str, field: str) -> str:
     if len(value) > 240 or not SAFE_PATH.fullmatch(value) or value.startswith("-") or "\\" in value:
         raise ValueError(f"{field} contains an unsafe repository path: {value!r}")
@@ -460,8 +479,9 @@ def validate_test_policy(
     root: pathlib.Path | None = None,
 ) -> dict[str, Any]:
     """Validate the exact v1 schema and optionally bind paths to a checkout."""
-    if set(value) != POLICY_KEYS:
-        raise ValueError(f"test policy keys differ from the closed v1 schema: {sorted(set(value) ^ POLICY_KEYS)}")
+    keys = set(value) - OPTIONAL_POLICY_KEYS
+    if keys != POLICY_KEYS:
+        raise ValueError(f"test policy keys differ from the closed v1 schema: {sorted(keys ^ POLICY_KEYS)}")
     version = value["version"]
     if type(version) is not int or version != 1:
         raise ValueError("test policy version must be the JSON integer 1 (write 1 without a decimal point or exponent)")
@@ -496,11 +516,19 @@ def validate_test_policy(
         maximum=1,
         allowlist=DISABLED_PLUGIN_ALLOWLIST,
     )
+    accepted_limits = _accepted_limits(value.get("accepted_limits", []))
     coverage_sources = _repository_path_list(
         value.get("coverage_sources"),
         field="coverage_sources",
         maximum=32,
     )
+    # Tests are measured apart from the product, so no path may be both.
+    if any(
+        "." in {source, test_root} or _path_under_roots(source, [test_root]) or _path_under_roots(test_root, [source])
+        for source in coverage_sources
+        for test_root in test_roots
+    ):
+        raise ValueError("coverage_sources and test_roots overlap")
     protected_support_files = _repository_path_list(
         value.get("protected_support_files"),
         field="protected_support_files",
@@ -543,6 +571,8 @@ def validate_test_policy(
             module = root / pathlib.PurePosixPath(f"{source}.py")
             if not candidate.exists() and not module.is_file():
                 missing_sources.append(source)
+            if os.path.lexists(candidate) and os.path.lexists(module):
+                raise ValueError(f"coverage_sources names both a path and a module: {source!r}")
         if missing_sources:
             raise ValueError(f"coverage_sources path is missing: {missing_sources}")
         missing_critical = [path for path in all_critical if not (root / pathlib.PurePosixPath(path)).is_file()]
@@ -554,7 +584,7 @@ def validate_test_policy(
         if missing_support:
             raise ValueError(f"protected_support_files path is missing: {missing_support}")
 
-    return {
+    policy = {
         "version": 1,
         "test_roots": test_roots,
         "marker_exclusions": markers,
@@ -565,11 +595,15 @@ def validate_test_policy(
         "critical_tests": critical_tests,
         "unexpected_skip_policy": "fail",
     }
+    # Leave the field out when empty, so existing policies keep their digest.
+    return {**policy, "accepted_limits": accepted_limits} if accepted_limits else policy
 
 
 def validate_profile_policy(policy: Mapping[str, Any], profile: str) -> None:
     if profile not in {"baseline", "python", "node", "powershell", "critical-ml"}:
         raise ValueError("test policy profile is invalid")
+    if policy.get("accepted_limits") and profile != "python":
+        raise ValueError("only the python profile may accept a known limit")
     if profile in {"baseline", "node", "powershell"}:
         return
     if not policy.get("test_roots"):
@@ -627,7 +661,8 @@ def build_pytest_command(
     if markers:
         command.extend(("-m", markers))
     command.append(f"--junitxml={pytest_runtime_argument_path(junit_path, target_root)}")
-    for source in policy["coverage_sources"]:
+    # The evaluator also needs changed tests, but counts them separately.
+    for source in (*policy["coverage_sources"], *policy["test_roots"]):
         command.append(f"--cov={source}")
     command.extend(
         (

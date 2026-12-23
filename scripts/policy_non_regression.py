@@ -214,6 +214,8 @@ def validate_test_policy_non_regression(
         field="disabled_plugins",
         reversed_strength=True,
     )
+    if head.get("accepted_limits", []) not in ([], base.get("accepted_limits", [])):
+        raise ValueError("accepted_limits were added or changed")
     _set_non_regression(
         base["protected_support_files"],
         head["protected_support_files"],

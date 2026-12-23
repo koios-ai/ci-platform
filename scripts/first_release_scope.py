@@ -22,6 +22,7 @@ FIRST_RELEASE_BLOCKERS = (
     "github-code-quality-org-no-repositories-enforced-readback",
     "github-code-quality-billing-cessation-readback",
     "hash-locked-platform-toolchain-or-digest-pinned-image",
+    "consumer-test-policy-template-required-fields",
 )
 LATER_RELEASE_BLOCKERS = {
     "dependabot-main-and-schedules": ("dependabot-admission", "protected-main-and-scheduled-validation"),
@@ -45,8 +46,14 @@ LATER_RELEASE_BLOCKERS = {
         "first-critical-consumer-test-policy-v1-migration",
         "first-critical-consumer-python-manifest-v1-migration",
     ),
-    "node-and-powershell": ("node-corepack-manager-artifact-digests", "powershell-pester-artifact-digest"),
+    "node-and-powershell": (
+        "node-corepack-manager-artifact-digests",
+        "powershell-pester-artifact-digest",
+        "node-test-manifest-protected-base-comparison",
+    ),
 }
+# One consumer. The commitment hides which repository it is. See completion_acceptance.py.
+AUTHORIZED_COMMITMENT = "b83bd10ebe647480d9c6cfc972f29e4f695d7cdcc684df31541ce07575db2b5e"
 
 
 def validate_first_release_scope(contract: dict[str, Any]) -> None:
@@ -68,6 +75,18 @@ def validate_first_release_scope(contract: dict[str, Any]) -> None:
             "dependabot",
             "dispatch-finalization",
             "merge-queue",
+        ],
+        "accepted_limits": [
+            {
+                "id": "in-process-test-completion",
+                "meaning": "target-code-can-forge-its-own-test-pass-and-coverage",
+                "opt_in": "protected-base-test-policy",
+                "profiles": ["python"],
+                "maximum_consumers": 1,
+                "authorization": "sha256-commitment-to-repository-id-and-private-nonce",
+                "authorized_commitments": [AUTHORIZED_COMMITMENT],
+                "closes_blockers": [],
+            }
         ],
         "protected_main_validation": "retained-consumer-native-ci",
         "required_before_release": list(FIRST_RELEASE_BLOCKERS),

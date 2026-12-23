@@ -104,6 +104,7 @@ def test_closed_test_policy_accepts_generic_critical_consumer_selectors(tmp_path
     assert "-p\0no:benchmark" in serialized
     for source in policy["coverage_sources"]:
         assert f"--cov={source}" in command
+    assert [item for item in command if item.startswith("--cov=")] == ["--cov=src", "--cov=tools", "--cov=tests"]
     assert command[-1] == "tests"
     assert "--cov-branch" in command
     assert "-p\0xdist.plugin" not in serialized
@@ -422,6 +423,9 @@ def test_generic_pre_v1_policy_remains_a_named_migration_blocker(
         ({"disabled_plugins": ["cov"]}, "plugin"),
         ({"test_roots": ["../tests"]}, "path"),
         ({"coverage_sources": ["--cov=attacker"]}, "coverage"),
+        ({"coverage_sources": ["tests"]}, "overlap"),
+        ({"coverage_sources": ["tests/helpers"]}, "overlap"),
+        ({"coverage_sources": ["src", "."]}, "overlap|path"),
     ],
 )
 def test_test_policy_rejects_commands_weakening_and_unsafe_paths(
@@ -434,6 +438,16 @@ def test_test_policy_rejects_commands_weakening_and_unsafe_paths(
     candidate = critical_consumer_policy()
     candidate.update(mutation)
     with pytest.raises(ValueError, match=message):
+        module.validate_test_policy(candidate, root=tmp_path)
+
+
+def test_coverage_source_must_not_name_a_path_and_a_module(tmp_path: Path) -> None:
+    module = load_module(POLICY_SCRIPT, "test_policy_ambiguous")
+    materialize_policy_tree(tmp_path)
+    candidate = critical_consumer_policy()
+    module.validate_test_policy(candidate, root=tmp_path)
+    (tmp_path / "src.py").write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="both a path and a module"):
         module.validate_test_policy(candidate, root=tmp_path)
 
 
