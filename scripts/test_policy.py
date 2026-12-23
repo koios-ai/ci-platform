@@ -197,8 +197,12 @@ def remove_pytest_basetemp_path(path: pathlib.Path) -> None:
         if depth > PYTEST_BASETEMP_MAX_DEPTH:
             raise ValueError("pytest basetemp exceeds the cleanup depth limit")
         current_metadata = current.lstat()
-        if current.is_symlink() or _is_reparse_point(current_metadata):
-            raise ValueError(f"pytest basetemp contains a link or reparse point: {current}")
+        if current.is_symlink():
+            # pytest links the newest folder of each test. This removes the link, never its target.
+            current.unlink()
+            continue
+        if _is_reparse_point(current_metadata):
+            raise ValueError(f"pytest basetemp contains a reparse point: {current}")
         if stat.S_ISDIR(current_metadata.st_mode):
             if visited:
                 current.rmdir()
