@@ -361,6 +361,50 @@ def test_basetemp_cleanup_accepts_the_links_that_pytest_leaves(tmp_path: Path) -
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="the gate runs tests on Linux only")
+def test_a_locked_folder_left_by_the_collection_does_not_stop_the_critical_run(tmp_path: Path) -> None:
+    """Needs a user without root to fail, because root can remove a locked folder."""
+    module = load_module(POLICY_SCRIPT, "test_policy_locked_collection")
+    (tmp_path / "test_critical.py").write_text(
+        "import pathlib\nimport sys\n\n"
+        "basetemp = next(value for value in sys.argv if value.startswith('--basetemp='))\n"
+        "locked = pathlib.Path(basetemp.partition('=')[2]) / 'locked'\n"
+        "(locked / 'inside').mkdir(parents=True)\n"
+        "locked.chmod(0)\n\n\n"
+        "def test_critical():\n    assert True\n",
+        encoding="utf-8",
+    )
+    policy = {
+        "disabled_plugins": [],
+        "critical_tests": {category: ["test_critical.py"] for category in module.CRITICAL_CATEGORIES},
+    }
+    junit = tmp_path / "critical.xml"
+    try:
+        for collect_only in (True, False):
+            command = module.build_critical_command(
+                policy,
+                junit_path=junit,
+                trusted_site=TRUSTED_SITE,
+                target_root=tmp_path,
+                collect_only=collect_only,
+            )
+            finished = subprocess.run(
+                command,
+                cwd=tmp_path,
+                check=False,
+                capture_output=True,
+                timeout=60,
+                env=module.pytest_subprocess_environment(),
+            )
+            assert finished.returncode == 0, finished.stdout + finished.stderr
+    finally:
+        for purpose in ("collect", "critical"):
+            basetemp = module.pytest_basetemp_path(junit, purpose)
+            if (basetemp / "locked").exists():
+                (basetemp / "locked").chmod(0o700)
+            module.remove_pytest_basetemp_path(basetemp)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the gate runs tests on Linux only")
 def test_basetemp_cleanup_removes_what_ordinary_tests_leave(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -676,7 +720,7 @@ def test_critical_rerun_ignores_marker_exclusions_and_executes_every_file(
     assert "-p\0no:cacheprovider" in "\0".join(collect_command + run_command)
     basetemp_path = policy_module.pytest_basetemp_path(junit, "critical")
     critical_basetemp = f"--basetemp={policy_module.pytest_runtime_argument_path(basetemp_path, tmp_path)}"
-    assert critical_basetemp in collect_command
+    assert critical_basetemp not in collect_command
     assert critical_basetemp in run_command
     collection = subprocess.run(
         collect_command,

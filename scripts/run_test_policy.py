@@ -214,7 +214,7 @@ def run_policy(
                     capture_output=True,
                 )
             finally:
-                discard_pytest_basetemp(critical_junit, "critical")
+                discard_pytest_basetemp(critical_junit, "collect")
             collected_nodeids, collected_by_file = _critical_collection(
                 collection.stdout,
                 selected,

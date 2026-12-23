@@ -963,6 +963,8 @@ def test_a_move_into_a_critical_path_counts_in_full(history: str, origin: str, t
     ("path", "source", "stops"),
     [
         ("app/tool", b"#!/usr/bin/env python3\nprint(1)\n", True),
+        ("app/tool", b"#!/usr/bin/env -S uv run --script\nprint(1)\n", True),
+        ("app/tool", b"#!/usr/bin/pypy3\nprint(1)\n", True),
         ("app/tool.pyw", b"print(1)\n", True),
         ("app/tool", b"#!/bin/sh\npython -V\n", False),
         ("app/LICENSE", b"text\n", False),

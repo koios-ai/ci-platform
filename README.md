@@ -47,7 +47,8 @@ pending, stale, rate-limited or ambiguous Codex review blocks the merge, and
 nothing else can stand in for it. The label-driven workflows and consumer
 templates that used the withdrawn services are removed. Their blockers stay
 open, as described below. A later release that needs a second reviewer or a
-dispatch path must design it anew.
+dispatch path must design it anew. Such a dispatch path must be immutable and
+proven on GitHub before use.
 
 Affected-test selection is excluded as well. The Python profile depends on
 the full isolated suite instead, so only the other profiles still stop at
@@ -780,7 +781,8 @@ Patch coverage measures every changed Python file in the protected
 `coverage_sources` and `test_roots`. The tests must reach the same floor as the
 product, but count separately. Code in a test folder is held only to the test
 floor, even when the product imports it, so well-covered tests can hide untested
-product code there. Review must keep product code out of the test folders. Tests
+product code there. Review must keep product code out of the test folders. When a
+pull request adds a test folder, the gate shows a warning that says so. Tests
 do not count towards the global and path-group floors. In a test, a line that
 only raises `AssertionError`, bare or with a plain text message, is left out,
 because it normally runs only when a check fails. A test that the policy excludes
@@ -791,7 +793,7 @@ Coverage counts a statement on its first line, so a change on any later line of
 the statement counts there too. A changed Python file anywhere else, such as a
 script or a migration, stops the verification until the protected base lists its
 folder. So does a changed `.pyw` file, and a changed file whose name has no
-ending and whose first line names a `python` interpreter. Python under any other
+ending and whose first line names `python`, `pypy` or `uv` as its interpreter. Python under any other
 ending, such as `run.cgi` or `tool-1.0`, is not recognized. A file that moves
 into the sources, the tests or a critical path from elsewhere counts as new in
 full. An unchanged file that moves within one of them keeps its state: no line
@@ -892,7 +894,8 @@ The steps:
 4. Promote the canary-only attestation into a protected supported-release
    manifest before the first consumer pin, which is the platform commit that a
    ruleset requires. Each allowed full SHA must carry
-   closed digests for the files that a consumer copies from it. Keep old
+   closed digests for its merge-gate workflows and for the files that a consumer
+   copies from it. Keep old
    releases supported during the canaries in step 11, then retire them
    deliberately; never accept arbitrary historical SHAs.
 5. Require GitHub-authored actions only for the first release, and enforce

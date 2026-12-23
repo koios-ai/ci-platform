@@ -75,7 +75,7 @@ def test_public_prerelease_publication_is_authorized_without_authorizing_cutover
         "arbitrary_historical_sha_permitted": False,
         "public_prerelease_manifest": "contract/public-prerelease-v1.json",
         "public_prerelease_support": "hosted-canaries-only",
-        "required_resolution": ("protected-supported-release-manifest-with-closed-template-digests"),
+        "required_resolution": "protected-supported-release-manifest-with-closed-workflow-and-consumer-file-digests",
     }
     assert contract["x-rollout-status"]["cutover_permitted"] is False
     assert contract["x-rollout-status"]["disposition"] == "NOT READY"
