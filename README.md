@@ -35,8 +35,11 @@ consumers are excluded. Consumers keep their own CI for protected `main`
 until a later release provides that evidence.
 
 `CI / required` is the only required context. Its terminal job needs the
-security, coverage, review and findings jobs of the same run. No workflow may
-write checks or commit statuses, so nothing else can publish that context.
+security, coverage, review and findings jobs of the same run. No workflow in
+this repository may write checks or commit statuses. A workflow in a consumer
+repository can still use the same job name, so the name proves nothing by
+itself. The ruleset must therefore require the platform's workflow, not only
+the context.
 
 Codex is the only required review provider. CodeRabbit, DeepSource and Codecov
 are withdrawn, so no part of the first release may require, wait for or upload

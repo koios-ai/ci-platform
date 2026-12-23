@@ -193,9 +193,13 @@ def test_pr_head_execution_is_read_only_secret_free_and_without_oidc() -> None:
 
 def test_no_workflow_can_write_or_request_an_identity_token() -> None:
     """Catches a write token, OIDC access or a privileged trigger in any workflow."""
-    for path in sorted((ROOT / ".github").rglob("*.yml")) + sorted((ROOT / "templates").rglob("*.yml")):
+    files = sorted((ROOT / ".github").rglob("*.*ml")) + sorted((ROOT / "templates").rglob("*.*ml"))
+    assert files
+    assert {path.suffix for path in files} == {".yml"}
+    for path in files:
         document = parse_actions_yaml(path.read_text(encoding="utf-8"))
-        assert not {"pull_request_target", "workflow_run", "workflow_call"} & set(document.get("on") or {}), path.name
+        assert isinstance(document["on"], dict), path.name
+        assert not {"pull_request_target", "workflow_run", "workflow_call"} & set(document["on"]), path.name
         for job_id, job in (document.get("jobs") or {}).items():
             granted = effective_permissions(document, job)
             assert "permissions" in job or "permissions" in document, (path.name, job_id)

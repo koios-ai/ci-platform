@@ -548,6 +548,41 @@ def test_validator_accepts_exact_source_suppression_on_every_source_trigger(
     load_validator().validate_workflow(fixture)
 
 
+@pytest.mark.parametrize(
+    ("events", "permissions", "job", "name", "error"),
+    [
+        ("workflow_dispatch", {"contents": "read"}, {}, "extra.yml", None),
+        ("workflow_dispatch", {}, {"permissions": {"actions": "read"}}, "extra.yml", None),
+        ("workflow_dispatch", {"contents": "read"}, {}, "extra.yaml", "must end in .yml"),
+        ("pull_request_target", {"contents": "read"}, {}, "extra.yml", "privileged trigger"),
+        (["workflow_run"], {"contents": "read"}, {}, "extra.yml", "privileged trigger"),
+        ({"workflow_call": None}, {"contents": "read"}, {}, "extra.yml", "privileged trigger"),
+        ("workflow_dispatch", None, {}, "extra.yml", "explicitly read-only"),
+        ("workflow_dispatch", "write-all", {}, "extra.yml", "explicitly read-only"),
+        ("workflow_dispatch", {"checks": "write"}, {}, "extra.yml", "explicitly read-only"),
+        ("workflow_dispatch", {}, {"permissions": {"id-token": "write"}}, "extra.yml", "explicitly read-only"),
+        ("workflow_dispatch", {}, {"permissions": "write-all"}, "extra.yml", "explicitly read-only"),
+        ("workflow_dispatch", {}, {"permissions": None}, "extra.yml", "explicitly read-only"),
+    ],
+)
+def test_validator_accepts_only_read_only_workflows(
+    tmp_path: Path, events: object, permissions: object, job: dict[str, object], name: str, error: str | None
+) -> None:
+    """Catches a write token or a privileged trigger in any spelling and any workflow file."""
+    fixture = copy_contract_fixture(tmp_path)
+    steps = {"runs-on": "ubuntu-24.04", "steps": [{"run": "echo extra"}]}
+    workflow = {"name": "Extra", "on": events, "permissions": permissions, "jobs": {"extra": {**steps, **job}}}
+    if permissions is None:
+        del workflow["permissions"]
+    (fixture / ".github/workflows" / name).write_text(yaml.safe_dump(workflow, sort_keys=False), encoding="utf-8")
+
+    if error is None:
+        load_validator().validate_workflow(fixture)
+        return
+    with pytest.raises(ValueError, match=error):
+        load_validator().validate_workflow(fixture)
+
+
 @pytest.mark.parametrize("events", ["pull_request", ["merge_group"], ["push"]])
 def test_validator_rejects_compact_duplicate_source_trigger_syntax(
     tmp_path: Path,
