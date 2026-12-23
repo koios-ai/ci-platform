@@ -16,9 +16,8 @@ the single required check `CI / required`.
 > PR-controlled execution, closed Dependabot admission, and protected-main /
 > scheduled heavy validation, plus an organization-level same-repository
 > feature-branch Actions secret/token boundary.
-> The final blocker is a hosted-proven, exact-head provider-native PASS
-> attestation for Codex, plus a bounded supported-release
-> manifest for staged fleet upgrades.
+> Two more need hosted proof that a clean Codex review counts only for the exact
+> head, and a bounded supported-release manifest for staged fleet upgrades.
 
 ## Platform contract
 

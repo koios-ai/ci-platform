@@ -290,14 +290,12 @@ def _require_provider_recovery(blockers: object) -> None:
     expected = {
         "id": "provider-native-evidence-canaries",
         "requirement": (
-            "Codex is the only required review provider. It remains disabled until a hosted canary "
-            "proves its exact native review and App delivery shapes and complete resolved-thread "
-            "behavior, and then only an exact current native review body of PASS followed by App "
-            "delivery can pass. Synthetic PASS envelopes are forbidden. The merge gate instead reads the "
-            "live App-owned summary, which must report a completed review of the exact head without "
-            "findings. A draft, a newer run of the same gate or a summary edited by anyone else must "
-            "block. A missing, pending, stale, "
-            "rate-limited or ambiguous Codex review must block, and no other service or person can "
+            "Codex is the only required review provider. A hosted canary must prove the exact shape of its "
+            "App-owned review summary and complete resolved-thread behavior. The merge gate reads that "
+            "summary live, and it must report a completed review of the exact head without findings. "
+            "Synthetic results are forbidden. A draft, a newer run of the same gate or a summary "
+            "edited by anyone else must block. A missing, pending, stale, rate-limited "
+            "or ambiguous Codex review must block, and no other service or person can "
             "stand in for it. Before activation, retain authenticated hosted evidence that a blocked "
             "review recovers only through a fresh review of the exact head and that a review of an "
             "older head cannot transfer to the new head."
