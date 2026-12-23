@@ -475,35 +475,31 @@ def test_pr_owned_bandit_config_cannot_hide_host_security_findings(tmp_path: Pat
 @pytest.mark.parametrize(
     ("path", "source", "finding"),
     [
-        ("tests/test_app.py", "def test_app() -> None:\n    assert True\n", None),
-        ("tests/unit/test_app.py", "def test_app() -> None:\n    assert True\n", None),
-        ("tests/test_app.py", "VALUE = eval('1')\n", "B307"),
-        ("app.py", "assert True\n", "B101"),
-        ("tests_helper.py", "assert True\n", "B101"),
-        ("tests_extra/app.py", "assert True\n", "B101"),
-        ("src/tests/app.py", "assert True\n", "B101"),
+        ("app.py", "VALUE = 1\n", None),
+        ("tests/test_app.py", "assert True\n", "B101"),
+        ("tests/unit/test_app.py", "VALUE = eval('1')\n", "B307"),
+        ("src/contests/rank.py", "VALUE = eval('1')\n", "B307"),
+        ("src/venv_tools.py", "VALUE = eval('1')\n", "B307"),
         ("venv/app.py", "VALUE = eval('1')\n", "B307"),
+        ("src/.tox/app.py", "VALUE = eval('1')\n", "B307"),
+        ("src/.git/app.py", "VALUE = eval('1')\n", "B307"),
     ],
 )
-def test_security_scan_allows_only_asserts_inside_the_test_root(
-    tmp_path: Path, path: str, source: str, finding: str | None
-) -> None:
-    """Catches ordinary tests being rejected, or code escaping the scan through a test-like path."""
+def test_security_scan_covers_every_python_path(tmp_path: Path, path: str, source: str, finding: str | None) -> None:
+    """Catches code that escapes the scan because its path resembles an excluded one."""
     module = load_runner()
     target = tmp_path / "target"
-    (target / path).parent.mkdir(parents=True)
+    (target / path).parent.mkdir(parents=True, exist_ok=True)
     (target / "requirements.txt").write_text("", encoding="utf-8")
     (target / path).write_text(source, encoding="utf-8")
-    scans = [
+    (scan,) = [
         command for command in module.plan("python", target, lane="security", platform_root=ROOT) if "bandit" in command
     ]
 
-    results = [
-        module.subprocess.run(command, cwd=target, check=False, capture_output=True, text=True) for command in scans
-    ]
+    result = module.subprocess.run(scan, cwd=target, check=False, capture_output=True, text=True)
 
-    assert any(result.returncode for result in results) is (finding is not None)
-    assert finding is None or finding in "".join(result.stdout for result in results)
+    assert bool(result.returncode) is (finding is not None)
+    assert finding is None or finding in result.stdout
 
 
 @pytest.mark.parametrize("profile", ["baseline", "python", "node", "powershell", "critical-ml"])

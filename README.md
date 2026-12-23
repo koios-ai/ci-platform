@@ -721,8 +721,8 @@ context is an allowlist of its Dockerfile, Linux wheel lock, three
 runtime configs, and five runtime scripts; unrelated checkout bytes never
 enter the Docker daemon context.
 
-Bandit scans the root `tests/` directory separately and permits only `assert`
-there. All other rules apply to tests, and every rule applies to other paths.
+Bandit applies every rule to every Python file outside the Git directory. This
+includes tests, so a plain `assert` in a test stops the gate.
 
 The validator compares all managed consumer controllers and the provider evaluator
 against the templates shipped by the exact platform commit. It rejects mutable
