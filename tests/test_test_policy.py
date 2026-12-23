@@ -326,6 +326,37 @@ def test_pytest_basetemp_is_trusted_collision_resistant_and_rejects_escapes(
     first.rmdir()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="creating a link needs a privilege on Windows")
+def test_basetemp_cleanup_accepts_the_links_that_pytest_leaves(tmp_path: Path) -> None:
+    """Catches a gate that blocks every repository whose tests use tmp_path."""
+    module = load_module(POLICY_SCRIPT, "test_policy_basetemp_links")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "kept.txt").write_text("kept", encoding="utf-8")
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "test_sample.py").write_text(
+        "import pathlib\n\n\ndef test_link(tmp_path: pathlib.Path) -> None:\n"
+        f"    (tmp_path / 'folder').symlink_to({str(outside)!r}, target_is_directory=True)\n"
+        f"    (tmp_path / 'file').symlink_to({str(outside / 'kept.txt')!r})\n"
+        "    (tmp_path / 'dead').symlink_to('missing')\n",
+        encoding="utf-8",
+    )
+    basetemp = module.pytest_basetemp_path(tmp_path / "links.xml", "full")
+    try:
+        subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", f"--basetemp={basetemp}", str(target)],
+            check=True,
+            capture_output=True,
+            timeout=60,
+        )
+        assert any(path.is_symlink() for path in basetemp.iterdir())
+    finally:
+        module.remove_pytest_basetemp_path(basetemp)
+    assert not basetemp.exists()
+    assert (outside / "kept.txt").read_text(encoding="utf-8") == "kept"
+
+
 def test_isolated_pytest_config_is_bounded_collision_safe_and_rejects_reparse_points(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
