@@ -577,8 +577,18 @@ Bandit scans every `.py` and `.pyw` file outside the Git directory, tests
 included. One rule has an exception: a plain `assert` is allowed inside the test
 folders that the protected base names in `test_roots`. A folder that a pull
 request adds there counts only after the merge, and the policy comparison shows
-a warning that names it. Every other rule applies to tests as well. An inline `# nosec` comment still silences a finding, Bandit skips a file
-that it cannot parse, and Python under any other name is not scanned.
+a warning that names it. Every other rule applies to tests as well. Bandit skips
+a file that it cannot parse, and Python under any other name is not scanned.
+
+An inline comment can still silence a finding, but only in the form
+`# nosec B603 # fixed command, no input`: existing rule numbers, separated by a
+comma and a space, then a second `#` and a reason of at least two words. Any
+other `# nosec` comment fails the security lane, because Bandit reads a bare or
+misspelled one as "ignore every rule here". The lane shows a warning at each new
+exception, and at an existing one when its comment, its statement or its file
+name changes. It compares with the protected base. The reason is there for the
+reviewer: no check can tell whether it is true, and the warning does not block.
+A change elsewhere that makes an excepted call unsafe is not reported.
 
 The gate checks a pull request only after its branch was pushed. It cannot
 retract a secret already exposed by a malicious same-repository `push` workflow

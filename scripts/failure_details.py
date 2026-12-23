@@ -50,7 +50,7 @@ def _read_result(path: pathlib.Path) -> ET.Element | None:
         raw = stream.read(MAX_RESULT_BYTES + 1)
     if len(raw) > MAX_RESULT_BYTES:
         raise ValueError("result file is too large")
-    return ET.fromstring(raw, parser=ET.XMLParser(target=_NoDoctype()))  # nosec B314
+    return ET.fromstring(raw, parser=ET.XMLParser(target=_NoDoctype()))  # nosec B314 # bounded file, document types refused
 
 
 def _tracked_python(target: pathlib.Path) -> list[str]:
