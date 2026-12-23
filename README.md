@@ -395,6 +395,12 @@ execution disabled. Both require nodev and nosuid. The supervisor checks
 the actual mount types, flags, byte limits and inode limits before running
 containers. A missing limit or mount failure stops the job.
 
+The clean-up of pytest's temporary folder never follows a link, even if a process
+that a test left running swaps a folder for one. It can only promise that on Linux.
+Leftovers it cannot remove, such as locked folders, do not change a finished run,
+but the next run refuses to start in that folder. Outside the container, run only
+tests you trust: they have your own access to your files.
+
 After a successful exit, the host copies only the expected regular files
 into a new directory outside the mounts. The existing 10,000,000-byte file
 and 25,000,000-byte bundle limits include the serialized attestation.
