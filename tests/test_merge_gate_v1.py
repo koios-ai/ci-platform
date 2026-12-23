@@ -6,58 +6,16 @@ import json
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable
 from functools import cache
 from pathlib import Path
 from types import ModuleType
 
-import jsonschema
 import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 VALIDATOR = ROOT / "scripts" / "validate_ci_platform_v1.py"
-REPOSITORY = "koios-ai/example"
-SOURCE_SHA = "a" * 40
-CONFIG_DIGEST = "9" * 64
 OBSERVED_AT = "2026-07-27T12:00:00Z"
-ATTESTATION_ALGORITHM = "rsa-pkcs1v15-sha256"
-ATTESTATION_ISSUER = "koios-ci-platform-v1"
-ATTESTATION_KEY_ID = "koios-ci-deepsource-canary-2026-07"
-ATTESTATION_PUBLIC_KEY_SHA256 = "05a24f80bce15e0b4b68269ac01548c6c448c0230076f08d6b40b19423ae4af4"
-ATTESTATION_SIGNATURE = (
-    "NHx2DIRgdHdqw5fLxN3nGv16Sh+wdWpgkx2OjKIv69nicXodxmZWPh6bH0snIGskSO/8OKyjFzDEjp6bptG/ECqGovw6s4SuJHgS"
-    "7DLiEoUu03MczzkrJEsLMWfoaCA+dLfAHqBUcTUs3dLYWnYhGpHS01GfnHWbyTiOBoPOiPjWqQmw/VlgAgBja2ECHsDYAQESJR0E"
-    "BiUqaTK5ubZeg/Jwd56a6PcGmBOze7q28+CT5ctNh2Ehk+4RlTa/erfclE7bsZh7ha+4aWn0gAJpUVQ3PkSQXRax38mhhCVUlfiJ"
-    "PoPbEYn+4LCrOhABNJSHLPMe3+Kg7p5wNjXPYz+PcA=="
-)
-DEEPSOURCE_APP = {"id": 16372, "slug": "deepsource-io"}
-DEEPSOURCE_EXPECTED_CHECKS = [
-    "DeepSource analysis",
-    "DeepSource: Secrets",
-    "DeepSource: requirements.txt",
-    "DeepSource: requirements-core-next.txt",
-    "DeepSource: requirements-compat-ag.txt",
-    "DeepSource: requirements-maintenance.txt",
-]
-DEEPSOURCE_DISABLED_CHECKS = ["DeepSource: AI Review", "DeepSource: Test coverage"]
-DEEPSOURCE_STATIC_RULE_IDS = ["call-arg", "attr-defined", "assignment", "operator", "unreachable"]
-DEEPSOURCE_SCA_CAPABILITIES = ["reachability", "dynamic-risk", "epss", "cvss", "license-compliance"]
-DEEPSOURCE_SIGNAL_CHECKS = {
-    "python-static-quality": ["DeepSource analysis"],
-    "ruff-transformer": ["DeepSource analysis"],
-    "sca": [
-        "DeepSource: requirements.txt",
-        "DeepSource: requirements-core-next.txt",
-        "DeepSource: requirements-compat-ag.txt",
-        "DeepSource: requirements-maintenance.txt",
-    ],
-    "secrets": ["DeepSource: Secrets"],
-    "docker-compose-config": ["DeepSource analysis"],
-    "adapter-integrity": DEEPSOURCE_EXPECTED_CHECKS,
-    "ai-review-readback": ["DeepSource: AI Review"],
-    "coverage": ["DeepSource: Test coverage"],
-}
 PROFILE_WORKFLOWS = {
     "baseline": "merge-gate-v1.yml",
     "python": "merge-gate-python-v1.yml",
@@ -87,14 +45,6 @@ def load_validator() -> ModuleType:
     return module
 
 
-def validate_deepsource_fixture(fixture: Path) -> None:
-    module = load_validator()
-    module.validate_deepsource_parity(
-        fixture,
-        as_of=module.dt.datetime(2026, 7, 27, 13, tzinfo=module.dt.UTC),
-    )
-
-
 def run_validator(
     root: Path,
     *,
@@ -121,9 +71,9 @@ def run_validator(
             raise ValueError("--as-of must include a timezone")
         validator.validate_workflow(root)
         validator.validate_profile_contract(root, as_of=effective_as_of)
+        validator.validate_first_release_scope(json.loads((root / "contract/v1.json").read_text(encoding="utf-8")))
         validator.validate_common_security(root)
         validator.validate_quality_map(root)
-        validator.validate_deepsource_parity(root, as_of=effective_as_of)
         validator.validate_publication_boundary(root)
     except (OSError, ValueError, json.JSONDecodeError, yaml.YAMLError) as error:
         return subprocess.CompletedProcess(command, 1, "", f"{error}\n")
@@ -144,8 +94,6 @@ def copy_contract_fixture(tmp_path: Path) -> Path:
         ".github/workflows/merge-gate-powershell-v1.yml",
         ".github/workflows/merge-gate-critical-ml-v1.yml",
         ".github/workflows/continuous-validation.yml",
-        ".github/workflows/required.yml",
-        ".github/workflows/reusable-final.yml",
         "requirements-dev.txt",
         "requirements-dev-linux.lock",
         "contract/v1.json",
@@ -153,14 +101,12 @@ def copy_contract_fixture(tmp_path: Path) -> Path:
         "contract/mypy-v1.ini",
         "contract/ruff-v1.toml",
         "contract/deterministic-quality-v1.json",
-        "contract/deepsource-parity-v1.schema.json",
         "contract/secret-scan-v1.json",
         "scripts/run_quality_canaries.py",
         "scripts/merge_gate_policy.py",
         "scripts/profile_runner.py",
         "scripts/generate_merge_gate_profiles.py",
         "scripts/secret_scan.py",
-        "templates/consumer/.github/ci-platform-deepsource-parity.json",
     ):
         source = ROOT / relative
         target = fixture / relative
@@ -177,12 +123,26 @@ def copy_contract_fixture(tmp_path: Path) -> Path:
     return fixture
 
 
-def test_v1_contract_validator_rejects_the_explicitly_blocked_parity_template(tmp_path: Path) -> None:
-    """Catches treating an unverified consumer template as DeepSource disposition proof."""
-    result = run_validator(copy_contract_fixture(tmp_path))
+def test_validator_accepts_the_shipped_contract(tmp_path: Path) -> None:
+    result = run_validator(copy_contract_fixture(tmp_path), process_boundary=True)
 
-    assert result.returncode != 0
-    assert "disposition is blocked" in result.stderr
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("change", ["second exception", "missing section"])
+def test_validator_accepts_only_the_known_contract_sections(tmp_path: Path, change: str) -> None:
+    """Catches a wider copy of an exception that no other check would read."""
+    fixture = copy_contract_fixture(tmp_path)
+    path = fixture / "contract/v1.json"
+    contract = json.loads(path.read_text(encoding="utf-8"))
+    if change == "second exception":
+        contract["x-pilot-ruleset-exception-2"] = {**contract["x-pilot-ruleset-exception"], "maximum_rulesets": 9}
+    else:
+        del contract["x-rollout-guards"]
+    path.write_text(json.dumps(contract), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="missing or unknown sections"):
+        load_validator().validate_profile_contract(fixture)
 
 
 def test_v1_contract_validator_rejects_an_unowned_quality_class(tmp_path: Path) -> None:
@@ -246,7 +206,7 @@ def test_platform_validator_cli_has_success_and_diagnostic_failure_boundaries(tm
         check=False,
     )
     assert help_result.returncode == 0
-    assert "--structural-only" in help_result.stdout
+    assert "--root" in help_result.stdout
 
     failure_result = run_validator(tmp_path / "missing", process_boundary=True)
     assert failure_result.returncode != 0
@@ -271,216 +231,6 @@ def test_deterministic_quality_map_permanently_excludes_github_code_quality() ->
     }
 
 
-def complete_parity_fixture() -> dict[str, object]:
-    """A hand-audited synthetic consumer that has every required hosted proof."""
-    signals: list[dict[str, object]] = [
-        {
-            "id": "python-static-quality",
-            "parity_status": "proven",
-            "gaps": [],
-            "central_owner": "strict-mypy",
-            "command": "mypy --strict --warn-unreachable",
-            "pinned_tool_version": "mypy==1.19.1",
-            "pinned_config_digest": "b" * 64,
-            "scope": "src/**/*.py",
-            "positive_canary": "tests/canaries/python-static/pass.py",
-            "negative_canary": "tests/canaries/python-static/fail.py",
-            "hosted_inventory": "artifacts/python-rules.json",
-            "rule_ids": DEEPSOURCE_STATIC_RULE_IDS,
-            "severity_threshold": "warning",
-            "quality_threshold": "zero-findings",
-        },
-        {
-            "id": "ruff-transformer",
-            "parity_status": "proven",
-            "gaps": [],
-            "central_owner": "ruff",
-            "command": "ruff check .",
-            "pinned_tool_version": "ruff==0.14.14",
-            "pinned_config_digest": "c" * 64,
-            "scope": "src/**/*.py",
-            "positive_canary": "tests/canaries/ruff/pass.py",
-            "negative_canary": "tests/canaries/ruff/fail.py",
-            "hosted_inventory": "artifacts/ruff-rules.json",
-            "transformer_version": "1",
-            "ruff_version": "0.14.14",
-            "config_digest": "c" * 64,
-        },
-        {
-            "id": "sca",
-            "parity_status": "proven",
-            "gaps": [],
-            "central_owner": "osv-scanner",
-            "command": "osv-scanner --lockfile requirements-dev.txt",
-            "pinned_tool_version": "osv-scanner==2.0.3",
-            "pinned_config_digest": "d" * 64,
-            "scope": "all dependency manifests",
-            "positive_canary": "tests/canaries/sca/pass.lock",
-            "negative_canary": "tests/canaries/sca/vulnerable.lock",
-            "hosted_inventory": "artifacts/sca-inventory.json",
-            "canonical_constraints": "constraints.txt",
-            "optional_conda_surfaces": [
-                {"path": "environment.yml", "present": False},
-                {"path": "environment.yaml", "present": False},
-                {"path": "conda-lock.yml", "present": False},
-            ],
-            "manifests": [
-                {
-                    "path": "requirements.txt",
-                    "profiles": ["python", "critical-ml"],
-                    "resolved_graph": "artifacts/requirements.graph.json",
-                    "sbom": "artifacts/requirements.cdx.json",
-                },
-                {
-                    "path": "constraints.txt",
-                    "profiles": ["python", "critical-ml"],
-                    "resolved_graph": "artifacts/constraints.graph.json",
-                    "sbom": "artifacts/constraints.cdx.json",
-                },
-                {
-                    "path": "requirements-core-next.txt",
-                    "profiles": ["python", "critical-ml"],
-                    "resolved_graph": "artifacts/requirements-core-next.graph.json",
-                    "sbom": "artifacts/requirements-core-next.cdx.json",
-                },
-                {
-                    "path": "requirements-compat-ag.txt",
-                    "profiles": ["critical-ml"],
-                    "resolved_graph": "artifacts/requirements-compat-ag.graph.json",
-                    "sbom": "artifacts/requirements-compat-ag.cdx.json",
-                },
-                {
-                    "path": "requirements-maintenance.txt",
-                    "profiles": ["baseline", "python", "critical-ml"],
-                    "resolved_graph": "artifacts/requirements-maintenance.graph.json",
-                    "sbom": "artifacts/requirements-maintenance.cdx.json",
-                },
-                {
-                    "path": "package-lock.json",
-                    "profiles": ["node"],
-                    "resolved_graph": "artifacts/package-lock.graph.json",
-                    "sbom": "artifacts/package-lock.cdx.json",
-                },
-                {
-                    "path": "powershell.lock.json",
-                    "profiles": ["powershell"],
-                    "resolved_graph": "artifacts/powershell.graph.json",
-                    "sbom": "artifacts/powershell.cdx.json",
-                },
-            ],
-        },
-        {
-            "id": "secrets",
-            "parity_status": "proven",
-            "gaps": [],
-            "central_owner": "gitleaks",
-            "command": "gitleaks detect --redact",
-            "pinned_tool_version": "gitleaks==8.24.2",
-            "pinned_config_digest": "e" * 64,
-            "scope": "git history and working tree",
-            "positive_canary": "tests/canaries/secrets/pass.txt",
-            "negative_canary": "tests/canaries/secrets/composed-at-runtime",
-            "hosted_inventory": "artifacts/secrets-scope.json",
-            "scan_scope": ["history", "working-tree"],
-            "provider_trigger_gaps": ["documentation", "configuration"],
-        },
-        {
-            "id": "docker-compose-config",
-            "parity_status": "proven",
-            "gaps": [],
-            "central_owner": "trivy",
-            "command": "trivy config --exit-code 1 .",
-            "pinned_tool_version": "trivy==0.59.1",
-            "pinned_config_digest": "f" * 64,
-            "scope": "Dockerfile, Compose, and deployment config",
-            "positive_canary": "tests/canaries/config/pass.yml",
-            "negative_canary": "tests/canaries/config/insecure.yml",
-            "hosted_inventory": "artifacts/config-scope.json",
-            "config_scope": ["Dockerfile", "compose.yml", "k8s/**/*.yml"],
-        },
-        {
-            "id": "adapter-integrity",
-            "parity_status": "proven",
-            "gaps": [],
-            "central_owner": "platform-adapter-integrity",
-            "command": "koios-ci deepsource-adapter-canary --closed-inventory",
-            "pinned_tool_version": "koios-ci==1.0.0",
-            "pinned_config_digest": "3" * 64,
-            "scope": "DeepSource App and status adapter mapping",
-            "positive_canary": "tests/canaries/adapter/complete.json",
-            "negative_canary": "tests/canaries/adapter/missing-check.json",
-            "hosted_inventory": "artifacts/adapter-inventory.json",
-            "adapter_contract_digest": "4" * 64,
-            "hosted_app": {"id": 16372, "slug": "deepsource-io"},
-        },
-        {
-            "id": "ai-review-readback",
-            "parity_status": "proven",
-            "gaps": [],
-            "central_owner": "provider-readback",
-            "command": "koios-ci status --json",
-            "pinned_tool_version": "koios-ci==1.0.0",
-            "pinned_config_digest": "1" * 64,
-            "scope": "provider application configuration",
-            "positive_canary": "tests/canaries/ai-review/enabled.json",
-            "negative_canary": "tests/canaries/ai-review/disabled.json",
-            "hosted_inventory": "artifacts/ai-review-readback.json",
-            "enabled_readback": False,
-            "disabled_readback": True,
-        },
-        {
-            "id": "coverage",
-            "parity_status": "proven",
-            "gaps": [],
-            "central_owner": "coverage-policy",
-            "command": "python scripts/evaluate_coverage.py",
-            "pinned_tool_version": "coverage==7.6.9",
-            "pinned_config_digest": "2" * 64,
-            "scope": "repository executable Python",
-            "positive_canary": "tests/canaries/coverage/at-floor.xml",
-            "negative_canary": "tests/canaries/coverage/below-floor.xml",
-            "hosted_inventory": "artifacts/coverage-readback.json",
-            "applicable": False,
-            "not_applicable_reason": "hosted provider coverage was disabled",
-        },
-    ]
-    for signal in signals:
-        signal["outcome"] = "retain-unique-defense-in-depth"
-    next(signal for signal in signals if signal["id"] == "ai-review-readback")["outcome"] = "disable-usage-based-ai"
-    next(signal for signal in signals if signal["id"] == "coverage")["outcome"] = "replace-proven-duplicate"
-    return {
-        "schema_version": 2,
-        "template_status": "complete",
-        "repository": REPOSITORY,
-        "source_config_sha": SOURCE_SHA,
-        "source_config_digest": CONFIG_DIGEST,
-        "hosted_inventory_artifact": "artifacts/hosted-inventory.json",
-        "hosted_inventory_observed_at": OBSERVED_AT,
-        "profiles": ["baseline", "python", "node", "powershell", "critical-ml"],
-        "signals": signals,
-        "disposition_preconditions": {
-            "all_signals_proven": True,
-            "live_ruleset_safe": None,
-            "app_subscription_readbacks": None,
-        },
-    }
-
-
-def receipt(root: Path, relative: str, content: object) -> dict[str, object]:
-    path = root / relative
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = (json.dumps(content, sort_keys=True) + "\n").encode()
-    path.write_bytes(payload)
-    return {"path": relative, "sha256": hashlib.sha256(payload).hexdigest(), "bytes": len(payload)}
-
-
-def byte_receipt(root: Path, relative: str, payload: bytes) -> dict[str, object]:
-    path = root / relative
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(payload)
-    return {"path": relative, "sha256": hashlib.sha256(payload).hexdigest(), "bytes": len(payload)}
-
-
 def canonical_json_bytes(value: object) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
 
@@ -497,987 +247,6 @@ def hosted_state_receipt(surface: str, state: dict[str, object]) -> dict[str, ob
     }
     payload["sha256"] = hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
     return payload
-
-
-def materialize_complete_parity(fixture: Path) -> dict[str, object]:
-    parity = complete_parity_fixture()
-    evidence = fixture / "evidence"
-    evidence.mkdir()
-    schema = json.loads((fixture / "contract/deepsource-parity-v1.schema.json").read_text(encoding="utf-8"))
-    expectations = schema["x-koios-ci-canary-expectations-v1"]["signals"]
-    parity["evidence_root"] = "evidence"
-    reviewer = {"login": "hosted-auditor", "id": 42, "type": "User"}
-    source = {"repository": REPOSITORY, "sha": SOURCE_SHA}
-    authentication = {"authenticated": True, "method": "provider-api"}
-    provider = {"name": "DeepSource", "app": DEEPSOURCE_APP}
-    preconditions = parity["disposition_preconditions"]
-    assert isinstance(preconditions, dict)
-    preconditions["live_ruleset_safe"] = receipt(
-        evidence,
-        "readbacks/live-ruleset.json",
-        {
-            "schema": "koios-ci/deepsource-live-ruleset-readback-v1",
-            "source": source,
-            "captured_at": OBSERVED_AT,
-            "authentication": authentication,
-            "reviewer": reviewer,
-            "provider": provider,
-            "state": {
-                "transition_safe": True,
-                "required_context": "Security / required",
-                "deepsource_required": True,
-            },
-        },
-    )
-    preconditions["app_subscription_readbacks"] = receipt(
-        evidence,
-        "readbacks/app-subscription.json",
-        {
-            "schema": "koios-ci/deepsource-app-subscription-readback-v1",
-            "source": source,
-            "captured_at": OBSERVED_AT,
-            "authentication": authentication,
-            "reviewer": reviewer,
-            "provider": provider,
-            "state": {
-                "app_state": "retained",
-                "subscription_state": "team-fixed-active",
-                "usage_based_ai_enabled": False,
-            },
-        },
-    )
-    parity["source_config_receipt"] = receipt(
-        evidence,
-        "source-config.json",
-        {
-            "schema": "koios-ci/deepsource-source-config-v1",
-            "source": source,
-            "config_digest": CONFIG_DIGEST,
-            "analyzers": [
-                {"name": "python", "enabled": True},
-                {"name": "secrets", "enabled": True},
-                {"name": "test-coverage", "enabled": False},
-            ],
-            "captured_at": OBSERVED_AT,
-            "reviewer": reviewer,
-        },
-    )
-    signal_ids = [str(item["id"]) for item in parity["signals"]]
-    parity["hosted_inventory_artifact"] = receipt(
-        evidence,
-        "hosted-inventory.json",
-        {
-            "schema": "koios-ci/deepsource-hosted-inventory-v1",
-            "repository": REPOSITORY,
-            "source_sha": SOURCE_SHA,
-            "signal_ids": signal_ids,
-            "provider_app": DEEPSOURCE_APP,
-            "expected_checks": [
-                {"name": name, "state": "success", "app": DEEPSOURCE_APP} for name in DEEPSOURCE_EXPECTED_CHECKS
-            ],
-            "disabled_checks": [
-                {"name": name, "state": "disabled", "app": DEEPSOURCE_APP} for name in DEEPSOURCE_DISABLED_CHECKS
-            ],
-            "observed_at": OBSERVED_AT,
-            "reviewer": reviewer,
-            "source": source,
-        },
-    )
-    signals = parity["signals"]
-    assert isinstance(signals, list)
-    attested_canaries: list[dict[str, object]] = []
-    attested_item_canaries: list[dict[str, object]] = []
-    for index, signal in enumerate(signals):
-        assert isinstance(signal, dict)
-        signal_id = str(signal["id"])
-        provider_item_ids: list[str] | None = None
-        if signal_id == "python-static-quality":
-            provider_item_ids = DEEPSOURCE_STATIC_RULE_IDS
-        elif signal_id == "sca":
-            provider_item_ids = DEEPSOURCE_SCA_CAPABILITIES
-        inventory_payload: dict[str, object] = {
-            "schema": "koios-ci/deepsource-signal-inventory-v1",
-            "repository": REPOSITORY,
-            "source_sha": SOURCE_SHA,
-            "signal_id": signal_id,
-            "provider_signal_id": f"deepsource/{signal_id}",
-            "provider_app": DEEPSOURCE_APP,
-            "provider_check_names": DEEPSOURCE_SIGNAL_CHECKS[signal_id],
-            "observed_at": OBSERVED_AT,
-            "reviewer": reviewer,
-            "source": source,
-        }
-        if provider_item_ids is not None:
-            inventory_payload["provider_item_ids"] = provider_item_ids
-        signal["hosted_inventory"] = receipt(
-            evidence,
-            f"signals/{index}/inventory.json",
-            inventory_payload,
-        )
-        for kind in ("positive", "negative"):
-            expectation = expectations[signal_id][kind]
-            exit_code = expectation["exit"]
-            fixture_payload = f"{signal_id}:{kind}\n".encode()
-            fixture_relative = f"fixtures/{index}/{kind}.txt"
-            fixture_path = evidence / fixture_relative
-            fixture_path.parent.mkdir(parents=True, exist_ok=True)
-            fixture_path.write_bytes(fixture_payload)
-            fixture_receipt = {
-                "path": fixture_relative,
-                "sha256": hashlib.sha256(fixture_payload).hexdigest(),
-                "bytes": len(fixture_payload),
-            }
-            canary_payload = {
-                "schema": "koios-ci/deepsource-canary-result-v1",
-                "signal_id": signal_id,
-                "canary_kind": kind,
-                "owner": {
-                    "tool": signal["central_owner"],
-                    "version": signal["pinned_tool_version"],
-                    "config_digest": signal["pinned_config_digest"],
-                },
-                "expected_exit": exit_code,
-                "actual_exit": exit_code,
-                "fixture": fixture_receipt,
-                "executed_at": OBSERVED_AT,
-                "stdout": byte_receipt(
-                    evidence,
-                    f"captures/{index}/{kind}.stdout",
-                    f"{signal_id}:{kind}:stdout".encode(),
-                ),
-                "stderr": byte_receipt(
-                    evidence,
-                    f"captures/{index}/{kind}.stderr",
-                    f"{signal_id}:{kind}:diagnostic".encode(),
-                ),
-                "reviewer": reviewer,
-                "source": source,
-            }
-            signal[f"{kind}_canary"] = receipt(
-                evidence,
-                f"signals/{index}/{kind}.json",
-                canary_payload,
-            )
-            attested_canaries.append(
-                {
-                    key: canary_payload[key]
-                    for key in (
-                        "signal_id",
-                        "canary_kind",
-                        "owner",
-                        "expected_exit",
-                        "actual_exit",
-                        "fixture",
-                        "executed_at",
-                        "stdout",
-                        "stderr",
-                    )
-                }
-                | {
-                    "command": signal["command"],
-                    "scope": signal["scope"],
-                }
-            )
-        item_ids: list[str] = []
-        mapping_field = ""
-        if signal_id == "python-static-quality":
-            item_ids = DEEPSOURCE_STATIC_RULE_IDS
-            mapping_field = "rule_mappings"
-        elif signal_id == "sca":
-            item_ids = DEEPSOURCE_SCA_CAPABILITIES
-            mapping_field = "capability_mappings"
-        if mapping_field:
-            mappings: list[dict[str, object]] = []
-            for item_index, item_id in enumerate(item_ids):
-                fixture_receipt = byte_receipt(
-                    evidence,
-                    f"signals/{index}/items/{item_index}.fixture",
-                    f"{signal_id}:{item_id}:fixture\n".encode(),
-                )
-                stdout_receipt = byte_receipt(
-                    evidence,
-                    f"signals/{index}/items/{item_index}.stdout",
-                    f"{signal_id}:{item_id}:stdout".encode(),
-                )
-                diagnostic = f"{signal_id}:{item_id}:negative".encode()
-                stderr_receipt = byte_receipt(
-                    evidence,
-                    f"signals/{index}/items/{item_index}.stderr",
-                    diagnostic,
-                )
-                item_canary = {
-                    "schema": "koios-ci/deepsource-disposition-negative-canary-v1",
-                    "repository": REPOSITORY,
-                    "source_sha": SOURCE_SHA,
-                    "signal_id": signal_id,
-                    "provider_item_id": item_id,
-                    "owner": {
-                        "tool": signal["central_owner"],
-                        "version": signal["pinned_tool_version"],
-                        "config_digest": signal["pinned_config_digest"],
-                    },
-                    "command": signal["command"],
-                    "fixture": fixture_receipt,
-                    "stdout": stdout_receipt,
-                    "stderr": stderr_receipt,
-                    "diagnostic_stream": "stderr",
-                    "diagnostic_sha256": hashlib.sha256(diagnostic).hexdigest(),
-                    "expected_exit": 1,
-                    "actual_exit": 1,
-                    "executed_at": OBSERVED_AT,
-                    "attested_parent_negative_canary_sha256": signal["negative_canary"]["sha256"],
-                    "reviewer": reviewer,
-                    "source": source,
-                }
-                mappings.append(
-                    {
-                        "provider_item_id": item_id,
-                        "central_owner": signal["central_owner"],
-                        "negative_canary": receipt(
-                            evidence,
-                            f"signals/{index}/items/{item_index}.json",
-                            item_canary,
-                        ),
-                    }
-                )
-                attested_item_canaries.append(item_canary)
-            signal[mapping_field] = mappings
-        if signal["id"] == "sca":
-            for manifest_index, manifest in enumerate(signal["manifests"]):
-                assert isinstance(manifest, dict)
-                package = {
-                    "name": f"dependency-{manifest_index}",
-                    "version": "1.2.3",
-                    "purl": f"pkg:generic/dependency-{manifest_index}@1.2.3",
-                }
-                manifest["resolved_graph"] = receipt(
-                    evidence,
-                    f"sca/{manifest_index}.graph.json",
-                    {
-                        "schema": "koios-ci/resolved-dependency-graph-v1",
-                        "manifest": manifest["path"],
-                        "profiles": manifest["profiles"],
-                        "source": source,
-                        "packages": [package],
-                    },
-                )
-                manifest["sbom"] = receipt(
-                    evidence,
-                    f"sca/{manifest_index}.sbom.json",
-                    {
-                        "bomFormat": "CycloneDX",
-                        "specVersion": "1.5",
-                        "version": 1,
-                        "metadata": {
-                            "component": {"name": REPOSITORY, "type": "application"},
-                            "properties": [
-                                {"name": "koios:manifest", "value": manifest["path"]},
-                                {"name": "koios:profiles", "value": ",".join(manifest["profiles"])},
-                            ],
-                        },
-                        "components": [{"type": "library", **package}],
-                    },
-                )
-        if signal["id"] == "ai-review-readback":
-            for readback_type in ("app", "subscription", "target"):
-                signal[f"{readback_type}_readback"] = receipt(
-                    evidence,
-                    f"ai/{readback_type}.json",
-                    {
-                        "schema": f"koios-ci/deepsource-{readback_type}-readback-v1",
-                        "repository": REPOSITORY,
-                        "signal_id": "ai-review-readback",
-                        "observed_at": OBSERVED_AT,
-                        "state": {"enabled": False},
-                        "reviewer": reviewer,
-                        "source": source,
-                    },
-                )
-    attested_item_canaries.sort(key=lambda item: (str(item["signal_id"]), str(item["provider_item_id"])))
-    attestation_payload = {
-        "schema": "koios-ci/deepsource-canary-execution-v1",
-        "issuer": ATTESTATION_ISSUER,
-        "key_id": ATTESTATION_KEY_ID,
-        "repository": REPOSITORY,
-        "source_sha": SOURCE_SHA,
-        "source_config_digest": CONFIG_DIGEST,
-        "issued_at": OBSERVED_AT,
-        "canaries": attested_canaries,
-        "item_canaries": attested_item_canaries,
-    }
-    payload_receipt = byte_receipt(
-        evidence,
-        "attestation/canary-execution.json",
-        canonical_json_bytes(attestation_payload),
-    )
-    parity["canary_execution_attestation"] = byte_receipt(
-        evidence,
-        "attestation/envelope.json",
-        canonical_json_bytes(
-            {
-                "schema": "koios-ci/deepsource-canary-attestation-v1",
-                "algorithm": ATTESTATION_ALGORITHM,
-                "key_id": ATTESTATION_KEY_ID,
-                "public_key_sha256": ATTESTATION_PUBLIC_KEY_SHA256,
-                "payload": payload_receipt,
-                "signature": ATTESTATION_SIGNATURE,
-            }
-        ),
-    )
-    return parity
-
-
-def rewrite_attested_item_canaries(
-    fixture: Path,
-    parity: dict[str, object],
-    mutation: Callable[[list[dict[str, object]]], None],
-) -> None:
-    """Rewrite only the signed payload receipt while retaining the original signature."""
-    evidence = fixture / "evidence"
-    envelope_descriptor = parity["canary_execution_attestation"]
-    assert isinstance(envelope_descriptor, dict)
-    envelope_relative = str(envelope_descriptor["path"])
-    envelope_path = evidence / envelope_relative
-    envelope = json.loads(envelope_path.read_text(encoding="utf-8"))
-    payload_descriptor = envelope["payload"]
-    assert isinstance(payload_descriptor, dict)
-    payload_relative = str(payload_descriptor["path"])
-    payload_path = evidence / payload_relative
-    payload = json.loads(payload_path.read_text(encoding="utf-8"))
-    item_canaries = payload["item_canaries"]
-    assert isinstance(item_canaries, list)
-    mutation(item_canaries)
-    envelope["payload"] = byte_receipt(
-        evidence,
-        payload_relative,
-        canonical_json_bytes(payload),
-    )
-    parity["canary_execution_attestation"] = byte_receipt(
-        evidence,
-        envelope_relative,
-        canonical_json_bytes(envelope),
-    )
-
-
-def test_v1_contract_validator_accepts_complete_synthetic_deepsource_parity(tmp_path: Path) -> None:
-    """Catches an over-strict validator that cannot accept complete auditable replacement proof."""
-    fixture = copy_contract_fixture(tmp_path)
-    path = fixture / "templates/consumer/.github/ci-platform-deepsource-parity.json"
-    path.write_text(json.dumps(materialize_complete_parity(fixture)), encoding="utf-8")
-
-    validate_deepsource_fixture(fixture)
-
-
-@pytest.mark.parametrize(
-    "mutation",
-    [
-        "bare-boolean",
-        "stale",
-        "unauthenticated",
-        "wrong-source",
-        "wrong-provider",
-        "invalid-reviewer",
-        "contradictory-state",
-    ],
-)
-def test_deepsource_hosted_preconditions_require_fresh_authenticated_semantic_receipts(
-    tmp_path: Path,
-    mutation: str,
-) -> None:
-    """Catches a boolean or self-asserted hosted readback authorizing provider retirement."""
-    fixture = copy_contract_fixture(tmp_path)
-    parity = materialize_complete_parity(fixture)
-    preconditions = parity["disposition_preconditions"]
-    assert isinstance(preconditions, dict)
-    if mutation == "bare-boolean":
-        preconditions["live_ruleset_safe"] = True
-    else:
-        evidence = fixture / "evidence"
-        descriptor = preconditions["live_ruleset_safe"]
-        assert isinstance(descriptor, dict)
-        relative = str(descriptor["path"])
-        payload = json.loads((evidence / relative).read_text(encoding="utf-8"))
-        if mutation == "stale":
-            payload["captured_at"] = "2026-01-01T00:00:00Z"
-        elif mutation == "unauthenticated":
-            payload["authentication"]["authenticated"] = False
-        elif mutation == "wrong-source":
-            payload["source"]["repository"] = "koios-ai/other"
-        elif mutation == "wrong-provider":
-            payload["provider"]["app"]["id"] = 1
-        elif mutation == "invalid-reviewer":
-            payload["reviewer"]["id"] = 0
-        else:
-            payload["state"]["deepsource_required"] = False
-        preconditions["live_ruleset_safe"] = receipt(evidence, relative, payload)
-    path = fixture / "templates/consumer/.github/ci-platform-deepsource-parity.json"
-    path.write_text(json.dumps(parity), encoding="utf-8")
-
-    expected = r"readback|receipt|schema|timestamp|source|provider|reviewer|contradict"
-    with pytest.raises((ValueError, jsonschema.ValidationError), match=expected):
-        validate_deepsource_fixture(fixture)
-
-
-def test_deepsource_retention_does_not_require_duplicate_replacement_claims(tmp_path: Path) -> None:
-    """Catches replacement evidence being required even when an uncovered signal remains retained."""
-    fixture = copy_contract_fixture(tmp_path)
-    parity = materialize_complete_parity(fixture)
-    static = next(item for item in parity["signals"] if item["id"] == "python-static-quality")
-    sca = next(item for item in parity["signals"] if item["id"] == "sca")
-    static.pop("rule_mappings")
-    sca.pop("capability_mappings")
-    path = fixture / "templates/consumer/.github/ci-platform-deepsource-parity.json"
-    path.write_text(json.dumps(parity), encoding="utf-8")
-
-    validate_deepsource_fixture(fixture)
-
-
-def test_v1_contract_validator_rejects_copied_expected_bytes_without_authenticated_provenance(
-    tmp_path: Path,
-) -> None:
-    """Catches copied platform-expected output bytes being mistaken for proof that an owner command ran."""
-    fixture = copy_contract_fixture(tmp_path)
-    parity = materialize_complete_parity(fixture)
-    parity.pop("canary_execution_attestation")
-    path = fixture / "templates/consumer/.github/ci-platform-deepsource-parity.json"
-    path.write_text(json.dumps(parity), encoding="utf-8")
-
-    with pytest.raises(ValueError, match=r"canary_execution_attestation|authenticated execution attestation"):
-        validate_deepsource_fixture(fixture)
-
-
-@pytest.mark.parametrize(
-    "mutation",
-    [
-        "unknown-key-id",
-        "unknown-algorithm",
-        "wrong-public-key-digest",
-        "unknown-envelope-field",
-        "noncanonical-envelope",
-        "duplicate-envelope-key",
-        "invalid-signature",
-        "noncanonical-payload",
-        "duplicate-payload-key",
-        "stale-attestation",
-        "future-attestation",
-        "repository-mismatch",
-        "config-mismatch",
-        "version-mismatch",
-        "fixture-mismatch",
-        "output-mismatch",
-    ],
-)
-def test_v1_contract_validator_rejects_untrusted_or_malleable_execution_attestations(
-    tmp_path: Path,
-    mutation: str,
-) -> None:
-    """Catches unsigned, ambiguously encoded, stale, or semantically detached canary provenance."""
-    fixture = copy_contract_fixture(tmp_path)
-    parity = materialize_complete_parity(fixture)
-    evidence = fixture / "evidence"
-    attestation = parity["canary_execution_attestation"]
-    assert isinstance(attestation, dict)
-    envelope_path = evidence / str(attestation["path"])
-    envelope = json.loads(envelope_path.read_text(encoding="utf-8"))
-    payload_receipt = envelope["payload"]
-    payload_path = evidence / str(payload_receipt["path"])
-    payload = json.loads(payload_path.read_text(encoding="utf-8"))
-    payload_bytes: bytes | None = None
-    envelope_bytes: bytes | None = None
-    if mutation == "unknown-key-id":
-        envelope["key_id"] = "unknown-key"
-    elif mutation == "unknown-algorithm":
-        envelope["algorithm"] = "unknown"
-    elif mutation == "wrong-public-key-digest":
-        envelope["public_key_sha256"] = "0" * 64
-    elif mutation == "unknown-envelope-field":
-        envelope["untrusted"] = True
-    elif mutation == "noncanonical-envelope":
-        envelope_bytes = json.dumps(envelope, indent=2).encode()
-    elif mutation == "duplicate-envelope-key":
-        envelope_bytes = canonical_json_bytes(envelope)[:-1] + b',"key_id":"duplicate"}'
-    elif mutation == "invalid-signature":
-        envelope["signature"] = "AAAA"
-    elif mutation == "noncanonical-payload":
-        payload_bytes = json.dumps(payload, indent=2).encode()
-    elif mutation == "duplicate-payload-key":
-        payload_bytes = canonical_json_bytes(payload)[:-1] + b',"issuer":"duplicate"}'
-    elif mutation == "stale-attestation":
-        payload["issued_at"] = "2026-01-01T00:00:00Z"
-    elif mutation == "future-attestation":
-        payload["issued_at"] = "2026-07-28T00:00:00Z"
-    elif mutation == "repository-mismatch":
-        payload["repository"] = "koios-ai/other"
-    elif mutation == "config-mismatch":
-        payload["source_config_digest"] = "0" * 64
-    elif mutation == "version-mismatch":
-        payload["canaries"][0]["owner"]["version"] = "mypy==0.0.0"
-    elif mutation == "fixture-mismatch":
-        payload["canaries"][0]["fixture"]["sha256"] = "0" * 64
-    else:
-        payload["canaries"][0]["stdout"]["sha256"] = "0" * 64
-    if mutation not in {
-        "unknown-key-id",
-        "unknown-algorithm",
-        "wrong-public-key-digest",
-        "unknown-envelope-field",
-        "noncanonical-envelope",
-        "duplicate-envelope-key",
-        "invalid-signature",
-    }:
-        if payload_bytes is None:
-            payload_bytes = canonical_json_bytes(payload)
-        envelope["payload"] = byte_receipt(
-            evidence,
-            str(payload_receipt["path"]),
-            payload_bytes,
-        )
-    parity["canary_execution_attestation"] = byte_receipt(
-        evidence,
-        str(attestation["path"]),
-        envelope_bytes if envelope_bytes is not None else canonical_json_bytes(envelope),
-    )
-    path = fixture / "templates/consumer/.github/ci-platform-deepsource-parity.json"
-    path.write_text(json.dumps(parity), encoding="utf-8")
-
-    with pytest.raises(ValueError, match=r"attestation|signature|canonical|duplicate"):
-        validate_deepsource_fixture(fixture)
-
-
-def test_deepsource_schema_accepts_blocked_template_and_requires_complete_evidence(tmp_path: Path) -> None:
-    """Catches schema/validator drift that rejects null blockers or permits evidence-free completion."""
-    fixture = copy_contract_fixture(tmp_path)
-    schema = json.loads((fixture / "contract/deepsource-parity-v1.schema.json").read_text(encoding="utf-8"))
-    blocked = json.loads(
-        (fixture / "templates/consumer/.github/ci-platform-deepsource-parity.json").read_text(encoding="utf-8")
-    )
-    jsonschema.Draft202012Validator(schema).validate(blocked)
-
-    complete = materialize_complete_parity(fixture)
-    complete.pop("source_config_digest")
-    with pytest.raises(jsonschema.ValidationError):
-        jsonschema.Draft202012Validator(schema).validate(complete)
-
-
-@pytest.mark.parametrize("mutation", ["wrong-app", "missing-check", "unexpected-check"])
-def test_v1_contract_validator_requires_exact_deepsource_app_and_check_inventory(
-    tmp_path: Path,
-    mutation: str,
-) -> None:
-    """Catches a generic DeepSource prefix or one successful check standing in for the closed App inventory."""
-    fixture = copy_contract_fixture(tmp_path)
-    parity = materialize_complete_parity(fixture)
-    evidence = fixture / "evidence"
-    inventory = parity["hosted_inventory_artifact"]
-    assert isinstance(inventory, dict)
-    payload = json.loads((evidence / str(inventory["path"])).read_text(encoding="utf-8"))
-    if mutation == "wrong-app":
-        payload["provider_app"]["id"] = 1
-    elif mutation == "missing-check":
-        payload["expected_checks"].pop()
-    else:
-        payload["expected_checks"].append({"name": "DeepSource: arbitrary", "state": "success", "app": DEEPSOURCE_APP})
-    parity["hosted_inventory_artifact"] = receipt(evidence, str(inventory["path"]), payload)
-    path = fixture / "templates/consumer/.github/ci-platform-deepsource-parity.json"
-    path.write_text(json.dumps(parity), encoding="utf-8")
-
-    with pytest.raises(ValueError, match=r"App|check inventory"):
-        validate_deepsource_fixture(fixture)
-
-
-@pytest.mark.parametrize(
-    "mutation",
-    ["missing-maintenance", "wrong-constraints", "missing-conda-surface", "unbound-present-conda"],
-)
-def test_v1_contract_validator_requires_closed_python_sca_manifest_surfaces(
-    tmp_path: Path,
-    mutation: str,
-) -> None:
-    """Catches incomplete maintenance/profile constraints or implicit Conda discovery in SCA parity."""
-    fixture = copy_contract_fixture(tmp_path)
-    parity = materialize_complete_parity(fixture)
-    sca = next(item for item in parity["signals"] if item["id"] == "sca")
-    if mutation == "missing-maintenance":
-        sca["manifests"] = [
-            manifest for manifest in sca["manifests"] if manifest["path"] != "requirements-maintenance.txt"
-        ]
-    elif mutation == "wrong-constraints":
-        sca["canonical_constraints"] = "constraints-dev.txt"
-    elif mutation == "missing-conda-surface":
-        sca["optional_conda_surfaces"].pop()
-    else:
-        sca["optional_conda_surfaces"][0]["present"] = True
-    path = fixture / "templates/consumer/.github/ci-platform-deepsource-parity.json"
-    path.write_text(json.dumps(parity), encoding="utf-8")
-
-    with pytest.raises(ValueError, match=r"SCA|Conda|conda|constraints|maintenance"):
-        validate_deepsource_fixture(fixture)
-
-
-@pytest.mark.parametrize(
-    ("signal_id", "mapping_field", "mutation"),
-    [
-        ("python-static-quality", "rule_mappings", "missing"),
-        ("python-static-quality", "rule_mappings", "duplicate"),
-        ("python-static-quality", "rule_mappings", "wrong-owner"),
-        ("sca", "capability_mappings", "missing"),
-        ("sca", "capability_mappings", "duplicate"),
-        ("sca", "capability_mappings", "wrong-owner"),
-    ],
-)
-def test_deepsource_replace_requires_exhaustive_unique_executed_item_mappings(
-    tmp_path: Path,
-    signal_id: str,
-    mapping_field: str,
-    mutation: str,
-) -> None:
-    """Catches broad replacement after omitting or duplicating a hosted rule/capability proof."""
-    fixture = copy_contract_fixture(tmp_path)
-    parity = materialize_complete_parity(fixture)
-    signal = next(item for item in parity["signals"] if item["id"] == signal_id)
-    signal["outcome"] = "replace-proven-duplicate"
-    mappings = signal[mapping_field]
-    assert isinstance(mappings, list)
-    if mutation == "missing":
-        mappings.pop()
-    elif mutation == "duplicate":
-        mappings[-1] = json.loads(json.dumps(mappings[0]))
-    else:
-        mappings[0]["central_owner"] = "unrelated-owner"
-    path = fixture / "templates/consumer/.github/ci-platform-deepsource-parity.json"
-    path.write_text(json.dumps(parity), encoding="utf-8")
-
-    with pytest.raises(ValueError, match=r"rule|capabilit|mapping|owner|replacement"):
-        validate_deepsource_fixture(fixture)
-
-
-def test_deepsource_replace_rejects_untyped_or_duplicate_hosted_rule_ids(tmp_path: Path) -> None:
-    """Catches a meaningless non-empty rule list satisfying static-analysis replacement."""
-    fixture = copy_contract_fixture(tmp_path)
-    parity = materialize_complete_parity(fixture)
-    signal = next(item for item in parity["signals"] if item["id"] == "python-static-quality")
-    signal["outcome"] = "replace-proven-duplicate"
-    signal["rule_ids"] = [None, None]
-    path = fixture / "templates/consumer/.github/ci-platform-deepsource-parity.json"
-    path.write_text(json.dumps(parity), encoding="utf-8")
-
-    with pytest.raises((ValueError, jsonschema.ValidationError), match=r"rule|mapping|inventory"):
-        validate_deepsource_fixture(fixture)
-
-
-def test_deepsource_replace_rejects_rehashed_item_canary_outside_signed_attestation(tmp_path: Path) -> None:
-    """Catches a semantically valid per-item receipt being rewritten after the signed execution."""
-    fixture = copy_contract_fixture(tmp_path)
-    parity = materialize_complete_parity(fixture)
-    signal = next(item for item in parity["signals"] if item["id"] == "python-static-quality")
-    signal["outcome"] = "replace-proven-duplicate"
-    mapping = signal["rule_mappings"][0]
-    descriptor = mapping["negative_canary"]
-    evidence = fixture / "evidence"
-    relative = str(descriptor["path"])
-    payload = json.loads((evidence / relative).read_text(encoding="utf-8"))
-    payload["executed_at"] = "2026-07-27T12:01:00Z"
-    mapping["negative_canary"] = receipt(evidence, relative, payload)
-    path = fixture / "templates/consumer/.github/ci-platform-deepsource-parity.json"
-    path.write_text(json.dumps(parity), encoding="utf-8")
-
-    with pytest.raises(ValueError, match=r"attest|signed"):
-        validate_deepsource_fixture(fixture)
-
-
-@pytest.mark.parametrize("mutation", ["missing", "duplicate", "wrong-signal", "extra"])
-def test_deepsource_signed_item_canary_set_exactly_matches_hosted_inventory(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    mutation: str,
-) -> None:
-    """Catches signed static-rule/SCA canaries omitting, duplicating, or inventing hosted items."""
-    fixture = copy_contract_fixture(tmp_path)
-    parity = materialize_complete_parity(fixture)
-
-    def mutate(item_canaries: list[dict[str, object]]) -> None:
-        if mutation == "missing":
-            item_canaries.pop()
-        elif mutation == "duplicate":
-            item_canaries.append(json.loads(json.dumps(item_canaries[0])))
-        elif mutation == "wrong-signal":
-            item_canaries[0]["signal_id"] = "ruff-transformer"
-        else:
-            extra = json.loads(json.dumps(item_canaries[0]))
-            extra["provider_item_id"] = "provider-only-extra-rule"
-            item_canaries.append(extra)
-
-    rewrite_attested_item_canaries(fixture, parity, mutate)
-    path = fixture / "templates/consumer/.github/ci-platform-deepsource-parity.json"
-    path.write_text(json.dumps(parity), encoding="utf-8")
-    module = load_validator()
-    monkeypatch.setattr(module, "verify_rsa_pkcs1v15_sha256", lambda *_args: True)
-
-    with pytest.raises(ValueError, match=r"item.*(?:inventory|duplicat|signed)"):
-        module.validate_deepsource_parity(
-            fixture,
-            as_of=module.dt.datetime(2026, 7, 27, 13, tzinfo=module.dt.UTC),
-        )
-
-
-@pytest.mark.parametrize(
-    "signal_id",
-    [
-        "python-static-quality",
-        "ruff-transformer",
-        "sca",
-        "secrets",
-        "docker-compose-config",
-        "adapter-integrity",
-        "coverage",
-    ],
-)
-def test_v1_contract_validator_accepts_evidence_supported_non_ai_deepsource_dispositions(
-    tmp_path: Path,
-    signal_id: str,
-) -> None:
-    """Catches policy hardcoding retain or replace after complete signal-level proof exists."""
-    fixture = copy_contract_fixture(tmp_path)
-    parity = materialize_complete_parity(fixture)
-    signal = next(item for item in parity["signals"] if item["id"] == signal_id)
-    signal["outcome"] = (
-        "replace-proven-duplicate"
-        if signal["outcome"] == "retain-unique-defense-in-depth"
-        else "retain-unique-defense-in-depth"
-    )
-    path = fixture / "templates/consumer/.github/ci-platform-deepsource-parity.json"
-    path.write_text(json.dumps(parity), encoding="utf-8")
-
-    validate_deepsource_fixture(fixture)
-
-
-@pytest.mark.parametrize("outcome", ["retain-unique-defense-in-depth", "replace-proven-duplicate"])
-def test_v1_contract_validator_never_reclassifies_usage_priced_deepsource_ai(
-    tmp_path: Path,
-    outcome: str,
-) -> None:
-    """Catches complete deterministic evidence being misused to authorize metered AI Review."""
-    fixture = copy_contract_fixture(tmp_path)
-    parity = materialize_complete_parity(fixture)
-    next(item for item in parity["signals"] if item["id"] == "ai-review-readback")["outcome"] = outcome
-    path = fixture / "templates/consumer/.github/ci-platform-deepsource-parity.json"
-    path.write_text(json.dumps(parity), encoding="utf-8")
-
-    with pytest.raises((ValueError, jsonschema.ValidationError), match=r"outcome|disable-usage-based-ai"):
-        validate_deepsource_fixture(fixture)
-
-
-@pytest.mark.parametrize("mutation", ["missing-adapter", "missing-secret-trigger-gap"])
-def test_v1_contract_validator_requires_adapter_and_secret_trigger_gap_evidence(
-    tmp_path: Path,
-    mutation: str,
-) -> None:
-    """Catches adapter mapping or the known docs/config provider trigger gap disappearing from disposition."""
-    fixture = copy_contract_fixture(tmp_path)
-    parity = materialize_complete_parity(fixture)
-    if mutation == "missing-adapter":
-        parity["signals"] = [signal for signal in parity["signals"] if signal["id"] != "adapter-integrity"]
-    else:
-        secrets = next(signal for signal in parity["signals"] if signal["id"] == "secrets")
-        secrets["provider_trigger_gaps"].pop()
-    path = fixture / "templates/consumer/.github/ci-platform-deepsource-parity.json"
-    path.write_text(json.dumps(parity), encoding="utf-8")
-
-    with pytest.raises(ValueError, match=r"adapter|signals|trigger|provider_trigger_gaps"):
-        validate_deepsource_fixture(fixture)
-
-
-@pytest.mark.parametrize(
-    ("mutation", "expected"),
-    [
-        ("empty-receipt", "semantic"),
-        ("wrong-signal", "signal_id"),
-        ("wrong-exit", "actual_exit"),
-        ("wrong-version", "version"),
-        ("wrong-config", "config_digest"),
-        ("boolean-exit", "actual_exit"),
-        ("future-timestamp", "executed_at"),
-    ],
-)
-def test_v1_contract_validator_rejects_semantically_invalid_canary_receipts(
-    tmp_path: Path, mutation: str, expected: str
-) -> None:
-    """Catches hash-valid receipts whose contents do not prove the claimed canary."""
-    fixture = copy_contract_fixture(tmp_path)
-    parity = materialize_complete_parity(fixture)
-    signals = parity["signals"]
-    assert isinstance(signals, list)
-    signal = signals[0]
-    assert isinstance(signal, dict)
-    canary = signal["negative_canary"]
-    assert isinstance(canary, dict)
-    evidence = fixture / "evidence"
-    path = evidence / str(canary["path"])
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    if mutation == "empty-receipt":
-        payload = {}
-    elif mutation == "wrong-signal":
-        payload["signal_id"] = "secrets"
-    elif mutation == "wrong-exit":
-        payload["actual_exit"] = 0
-    elif mutation == "wrong-version":
-        payload["owner"]["version"] = "mypy==0.0.0"
-    elif mutation == "wrong-config":
-        payload["owner"]["config_digest"] = "0" * 64
-    elif mutation == "boolean-exit":
-        payload["expected_exit"] = False
-        payload["actual_exit"] = False
-    else:
-        payload["executed_at"] = "2026-07-28T12:00:00Z"
-    signal["negative_canary"] = receipt(evidence, str(canary["path"]), payload)
-    parity_path = fixture / "templates/consumer/.github/ci-platform-deepsource-parity.json"
-    parity_path.write_text(json.dumps(parity), encoding="utf-8")
-
-    with pytest.raises(ValueError, match=expected):
-        validate_deepsource_fixture(fixture)
-
-
-def test_v1_contract_validator_rejects_contradictory_ai_and_readback_states(tmp_path: Path) -> None:
-    """Catches AI Review being called disabled while a field or provider readback says enabled."""
-    fixture = copy_contract_fixture(tmp_path)
-    parity = materialize_complete_parity(fixture)
-    signals = parity["signals"]
-    assert isinstance(signals, list)
-    ai = next(item for item in signals if item["id"] == "ai-review-readback")
-    assert isinstance(ai, dict)
-    for contradiction in ("field", "payload"):
-        candidate = json.loads(json.dumps(parity))
-        candidate_ai = next(item for item in candidate["signals"] if item["id"] == "ai-review-readback")
-        if contradiction == "field":
-            candidate_ai["enabled_readback"] = True
-        else:
-            app = candidate_ai["app_readback"]
-            app_path = fixture / "evidence" / app["path"]
-            app_payload = json.loads(app_path.read_text(encoding="utf-8"))
-            app_payload["state"]["enabled"] = True
-            candidate_ai["app_readback"] = receipt(fixture / "evidence", app["path"], app_payload)
-        parity_path = fixture / "templates/consumer/.github/ci-platform-deepsource-parity.json"
-        parity_path.write_text(json.dumps(candidate), encoding="utf-8")
-        with pytest.raises(ValueError, match="AI Review"):
-            validate_deepsource_fixture(fixture)
-
-
-@pytest.mark.parametrize(
-    "mutation",
-    [
-        "wrong-exit-code",
-        "coordinated-exit-127",
-        "changed-output-bytes",
-        "swapped-output-receipts",
-        "copied-output-receipt",
-        "aliased-copied-output-receipt",
-        "coordinated-output-receipt",
-        "self-declared-output-digests",
-    ],
-)
-def test_v1_contract_validator_rejects_untrusted_canary_output_evidence(tmp_path: Path, mutation: str) -> None:
-    """Catches unbacked, swapped, copied, or fabricated canary output evidence."""
-    fixture = copy_contract_fixture(tmp_path)
-    parity = materialize_complete_parity(fixture)
-    signal = next(item for item in parity["signals"] if item["id"] == "sca")
-    negative = signal["negative_canary"]
-    evidence = fixture / "evidence"
-    payload = json.loads((evidence / negative["path"]).read_text(encoding="utf-8"))
-    if mutation == "wrong-exit-code":
-        payload["actual_exit"] = 127
-    elif mutation == "coordinated-exit-127":
-        payload["expected_exit"] = 127
-        payload["actual_exit"] = 127
-    elif mutation == "changed-output-bytes":
-        (evidence / payload["stderr"]["path"]).write_bytes(b"changed after capture")
-    elif mutation == "swapped-output-receipts":
-        payload["stdout"], payload["stderr"] = payload["stderr"], payload["stdout"]
-    elif mutation in {"copied-output-receipt", "aliased-copied-output-receipt"}:
-        positive = signal["positive_canary"]
-        positive_payload = json.loads((evidence / positive["path"]).read_text(encoding="utf-8"))
-        payload["stderr"] = positive_payload["stderr"]
-        if mutation == "aliased-copied-output-receipt":
-            original = Path(payload["stderr"]["path"])
-            payload["stderr"]["path"] = str(original.parent / ".." / original.parent.name / original.name)
-    elif mutation == "coordinated-output-receipt":
-        payload["stderr"] = byte_receipt(
-            evidence,
-            payload["stderr"]["path"],
-            b"fabricated but internally hash-consistent",
-        )
-    else:
-        stdout = payload.pop("stdout")
-        stderr = payload.pop("stderr")
-        payload["stdout_sha256"] = stdout["sha256"]
-        payload["stderr_sha256"] = stderr["sha256"]
-        payload["expected_diagnostic_sha256"] = stderr["sha256"]
-        payload["actual_diagnostic_sha256"] = stderr["sha256"]
-    signal["negative_canary"] = receipt(evidence, negative["path"], payload)
-    parity_path = fixture / "templates/consumer/.github/ci-platform-deepsource-parity.json"
-    parity_path.write_text(json.dumps(parity), encoding="utf-8")
-
-    with pytest.raises(ValueError, match=r"actual_exit|output|receipt|semantic"):
-        validate_deepsource_fixture(fixture)
-
-
-def test_v1_contract_validator_rejects_missing_deepsource_negative_canary(tmp_path: Path) -> None:
-    """Catches removal of a failing canary from a signal claimed as proven."""
-    fixture = copy_contract_fixture(tmp_path)
-    path = fixture / "templates/consumer/.github/ci-platform-deepsource-parity.json"
-    parity_map = materialize_complete_parity(fixture)
-    signals = parity_map["signals"]
-    assert isinstance(signals, list)
-    signals[2].pop("negative_canary")
-    path.write_text(json.dumps(parity_map), encoding="utf-8")
-
-    with pytest.raises(ValueError, match="negative_canary"):
-        validate_deepsource_fixture(fixture)
-
-
-def test_v1_contract_validator_rejects_complete_parity_without_evidence_root(tmp_path: Path) -> None:
-    """Catches a claimed hosted parity proof made entirely of unbound strings."""
-    fixture = copy_contract_fixture(tmp_path)
-    path = fixture / "templates/consumer/.github/ci-platform-deepsource-parity.json"
-    parity = materialize_complete_parity(fixture)
-    parity.pop("evidence_root")
-    path.write_text(json.dumps(parity), encoding="utf-8")
-
-    with pytest.raises(ValueError, match="evidence_root"):
-        validate_deepsource_fixture(fixture)
-
-
-def test_v1_contract_validator_rejects_bad_evidence_receipts(tmp_path: Path) -> None:
-    """Catches missing, escaping, altered, oversized, stale, and invented AI receipts."""
-    fixture = copy_contract_fixture(tmp_path)
-    path = fixture / "templates/consumer/.github/ci-platform-deepsource-parity.json"
-    parity = materialize_complete_parity(fixture)
-    signals = parity["signals"]
-    assert isinstance(signals, list)
-    for expected in ("missing", "traversal", "hash", "bytes", "readback"):
-        candidate = json.loads(json.dumps(parity))
-        if expected == "readback":
-            candidate_signals = candidate["signals"]
-            assert isinstance(candidate_signals, list)
-            next(item for item in candidate_signals if item["id"] == "ai-review-readback").pop("app_readback")
-        else:
-            inventory = candidate["hosted_inventory_artifact"]
-            assert isinstance(inventory, dict)
-            if expected == "missing":
-                inventory["path"] = "missing.json"
-            if expected == "traversal":
-                inventory["path"] = "../escape"
-            if expected == "hash":
-                inventory["sha256"] = "0" * 64
-            if expected == "bytes":
-                inventory["bytes"] = 1
-        path.write_text(json.dumps(candidate), encoding="utf-8")
-        with pytest.raises(ValueError):
-            validate_deepsource_fixture(fixture)
-    path.write_text(json.dumps(parity), encoding="utf-8")
-    parity["hosted_inventory_observed_at"] = "2026-01-01T00:00:00Z"
-    path.write_text(json.dumps(parity), encoding="utf-8")
-    with pytest.raises(ValueError):
-        validate_deepsource_fixture(fixture)
 
 
 def test_merge_gate_v1_has_only_ruleset_events_and_no_provider_pass_synthesis() -> None:
@@ -1579,10 +348,6 @@ def test_profile_merge_gates_are_the_only_source_bound_ruleset_candidates() -> N
         assert f"merge-gate-v1-{profile}-" in workflow["concurrency"]["group"]
         assert "env.CI_PLATFORM_PROFILE" not in workflow["concurrency"]["group"]
         assert workflow["jobs"]["merge"]["name"] == "CI / required"
-    legacy = yaml.safe_load((ROOT / ".github/workflows/required.yml").read_text(encoding="utf-8"))
-    assert legacy["name"] == "LEGACY / inactive required integrity"
-    assert legacy.get(True, legacy.get("on")) == {"workflow_dispatch": None}
-    assert legacy["jobs"]["required"]["name"] != "CI / required"
 
 
 def test_profile_workflows_have_unique_profile_qualified_display_names() -> None:
@@ -1809,11 +574,11 @@ def test_validator_rejects_compact_duplicate_source_trigger_syntax(
 
 
 def test_active_profile_terminals_are_the_only_ci_required_publishers(tmp_path: Path) -> None:
-    """Catches the inactive manual workflow retaining ownership of the required CI context."""
+    """Catches a second required context, or another owner of the only one."""
     expected_workflows = {profile: f".github/workflows/{workflow}" for profile, workflow in PROFILE_WORKFLOWS.items()}
     contract = json.loads((ROOT / "contract/v1.json").read_text(encoding="utf-8"))
 
-    assert contract["x-context-owners"]["CI / required"] == {
+    owner = {
         "publisher": "organization-required-workflow-terminal",
         "profile_workflows": expected_workflows,
         "job": "merge",
@@ -1821,20 +586,20 @@ def test_active_profile_terminals_are_the_only_ci_required_publishers(tmp_path: 
         "target": "event-head",
         "trusted_metadata_only": False,
     }
+    assert contract["x-required-contexts"] == ["CI / required"]
+    assert contract["x-context-owners"] == {"CI / required": owner}
 
     fixture = copy_contract_fixture(tmp_path)
     path = fixture / "contract/v1.json"
-    mutated = json.loads(path.read_text(encoding="utf-8"))
-    mutated["x-context-owners"]["CI / required"] = {
-        "publisher": "workflow",
-        "workflow": ".github/workflows/required.yml",
-        "target": "event-head",
-        "trusted_metadata_only": False,
-    }
-    path.write_text(json.dumps(mutated), encoding="utf-8")
-
-    with pytest.raises(ValueError, match=r"CI / required|context owner|publisher"):
-        load_validator().validate_profile_contract(fixture)
+    mutations: tuple[dict[str, object], ...] = (
+        {"x-context-owners": {"CI / required": {**owner, "publisher": "workflow"}}},
+        {"x-context-owners": {"CI / required": owner, "AI / other": owner}},
+        {"x-required-contexts": ["CI / required", "AI / other"]},
+    )
+    for mutation in mutations:
+        path.write_text(json.dumps({**contract, **mutation}), encoding="utf-8")
+        with pytest.raises(ValueError, match="CI / required is not the only required context"):
+            load_validator().validate_profile_contract(fixture)
 
 
 def test_final_candidate_blocks_false_and_allows_true_without_inverting_admission() -> None:
@@ -2167,7 +932,7 @@ def test_continuous_validation_provisions_pinned_runtime_and_dependencies() -> N
     integrity = next(step for step in steps if step.get("name") == "Verify validation dependency integrity")
     assert "pip check" in integrity["run"]
     validate = next(step for step in steps if step.get("name") == "Validate immutable platform contract")
-    assert "--structural-only" in validate["run"]
+    assert validate["run"] == "python scripts/validate_ci_platform_v1.py --root ."
     generator = next(step for step in steps if step.get("name") == "Reject generated workflow drift")
     assert "generate_merge_gate_profiles.py --root . --check" in generator["run"]
     ruff_check = next(step for step in steps if step.get("name") == "Lint platform source")
@@ -2425,23 +1190,6 @@ def test_v1_contract_keeps_merge_gate_release_explicitly_not_ready() -> None:
 def test_v1_contract_closes_ai_cost_controls_and_future_dependabot_exemption() -> None:
     """Catches paid-provider overage or a sender/head-unbound future bot exemption."""
     contract = json.loads((ROOT / "contract/v1.json").read_text(encoding="utf-8"))
-    assert contract["x-coderabbit-policy"] == {
-        "path": ".coderabbit.yaml",
-        "source": "exact-platform-template",
-        "profile": "assertive",
-        "label_opt_in": "ai-review-ready",
-        "review_cadence": "final-only-label-opt-in",
-        "automatic_review": False,
-        "incremental_review": False,
-        "draft_review": False,
-        "autofix": False,
-        "write_capable_finishing_touches": False,
-        "usage_based_add_on": "disabled",
-        "recurring_credit_purchases": False,
-        "automatic_credit_top_up": False,
-        "rate_limit_exhaustion": "fail-closed-wait-no-provider-pass",
-        "organization_override_readback_required": True,
-    }
     assert contract["x-codex-policy"] == {
         "review_cadence": "exact-head-final-only",
         "provider_pass_requires_exact_head": True,
@@ -2450,24 +1198,6 @@ def test_v1_contract_closes_ai_cost_controls_and_future_dependabot_exemption() -
         "usage_overage_permitted": False,
         "quota_exhaustion": "fail-closed-wait-no-provider-pass",
         "hosted_readback_required": True,
-    }
-    assert contract["x-deepsource-policy"] == {
-        "subscription": "team-fixed-30-usd-per-month-per-contributor",
-        "deterministic_analysis_enabled": True,
-        "sca_enabled": True,
-        "fail_on_no_data_enabled": True,
-        "checked_in_deepsource_toml_enabled": True,
-        "master_ai_agents_enabled": False,
-        "automatic_ai_credit_recharge_enabled": False,
-        "ai_features_required_disabled": [
-            "ai-review",
-            "ai-autofix",
-            "enhanced-secrets-ai",
-            "pr-report-card-ai",
-        ],
-        "ai_review_context_permitted": False,
-        "hosted_feature_readback_required": True,
-        "observed_on": "2026-07-27",
     }
     assert contract["x-github-code-quality-policy"] == {
         "state": "disabled",
@@ -2494,53 +1224,6 @@ def test_v1_contract_closes_ai_cost_controls_and_future_dependabot_exemption() -
             "hash-locked-requirements-with-require-hashes",
             "digest-pinned-prebuilt-control-plane-image",
         ],
-    }
-    assert contract["x-sha-invalidation-controller"] == {
-        "implementation_status": "implemented-hosted-unverified",
-        "design_template": "templates/consumer/.github/workflows/invalidate-final-labels.yml",
-        "planned_consumer_path": ".github/workflows/invalidate-final-labels.yml",
-        "platform_canary_workflow": ".github/workflows/invalidate-final-labels.yml",
-        "required_source": "trusted-default-branch",
-        "hosted_readback_required": True,
-        "events": [
-            "pull_request_target:synchronize",
-            "pull_request_target:reopened",
-            "pull_request_target:converted_to_draft",
-        ],
-        "labels": ["ai-review-ready", "ci-final"],
-        "labels_only": True,
-        "required_check_contexts_invalidated": False,
-        "same_sha_lifecycle_transitions_blocked_until_external_enforcement": [
-            "closed-to-reopened",
-            "draft-to-ready",
-        ],
-    }
-    assert contract["x-exact-head-finalizer"] == {
-        "implementation_status": "local-complete-hosted-unverified",
-        "subject_template": "templates/consumer/.github/workflows/final-subject-v1.yml",
-        "controller_template": "templates/consumer/.github/workflows/finalize-python-v1.yml",
-        "resume_template": "templates/consumer/.github/workflows/resume-finalizer-v1.yml",
-        "dispatch_action": ".github/actions/dispatch-finalizer",
-        "subject_run_name": "koios-final-subject-v1",
-        "controller_run_name": "koios-finalizer-v1",
-        "source_attestation_schema": "koios-run-source-v3",
-        "source_commit_binding": "controller-and-subject-head-sha-equal-pr-base-sha",
-        "complete_review_thread_pagination": True,
-        "complete_same_head_attempt_inventory": True,
-        "gate_job_names": {
-            "deterministic": "Platform / deterministic final evidence",
-            "security": "Platform / security evidence",
-            "coverage": "Platform / coverage evidence verification",
-        },
-        "github_caller_job_prefix_permitted": True,
-        "cross_run_singleflight": "github-actions-concurrency-repository-pr-head",
-        "cancel_in_progress": False,
-        "broad_rerun_endpoint_permitted": False,
-        "resume_mode": "automatic-workflow-run-completed-bound-to-exact-subject-run-and-attempt",
-        "hosted_readback_flags_default_false": True,
-        "codex_hosted_canary_default": "disabled",
-        "codex_native_result": "exact-current-review-body-PASS",
-        "cutover_permitted": False,
     }
     assert contract["x-dependabot-policy"]["paid_ai_exemption_active"] is False
     assert contract["x-dependabot-policy"]["future_exemption_binding_required"] == {
@@ -2653,16 +1336,13 @@ def test_code_quality_receipts_reject_stale_malformed_or_contradictory_evidence(
         "inherited-profile",
         "default-profile",
         "non-default-branch-target",
-        "coderabbit-top-up",
         "codex-overage",
-        "deepsource-recharge",
         "code-quality-enabled",
         "code-quality-repositories-enabled",
         "code-quality-reactivation",
         "missing-code-quality-org-blocker",
         "missing-code-quality-billing-blocker",
         "toolchain-claimed-proven",
-        "implemented-invalidation",
         "dependabot-unbound-sender",
         "missing-runtime-supervisor-blocker",
     ],
@@ -2682,12 +1362,8 @@ def test_v1_contract_validator_rejects_governance_cost_or_exemption_drift(
         merge_gate["profile_property"]["default_value"] = "baseline"
     elif mutation == "non-default-branch-target":
         merge_gate["profile_rulesets"][0]["branch_target"] = "refs/heads/main"
-    elif mutation == "coderabbit-top-up":
-        contract["x-coderabbit-policy"]["automatic_credit_top_up"] = True
     elif mutation == "codex-overage":
         contract["x-codex-policy"]["usage_overage_permitted"] = True
-    elif mutation == "deepsource-recharge":
-        contract["x-deepsource-policy"]["automatic_ai_credit_recharge_enabled"] = True
     elif mutation == "code-quality-enabled":
         contract["x-github-code-quality-policy"]["state"] = "enabled"
     elif mutation == "code-quality-repositories-enabled":
@@ -2700,63 +1376,13 @@ def test_v1_contract_validator_rejects_governance_cost_or_exemption_drift(
         merge_gate["release_blockers"].remove("github-code-quality-billing-cessation-readback")
     elif mutation == "toolchain-claimed-proven":
         contract["x-platform-toolchain-integrity"]["immutable_supply_chain_proven"] = True
-    elif mutation == "implemented-invalidation":
-        contract["x-sha-invalidation-controller"]["implementation_status"] = "hosted-verified"
     elif mutation == "dependabot-unbound-sender":
         contract["x-dependabot-policy"]["future_exemption_binding_required"].pop("event_sender")
     else:
         merge_gate["release_blockers"].remove("runtime-output-bounded-supervisor-hosted-canary")
     path.write_text(json.dumps(contract), encoding="utf-8")
 
-    with pytest.raises(ValueError, match=r"profile|cost|Dependabot|toolchain|invalidation|release blocker"):
-        load_validator().validate_profile_contract(fixture)
-
-
-@pytest.mark.parametrize(
-    "mutation",
-    [
-        "legacy-ignore",
-        "wrong-desired-state",
-        "missing-disabled-readback",
-        "ignore-observed-context",
-        "legacy-blocker",
-        "retirement-blocker",
-    ],
-)
-def test_v1_contract_validator_rejects_non_fail_closed_ai_review_owner_policy(
-    tmp_path: Path,
-    mutation: str,
-) -> None:
-    """Catches post-disablement AI Review contexts being ignored or broad DeepSource retirement being required."""
-    fixture = copy_contract_fixture(tmp_path)
-    path = fixture / "contract/v1.json"
-    contract = json.loads(path.read_text(encoding="utf-8"))
-    native_evidence = contract["x-context-owners"]["Security / required"]["native_provider_evidence"]
-    native_evidence.pop("ignore_unconfigured_ai_review_except_failure", None)
-    native_evidence.update(
-        {
-            "ai_review_desired_state": "disabled",
-            "ai_review_disabled_readback_required": True,
-            "observed_ai_review_context_policy": "fail-closed-hosted-drift",
-        }
-    )
-    blocker = "deepsource-retain-or-replace-dispositions-and-ai-review-disabled-readback"
-    if mutation == "legacy-ignore":
-        native_evidence["ignore_unconfigured_ai_review_except_failure"] = True
-    elif mutation == "wrong-desired-state":
-        native_evidence["ai_review_desired_state"] = "enabled"
-    elif mutation == "missing-disabled-readback":
-        native_evidence.pop("ai_review_disabled_readback_required")
-    elif mutation == "ignore-observed-context":
-        native_evidence["observed_ai_review_context_policy"] = "ignore-unconfigured-except-failure"
-    elif mutation == "legacy-blocker":
-        index = contract["x-merge-gate-v1"]["release_blockers"].index(blocker)
-        contract["x-merge-gate-v1"]["release_blockers"][index] = "deepsource-disposition-and-readbacks"
-    else:
-        contract["x-merge-gate-v1"]["release_blockers"].append("deepsource-retirement")
-    path.write_text(json.dumps(contract), encoding="utf-8")
-
-    with pytest.raises(ValueError, match=r"AI Review|DeepSource"):
+    with pytest.raises(ValueError, match=r"profile|cost|Dependabot|toolchain|release blocker"):
         load_validator().validate_profile_contract(fixture)
 
 

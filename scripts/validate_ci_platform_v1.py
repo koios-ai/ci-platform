@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import argparse
-import base64
 import datetime as dt
 import hashlib
-import hmac
 import json
 import re
 import stat
@@ -16,7 +14,6 @@ import tempfile
 from pathlib import Path
 from typing import Any, cast
 
-import jsonschema
 import yaml
 from first_release_scope import validate_first_release_scope
 from generate_merge_gate_profiles import (
@@ -54,6 +51,29 @@ REQUIRED_JOBS = {
     "findings-resolved",
     "merge",
 }
+CONTRACT_SECTIONS = {
+    "$id",
+    "description",
+    "title",
+    "x-canary-ruleset-exception",
+    "x-codex-policy",
+    "x-consumer-test-policy",
+    "x-context-owners",
+    "x-coverage-exclusion-policy",
+    "x-dependabot-policy",
+    "x-first-release",
+    "x-github-code-quality-policy",
+    "x-merge-gate-v1",
+    "x-pilot-ruleset-exception",
+    "x-platform-delivery",
+    "x-platform-release-policy",
+    "x-platform-toolchain-integrity",
+    "x-protected-default-branch",
+    "x-required-context-spoofing-policy",
+    "x-required-contexts",
+    "x-rollout-guards",
+    "x-rollout-status",
+}
 PUBLIC_PRERELEASE_MANIFEST = "contract/public-prerelease-v1.json"
 PUBLICATION_TRANSIENT_PARTS = {
     ".git",
@@ -81,33 +101,6 @@ JOB_ENV_UNAVAILABLE_DEREFERENCE = re.compile(
     r"(?<![\w.])(?:job|runner)\b",
     re.IGNORECASE,
 )
-EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
-DEEPSOURCE_APP = {"id": 16372, "slug": "deepsource-io"}
-DEEPSOURCE_EXPECTED_CHECKS = [
-    "DeepSource analysis",
-    "DeepSource: Secrets",
-    "DeepSource: requirements.txt",
-    "DeepSource: requirements-core-next.txt",
-    "DeepSource: requirements-compat-ag.txt",
-    "DeepSource: requirements-maintenance.txt",
-]
-DEEPSOURCE_DISABLED_CHECKS = ["DeepSource: AI Review", "DeepSource: Test coverage"]
-DEEPSOURCE_SCA_CAPABILITIES = {"reachability", "dynamic-risk", "epss", "cvss", "license-compliance"}
-DEEPSOURCE_SIGNAL_CHECKS = {
-    "python-static-quality": ["DeepSource analysis"],
-    "ruff-transformer": ["DeepSource analysis"],
-    "sca": [
-        "DeepSource: requirements.txt",
-        "DeepSource: requirements-core-next.txt",
-        "DeepSource: requirements-compat-ag.txt",
-        "DeepSource: requirements-maintenance.txt",
-    ],
-    "secrets": ["DeepSource: Secrets"],
-    "docker-compose-config": ["DeepSource analysis"],
-    "adapter-integrity": DEEPSOURCE_EXPECTED_CHECKS,
-    "ai-review-readback": ["DeepSource: AI Review"],
-    "coverage": ["DeepSource: Test coverage"],
-}
 
 
 def _github_expression_bodies(value: str) -> list[str]:
@@ -156,9 +149,6 @@ def _github_expression_bodies(value: str) -> list[str]:
 def job_env_uses_unavailable_context(value: str) -> bool:
     """Whether a job-level env scalar dereferences the root job/runner context."""
     return any(JOB_ENV_UNAVAILABLE_DEREFERENCE.search(body) for body in _github_expression_bodies(value))
-
-
-SHA256_DIGEST_INFO_PREFIX = bytes.fromhex("3031300d060960864801650304020105000420")
 
 
 def canonical_json_bytes(value: Any) -> bytes:
@@ -442,12 +432,12 @@ def strict_json_load(payload: bytes, name: str) -> Any:
         value: dict[str, Any] = {}
         for key, item in pairs:
             if key in value:
-                raise ValueError(f"DeepSource parity {name} contains duplicate JSON key {key!r}")
+                raise ValueError(f"{name} contains duplicate JSON key {key!r}")
             value[key] = item
         return value
 
     def reject_constant(value: str) -> None:
-        raise ValueError(f"DeepSource parity {name} contains non-finite JSON value {value!r}")
+        raise ValueError(f"{name} contains non-finite JSON value {value!r}")
 
     try:
         return json.loads(
@@ -456,33 +446,7 @@ def strict_json_load(payload: bytes, name: str) -> Any:
             parse_constant=reject_constant,
         )
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise ValueError(f"DeepSource parity {name} is not valid JSON") from error
-
-
-def verify_rsa_pkcs1v15_sha256(payload: bytes, encoded_signature: Any, public_key: dict[str, Any]) -> bool:
-    if not isinstance(encoded_signature, str):
-        return False
-    try:
-        signature = base64.b64decode(encoded_signature, validate=True)
-    except ValueError:
-        return False
-    if base64.b64encode(signature).decode("ascii") != encoded_signature:
-        return False
-    modulus = int(public_key["n"], 16)
-    exponent = public_key["e"]
-    width = (modulus.bit_length() + 7) // 8
-    if len(signature) != width:
-        return False
-    signature_integer = int.from_bytes(signature, "big")
-    if signature_integer >= modulus:
-        return False
-    observed = pow(signature_integer, exponent, modulus).to_bytes(width, "big")
-    digest_info = SHA256_DIGEST_INFO_PREFIX + hashlib.sha256(payload).digest()
-    padding_size = width - len(digest_info) - 3
-    if padding_size < 8:
-        return False
-    expected = b"\x00\x01" + (b"\xff" * padding_size) + b"\x00" + digest_info
-    return hmac.compare_digest(observed, expected)
+        raise ValueError(f"{name} is not valid JSON") from error
 
 
 def load_yaml(path: Path) -> dict[str, Any]:
@@ -511,14 +475,6 @@ def workflow_event_names(events: Any) -> set[str]:
     if isinstance(events, dict):
         return {event for event in events if isinstance(event, str)}
     return set()
-
-
-def require_owner(value: Any, where: str) -> None:
-    if not isinstance(value, dict):
-        raise ValueError(f"{where} owner is not an object")
-    for key in ("owner", "command", "rule", "negative_canary"):
-        if not isinstance(value.get(key), str) or not value[key].strip():
-            raise ValueError(f"{where} lacks a non-empty {key}")
 
 
 def validate_code_quality_receipt(
@@ -674,6 +630,8 @@ def validate_common_security(root: Path) -> None:
 def validate_profile_contract(root: Path, *, as_of: dt.datetime | None = None) -> None:
     as_of = as_of or dt.datetime.now(dt.UTC)
     contract = json.loads((root / "contract/v1.json").read_text(encoding="utf-8"))
+    if set(contract) != CONTRACT_SECTIONS:
+        raise ValueError("platform contract has missing or unknown sections")
     merge_gate = contract.get("x-merge-gate-v1")
     if not isinstance(merge_gate, dict):
         raise ValueError("merge-gate v1 contract is absent")
@@ -736,25 +694,10 @@ def validate_profile_contract(root: Path, *, as_of: dt.datetime | None = None) -
         "target": "event-head",
         "trusted_metadata_only": False,
     }
-    if contract.get("x-context-owners", {}).get("CI / required") != expected_ci_owner:
-        raise ValueError("CI / required context owner is not the active profile terminal")
-    expected_coderabbit = {
-        "path": ".coderabbit.yaml",
-        "source": "exact-platform-template",
-        "profile": "assertive",
-        "label_opt_in": "ai-review-ready",
-        "review_cadence": "final-only-label-opt-in",
-        "automatic_review": False,
-        "incremental_review": False,
-        "draft_review": False,
-        "autofix": False,
-        "write_capable_finishing_touches": False,
-        "usage_based_add_on": "disabled",
-        "recurring_credit_purchases": False,
-        "automatic_credit_top_up": False,
-        "rate_limit_exhaustion": "fail-closed-wait-no-provider-pass",
-        "organization_override_readback_required": True,
-    }
+    if contract.get("x-required-contexts") != ["CI / required"] or contract.get("x-context-owners") != {
+        "CI / required": expected_ci_owner
+    }:
+        raise ValueError("CI / required is not the only required context, owned by the active profile terminal")
     expected_codex = {
         "review_cadence": "exact-head-final-only",
         "provider_pass_requires_exact_head": True,
@@ -763,24 +706,6 @@ def validate_profile_contract(root: Path, *, as_of: dt.datetime | None = None) -
         "usage_overage_permitted": False,
         "quota_exhaustion": "fail-closed-wait-no-provider-pass",
         "hosted_readback_required": True,
-    }
-    expected_deepsource = {
-        "subscription": "team-fixed-30-usd-per-month-per-contributor",
-        "deterministic_analysis_enabled": True,
-        "sca_enabled": True,
-        "fail_on_no_data_enabled": True,
-        "checked_in_deepsource_toml_enabled": True,
-        "master_ai_agents_enabled": False,
-        "automatic_ai_credit_recharge_enabled": False,
-        "ai_features_required_disabled": [
-            "ai-review",
-            "ai-autofix",
-            "enhanced-secrets-ai",
-            "pr-report-card-ai",
-        ],
-        "ai_review_context_permitted": False,
-        "hosted_feature_readback_required": True,
-        "observed_on": "2026-07-27",
     }
     expected_code_quality = {
         "state": "disabled",
@@ -832,9 +757,7 @@ def validate_profile_contract(root: Path, *, as_of: dt.datetime | None = None) -
         else None
     )
     if (
-        contract.get("x-coderabbit-policy") != expected_coderabbit
-        or contract.get("x-codex-policy") != expected_codex
-        or contract.get("x-deepsource-policy") != expected_deepsource
+        contract.get("x-codex-policy") != expected_codex
         or code_quality_static != expected_code_quality
         or not isinstance(code_quality, dict)
         or set(code_quality)
@@ -847,84 +770,6 @@ def validate_profile_contract(root: Path, *, as_of: dt.datetime | None = None) -
         or contract.get("x-dependabot-policy") != expected_dependabot
     ):
         raise ValueError("provider cost controls or Dependabot future-exemption bindings are not closed")
-    expected_invalidation = {
-        "implementation_status": "implemented-hosted-unverified",
-        "design_template": "templates/consumer/.github/workflows/invalidate-final-labels.yml",
-        "planned_consumer_path": ".github/workflows/invalidate-final-labels.yml",
-        "platform_canary_workflow": ".github/workflows/invalidate-final-labels.yml",
-        "required_source": "trusted-default-branch",
-        "hosted_readback_required": True,
-        "events": [
-            "pull_request_target:synchronize",
-            "pull_request_target:reopened",
-            "pull_request_target:converted_to_draft",
-        ],
-        "labels": ["ai-review-ready", "ci-final"],
-        "labels_only": True,
-        "required_check_contexts_invalidated": False,
-        "same_sha_lifecycle_transitions_blocked_until_external_enforcement": [
-            "closed-to-reopened",
-            "draft-to-ready",
-        ],
-    }
-    if contract.get("x-sha-invalidation-controller") != expected_invalidation:
-        raise ValueError("SHA/label invalidation controller is not implemented but hosted-unverified and fail-closed")
-    expected_finalizer = {
-        "implementation_status": "local-complete-hosted-unverified",
-        "subject_template": "templates/consumer/.github/workflows/final-subject-v1.yml",
-        "controller_template": "templates/consumer/.github/workflows/finalize-python-v1.yml",
-        "resume_template": "templates/consumer/.github/workflows/resume-finalizer-v1.yml",
-        "dispatch_action": ".github/actions/dispatch-finalizer",
-        "subject_run_name": "koios-final-subject-v1",
-        "controller_run_name": "koios-finalizer-v1",
-        "source_attestation_schema": "koios-run-source-v3",
-        "source_commit_binding": "controller-and-subject-head-sha-equal-pr-base-sha",
-        "complete_review_thread_pagination": True,
-        "complete_same_head_attempt_inventory": True,
-        "gate_job_names": {
-            "deterministic": "Platform / deterministic final evidence",
-            "security": "Platform / security evidence",
-            "coverage": "Platform / coverage evidence verification",
-        },
-        "github_caller_job_prefix_permitted": True,
-        "cross_run_singleflight": "github-actions-concurrency-repository-pr-head",
-        "cancel_in_progress": False,
-        "broad_rerun_endpoint_permitted": False,
-        "resume_mode": "automatic-workflow-run-completed-bound-to-exact-subject-run-and-attempt",
-        "hosted_readback_flags_default_false": True,
-        "codex_hosted_canary_default": "disabled",
-        "codex_native_result": "exact-current-review-body-PASS",
-        "cutover_permitted": False,
-    }
-    if contract.get("x-exact-head-finalizer") != expected_finalizer:
-        raise ValueError("exact-head finalizer contract is not local-complete, hosted-unverified, and fail-closed")
-    expected_native_provider_evidence = {
-        "provider": "DeepSource",
-        "activation": "trusted-base-.deepsource.toml",
-        "target": "exact-pull-request-head",
-        "required_configured_dependency_contexts": True,
-        "retained_signal_policy": "defense-in-depth-until-central-parity-proven",
-        "retained_sca_signals": [
-            "reachability",
-            "dynamic-risk",
-            "epss",
-            "cvss",
-            "license-compliance",
-        ],
-        "ai_review_desired_state": "disabled",
-        "ai_review_disabled_readback_required": True,
-        "ai_review_context_permitted": False,
-        "observed_ai_review_context_policy": "fail-closed-hosted-drift",
-        "ignore_disabled_test_coverage": True,
-        "fail_on_no_data_required": True,
-        "checked_in_configuration_required": True,
-        "local_wrapper_removal_gate": "hosted-exact-head-canary",
-    }
-    native_provider_evidence = (
-        contract.get("x-context-owners", {}).get("Security / required", {}).get("native_provider_evidence")
-    )
-    if native_provider_evidence != expected_native_provider_evidence:
-        raise ValueError("DeepSource AI Review owner policy is not disabled and fail-closed on hosted drift")
     blockers = merge_gate.get("release_blockers")
     deepsource_blocker = "deepsource-retain-or-replace-dispositions-and-ai-review-disabled-readback"
     code_quality_blockers = {
@@ -1467,7 +1312,6 @@ def _check_continuous_runtime(continuous_steps: list[Any]) -> None:
         or len(integrity_steps) != 1
         or integrity_steps[0].get("run") != "python -I -m pip check"
         or len(validate_steps) != 1
-        or "--structural-only" not in str(validate_steps[0].get("run", ""))
     ):
         raise ValueError("continuous validation does not provision its pinned structural runtime")
 
@@ -1476,7 +1320,7 @@ def _check_continuous_commands(continuous_steps: list[Any]) -> None:
     """Require every substantive source check in both plugin modes."""
     expected_source_commands = {
         "Reject generated workflow drift": "python scripts/generate_merge_gate_profiles.py --root . --check",
-        "Validate immutable platform contract": "python scripts/validate_ci_platform_v1.py --root . --structural-only",
+        "Validate immutable platform contract": "python scripts/validate_ci_platform_v1.py --root .",
         "Lint platform source": "python -m ruff check . --no-cache",
         "Check platform formatting": "python -m ruff format --check . --no-cache",
         "Type-check all platform scripts": "python -m mypy scripts --ignore-missing-imports",
@@ -1539,23 +1383,6 @@ def _check_source_admission(root: Path) -> None:
             )
 
 
-def _check_legacy_workflows(root: Path) -> None:
-    """Keep the replaced workflows inactive."""
-    legacy = load_yaml(root / ".github/workflows/required.yml")
-    legacy_events = legacy.get("on")
-    legacy_job = legacy.get("jobs", {}).get("required", {})
-    if (
-        legacy.get("name") != "LEGACY / inactive required integrity"
-        or legacy_events != {"workflow_dispatch": None}
-        or not isinstance(legacy_job, dict)
-        or legacy_job.get("name") == "CI / required"
-    ):
-        raise ValueError("legacy required workflow remains a competing v1 ruleset candidate")
-    reusable = load_yaml(root / ".github/workflows/reusable-final.yml")
-    if reusable.get("name") != "LEGACY / inactive reusable final evidence":
-        raise ValueError("legacy reusable workflow is not clearly deactivated for v1")
-
-
 # The checks above explain what each job must do. This digest also stops a change
 # they do not foresee, such as a disabled step or another shell. Update it only
 # with a reviewed change to the gate jobs, which are the same in every profile.
@@ -1599,7 +1426,6 @@ def validate_workflow(root: Path) -> None:
     _check_continuous_runtime(continuous_steps)
     _check_continuous_commands(continuous_steps)
     _check_source_admission(root)
-    _check_legacy_workflows(root)
 
 
 def validate_quality_map(root: Path) -> None:
@@ -1653,970 +1479,10 @@ def validate_quality_map(root: Path) -> None:
     run_quality_canaries(root, root / "contract/deterministic-quality-v1.json")
 
 
-def validate_deepsource_parity(root: Path, *, as_of: dt.datetime) -> None:
-    schema = strict_json_load(
-        (root / "contract/deepsource-parity-v1.schema.json").read_bytes(),
-        "platform schema",
-    )
-    if not isinstance(schema, dict):
-        raise ValueError("DeepSource parity platform schema is not an object")
-    signal_definition = schema.get("$defs", {}).get("signal", {})
-    required_signal_ids = {
-        "python-static-quality",
-        "ruff-transformer",
-        "sca",
-        "secrets",
-        "docker-compose-config",
-        "adapter-integrity",
-        "ai-review-readback",
-        "coverage",
-    }
-    if (
-        schema.get("properties", {}).get("schema_version", {}).get("const") != 2
-        or set(signal_definition.get("properties", {}).get("id", {}).get("enum", [])) != required_signal_ids
-    ):
-        raise ValueError("DeepSource parity schema does not cover all material signal classes")
-    expectation_contract = schema.get("x-koios-ci-canary-expectations-v1")
-    if (
-        not isinstance(expectation_contract, dict)
-        or set(expectation_contract) != {"version", "attestation", "signals"}
-        or expectation_contract.get("version") != 1
-        or not isinstance(expectation_contract.get("signals"), dict)
-        or set(expectation_contract["signals"]) != required_signal_ids
-    ):
-        raise ValueError("DeepSource platform-owned canary expectations are incomplete")
-    attestation_policy = expectation_contract["attestation"]
-    if not isinstance(attestation_policy, dict) or set(attestation_policy) != {
-        "algorithm",
-        "key_id",
-        "public_key",
-        "public_key_sha256",
-    }:
-        raise ValueError("DeepSource platform-owned attestation policy is invalid")
-    public_key = attestation_policy["public_key"]
-    if (
-        attestation_policy["algorithm"] != "rsa-pkcs1v15-sha256"
-        or attestation_policy["key_id"] != "koios-ci-deepsource-canary-2026-07"
-        or not isinstance(public_key, dict)
-        or set(public_key) != {"kty", "n", "e"}
-        or public_key.get("kty") != "RSA"
-        or public_key.get("e") != 65537
-        or not isinstance(public_key.get("n"), str)
-        or not re.fullmatch(r"[89a-f][0-9a-f]{511}", public_key["n"])
-        or not re.fullmatch(r"[0-9a-f]{64}", str(attestation_policy["public_key_sha256"]))
-        or hashlib.sha256(canonical_json_bytes(public_key)).hexdigest() != attestation_policy["public_key_sha256"]
-    ):
-        raise ValueError("DeepSource platform-owned attestation key binding is invalid")
-    canary_expectations: dict[str, dict[str, dict[str, Any]]] = expectation_contract["signals"]
-    diagnostic_digests: set[str] = set()
-    output_digests: set[str] = set()
-    for signal_id, signal_expectations in canary_expectations.items():
-        if not isinstance(signal_expectations, dict) or set(signal_expectations) != {"positive", "negative"}:
-            raise ValueError(f"DeepSource {signal_id} platform-owned canary expectations are invalid")
-        for kind, expectation in signal_expectations.items():
-            if (
-                not isinstance(expectation, dict)
-                or set(expectation)
-                != {
-                    "exit",
-                    "stdout_sha256",
-                    "stderr_sha256",
-                    "diagnostic_stream",
-                    "diagnostic_sha256",
-                }
-                or type(expectation["exit"]) is not int
-                or (kind == "positive" and expectation["exit"] != 0)
-                or (kind == "negative" and expectation["exit"] in {0, 126, 127})
-                or expectation["diagnostic_stream"] not in {"stdout", "stderr"}
-                or any(
-                    not re.fullmatch(r"[0-9a-f]{64}", str(expectation[field])) or expectation[field] == EMPTY_SHA256
-                    for field in ("stdout_sha256", "stderr_sha256", "diagnostic_sha256")
-                )
-                or expectation["diagnostic_sha256"] != expectation[f"{expectation['diagnostic_stream']}_sha256"]
-            ):
-                raise ValueError(f"DeepSource {signal_id}.{kind} platform-owned canary expectation is invalid")
-            diagnostic_digests.add(expectation["diagnostic_sha256"])
-            output_digests.update((expectation["stdout_sha256"], expectation["stderr_sha256"]))
-    if len(diagnostic_digests) != len(required_signal_ids) * 2:
-        raise ValueError("DeepSource platform-owned canary diagnostic expectations must be unique")
-    if len(output_digests) != len(required_signal_ids) * 4:
-        raise ValueError("DeepSource platform-owned canary output expectations must be unique")
-    parity = strict_json_load(
-        (root / "templates/consumer/.github/ci-platform-deepsource-parity.json").read_bytes(),
-        "consumer map",
-    )
-    if not isinstance(parity, dict):
-        raise ValueError("DeepSource parity consumer map is not an object")
-    try:
-        jsonschema.Draft202012Validator(schema).validate(parity)
-    except jsonschema.ValidationError as error:
-        field = ".".join(str(part) for part in error.absolute_path) or "root"
-        label = ""
-        path_parts = list(error.absolute_path)
-        if len(path_parts) >= 2 and path_parts[0] == "signals" and isinstance(path_parts[1], int):
-            invalid_signal = parity.get("signals", [])[path_parts[1]]
-            if isinstance(invalid_signal, dict) and invalid_signal.get("id") == "ai-review-readback":
-                label = " for AI Review"
-        raise ValueError(f"DeepSource parity schema violation{label} at {field}: {error.message}") from error
-    if parity.get("schema_version") != 2 or set(parity.get("profiles", [])) != PROFILES:
-        raise ValueError("DeepSource parity profiles are incomplete")
-    if parity.get("template_status") != "complete":
-        raise ValueError("DeepSource disposition is blocked until a complete consumer parity proof exists")
-    evidence_root_value = parity.get("evidence_root")
-    if not isinstance(evidence_root_value, str) or not evidence_root_value:
-        raise ValueError("DeepSource parity lacks evidence_root")
-    evidence_root = (root / evidence_root_value).resolve()
-    if root.resolve() not in evidence_root.parents or not evidence_root.is_dir():
-        raise ValueError("DeepSource parity evidence_root is unsafe or unavailable")
-
-    repository = parity.get("repository")
-    source_config_sha = parity.get("source_config_sha")
-    source_config_digest = parity.get("source_config_digest")
-    if not isinstance(repository, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
-        raise ValueError("DeepSource parity repository is invalid")
-    if not isinstance(source_config_sha, str) or not SHA.fullmatch(source_config_sha):
-        raise ValueError("DeepSource parity source_config_sha is not a full SHA")
-    if not isinstance(source_config_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", source_config_digest):
-        raise ValueError("DeepSource parity source_config_digest is invalid")
-
-    def parse_time(value: Any, name: str) -> dt.datetime:
-        if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", value):
-            raise ValueError(f"DeepSource parity {name} timestamp is invalid")
-        parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
-        if parsed > as_of or as_of - parsed > dt.timedelta(days=30):
-            raise ValueError(f"DeepSource parity {name} timestamp is stale or in the future")
-        return parsed
-
-    def semantic_object(value: Any, name: str) -> dict[str, Any]:
-        if not isinstance(value, dict):
-            raise ValueError(f"DeepSource parity {name} semantic payload is not an object")
-        return value
-
-    def require_exact_keys(value: dict[str, Any], keys: set[str], name: str) -> None:
-        if set(value) != keys:
-            raise ValueError(f"DeepSource parity {name} semantic fields are invalid")
-
-    def validate_source(value: Any, name: str) -> None:
-        source = semantic_object(value, f"{name}.source")
-        require_exact_keys(source, {"repository", "sha"}, f"{name}.source")
-        if source != {"repository": repository, "sha": source_config_sha}:
-            raise ValueError(f"DeepSource parity {name} source metadata does not bind the consumer")
-
-    def validate_reviewer(value: Any, name: str) -> None:
-        reviewer = semantic_object(value, f"{name}.reviewer")
-        require_exact_keys(reviewer, {"login", "id", "type"}, f"{name}.reviewer")
-        if (
-            not isinstance(reviewer["login"], str)
-            or not reviewer["login"]
-            or type(reviewer["id"]) is not int
-            or reviewer["id"] <= 0
-            or reviewer["type"] not in {"User", "App"}
-        ):
-            raise ValueError(f"DeepSource parity {name} reviewer metadata is invalid")
-
-    consumed_receipt_paths: set[Path] = set()
-
-    def receipt_bytes(value: Any, name: str) -> bytes:
-        if not isinstance(value, dict) or set(value) != {"path", "sha256", "bytes"}:
-            raise ValueError(f"DeepSource parity {name} is not a receipt")
-        relative, digest, size = value["path"], value["sha256"], value["bytes"]
-        if (
-            not isinstance(relative, str)
-            or not isinstance(digest, str)
-            or not re.fullmatch(r"[0-9a-f]{64}", digest)
-            or type(size) is not int
-            or size <= 0
-            or size > 10_000_000
-        ):
-            raise ValueError(f"DeepSource parity {name} receipt is malformed")
-        candidate = (evidence_root / relative).resolve()
-        if evidence_root not in candidate.parents or not candidate.is_file():
-            raise ValueError(f"DeepSource parity {name} receipt path is unavailable")
-        if candidate in consumed_receipt_paths:
-            raise ValueError(f"DeepSource parity {name} receipt path is reused")
-        consumed_receipt_paths.add(candidate)
-        payload = candidate.read_bytes()
-        if len(payload) != size or hashlib.sha256(payload).hexdigest() != digest:
-            raise ValueError(f"DeepSource parity {name} receipt hash or bytes mismatch")
-        return payload
-
-    def evidence_receipt(value: Any, name: str) -> dict[str, Any]:
-        payload = receipt_bytes(value, name)
-        decoded = strict_json_load(payload, name)
-        return semantic_object(decoded, name)
-
-    source_payload = evidence_receipt(parity.get("source_config_receipt"), "source_config_receipt")
-    require_exact_keys(
-        source_payload,
-        {"schema", "source", "config_digest", "analyzers", "captured_at", "reviewer"},
-        "source_config_receipt",
-    )
-    if (
-        source_payload["schema"] != "koios-ci/deepsource-source-config-v1"
-        or source_payload["config_digest"] != source_config_digest
-        or not isinstance(source_payload["analyzers"], list)
-        or not source_payload["analyzers"]
-    ):
-        raise ValueError("DeepSource parity source_config_receipt semantic binding is invalid")
-    analyzer_names: set[str] = set()
-    for analyzer in source_payload["analyzers"]:
-        analyzer = semantic_object(analyzer, "source_config_receipt.analyzer")
-        require_exact_keys(analyzer, {"name", "enabled"}, "source_config_receipt.analyzer")
-        if (
-            not isinstance(analyzer["name"], str)
-            or not analyzer["name"]
-            or not isinstance(analyzer["enabled"], bool)
-            or analyzer["name"] in analyzer_names
-        ):
-            raise ValueError("DeepSource parity source_config_receipt analyzer inventory is invalid")
-        analyzer_names.add(analyzer["name"])
-    validate_source(source_payload["source"], "source_config_receipt")
-    validate_reviewer(source_payload["reviewer"], "source_config_receipt")
-    parse_time(source_payload["captured_at"], "source_config_receipt.captured_at")
-
-    inventory_payload = evidence_receipt(parity.get("hosted_inventory_artifact"), "hosted_inventory_artifact")
-    require_exact_keys(
-        inventory_payload,
-        {
-            "schema",
-            "repository",
-            "source_sha",
-            "signal_ids",
-            "provider_app",
-            "expected_checks",
-            "disabled_checks",
-            "observed_at",
-            "reviewer",
-            "source",
-        },
-        "hosted_inventory_artifact",
-    )
-    timestamp = parity.get("hosted_inventory_observed_at")
-    expected_checks = [{"name": name, "state": "success", "app": DEEPSOURCE_APP} for name in DEEPSOURCE_EXPECTED_CHECKS]
-    disabled_checks = [
-        {"name": name, "state": "disabled", "app": DEEPSOURCE_APP} for name in DEEPSOURCE_DISABLED_CHECKS
-    ]
-    if (
-        inventory_payload["schema"] != "koios-ci/deepsource-hosted-inventory-v1"
-        or inventory_payload["repository"] != repository
-        or inventory_payload["source_sha"] != source_config_sha
-        or inventory_payload["provider_app"] != DEEPSOURCE_APP
-        or inventory_payload["expected_checks"] != expected_checks
-        or inventory_payload["disabled_checks"] != disabled_checks
-        or inventory_payload["observed_at"] != timestamp
-    ):
-        raise ValueError("DeepSource parity hosted App or check inventory semantic binding is invalid")
-    validate_source(inventory_payload["source"], "hosted_inventory_artifact")
-    validate_reviewer(inventory_payload["reviewer"], "hosted_inventory_artifact")
-    parse_time(timestamp, "hosted_inventory_observed_at")
-
-    attestation_bytes = receipt_bytes(
-        parity.get("canary_execution_attestation"),
-        "authenticated execution attestation",
-    )
-    attestation = semantic_object(
-        strict_json_load(attestation_bytes, "authenticated execution attestation"),
-        "authenticated execution attestation",
-    )
-    if canonical_json_bytes(attestation) != attestation_bytes:
-        raise ValueError("DeepSource parity authenticated execution attestation is not canonical JSON")
-    require_exact_keys(
-        attestation,
-        {
-            "schema",
-            "algorithm",
-            "key_id",
-            "public_key_sha256",
-            "payload",
-            "signature",
-        },
-        "authenticated execution attestation",
-    )
-    if (
-        attestation["schema"] != "koios-ci/deepsource-canary-attestation-v1"
-        or attestation["algorithm"] != attestation_policy["algorithm"]
-        or attestation["key_id"] != attestation_policy["key_id"]
-        or attestation["public_key_sha256"] != attestation_policy["public_key_sha256"]
-    ):
-        raise ValueError("DeepSource parity authenticated execution attestation key identity is invalid")
-    signed_payload_bytes = receipt_bytes(
-        attestation["payload"],
-        "authenticated execution attestation payload",
-    )
-    if not verify_rsa_pkcs1v15_sha256(
-        signed_payload_bytes,
-        attestation["signature"],
-        public_key,
-    ):
-        raise ValueError("DeepSource parity authenticated execution attestation signature is invalid")
-    signed_payload = semantic_object(
-        strict_json_load(signed_payload_bytes, "authenticated execution attestation payload"),
-        "authenticated execution attestation payload",
-    )
-    if canonical_json_bytes(signed_payload) != signed_payload_bytes:
-        raise ValueError("DeepSource parity authenticated execution attestation payload is not canonical JSON")
-    require_exact_keys(
-        signed_payload,
-        {
-            "schema",
-            "issuer",
-            "key_id",
-            "repository",
-            "source_sha",
-            "source_config_digest",
-            "issued_at",
-            "canaries",
-            "item_canaries",
-        },
-        "authenticated execution attestation payload",
-    )
-    if (
-        signed_payload["schema"] != "koios-ci/deepsource-canary-execution-v1"
-        or signed_payload["issuer"] != "koios-ci-platform-v1"
-        or signed_payload["key_id"] != attestation_policy["key_id"]
-        or signed_payload["repository"] != repository
-        or signed_payload["source_sha"] != source_config_sha
-        or signed_payload["source_config_digest"] != source_config_digest
-        or signed_payload["issued_at"] != timestamp
-    ):
-        raise ValueError("DeepSource parity authenticated execution attestation payload binding is invalid")
-    parse_time(signed_payload["issued_at"], "authenticated execution attestation issued_at")
-    attested_canary_values = signed_payload["canaries"]
-    if not isinstance(attested_canary_values, list):
-        raise ValueError("DeepSource parity authenticated execution attestation canaries are invalid")
-    attested_canaries: dict[tuple[str, str], dict[str, Any]] = {}
-    expected_canary_keys = {(signal_id, kind) for signal_id in required_signal_ids for kind in ("positive", "negative")}
-    for attested_canary_value in attested_canary_values:
-        attested_canary = semantic_object(
-            attested_canary_value,
-            "authenticated execution attestation canary",
-        )
-        require_exact_keys(
-            attested_canary,
-            {
-                "signal_id",
-                "canary_kind",
-                "owner",
-                "command",
-                "scope",
-                "expected_exit",
-                "actual_exit",
-                "fixture",
-                "executed_at",
-                "stdout",
-                "stderr",
-            },
-            "authenticated execution attestation canary",
-        )
-        attested_signal_id = attested_canary["signal_id"]
-        attested_kind = attested_canary["canary_kind"]
-        if not isinstance(attested_signal_id, str) or not isinstance(attested_kind, str):
-            raise ValueError("DeepSource parity authenticated execution attestation canary key is invalid")
-        key = (attested_signal_id, attested_kind)
-        if key not in expected_canary_keys or key in attested_canaries:
-            raise ValueError("DeepSource parity authenticated execution attestation canary key is invalid")
-        attested_canaries[key] = attested_canary
-    if set(attested_canaries) != expected_canary_keys:
-        raise ValueError("DeepSource parity authenticated execution attestation canary inventory is incomplete")
-    attested_item_canary_values = signed_payload["item_canaries"]
-    if not isinstance(attested_item_canary_values, list):
-        raise ValueError("DeepSource parity authenticated execution attestation item canaries are invalid")
-    attested_item_canaries: dict[tuple[str, str], dict[str, Any]] = {}
-    item_canary_fields = {
-        "schema",
-        "repository",
-        "source_sha",
-        "signal_id",
-        "provider_item_id",
-        "owner",
-        "command",
-        "fixture",
-        "stdout",
-        "stderr",
-        "diagnostic_stream",
-        "diagnostic_sha256",
-        "expected_exit",
-        "actual_exit",
-        "executed_at",
-        "attested_parent_negative_canary_sha256",
-        "reviewer",
-        "source",
-    }
-    for attested_item_value in attested_item_canary_values:
-        attested_item = semantic_object(
-            attested_item_value,
-            "authenticated execution attestation item canary",
-        )
-        require_exact_keys(
-            attested_item,
-            item_canary_fields,
-            "authenticated execution attestation item canary",
-        )
-        signal_id = attested_item["signal_id"]
-        provider_item_id = attested_item["provider_item_id"]
-        if not isinstance(signal_id, str) or not isinstance(provider_item_id, str):
-            raise ValueError("DeepSource parity authenticated execution attestation item key is invalid")
-        key = (signal_id, provider_item_id)
-        if key in attested_item_canaries:
-            raise ValueError("DeepSource parity authenticated execution attestation item key is duplicated")
-        attested_item_canaries[key] = attested_item
-
-    preconditions = parity.get("disposition_preconditions")
-    if (
-        not isinstance(preconditions, dict)
-        or set(preconditions) != {"all_signals_proven", "live_ruleset_safe", "app_subscription_readbacks"}
-        or preconditions.get("all_signals_proven") is not True
-    ):
-        raise ValueError("DeepSource disposition preconditions are not all proven")
-
-    def hosted_state_readback(value: Any, name: str, schema_name: str) -> dict[str, Any]:
-        readback = evidence_receipt(value, name)
-        require_exact_keys(
-            readback,
-            {"schema", "source", "captured_at", "authentication", "reviewer", "provider", "state"},
-            name,
-        )
-        authentication = semantic_object(readback["authentication"], f"{name}.authentication")
-        provider = semantic_object(readback["provider"], f"{name}.provider")
-        state = semantic_object(readback["state"], f"{name}.state")
-        if (
-            readback["schema"] != schema_name
-            or authentication.get("authenticated") is not True
-            or set(authentication) != {"authenticated", "method"}
-            or authentication["method"] not in {"provider-api", "authenticated-in-app-browser"}
-            or provider != {"name": "DeepSource", "app": DEEPSOURCE_APP}
-        ):
-            raise ValueError(f"DeepSource parity {name} authentication or provider identity is invalid")
-        validate_source(readback["source"], name)
-        validate_reviewer(readback["reviewer"], name)
-        parse_time(readback["captured_at"], f"{name}.captured_at")
-        return state
-
-    ruleset_state = hosted_state_readback(
-        preconditions.get("live_ruleset_safe"),
-        "live_ruleset_safe",
-        "koios-ci/deepsource-live-ruleset-readback-v1",
-    )
-    app_subscription_state = hosted_state_readback(
-        preconditions.get("app_subscription_readbacks"),
-        "app_subscription_readbacks",
-        "koios-ci/deepsource-app-subscription-readback-v1",
-    )
-    signals = parity.get("signals")
-    observed_signal_ids = (
-        {signal.get("id") for signal in signals if isinstance(signal, dict)} if isinstance(signals, list) else set()
-    )
-    if not isinstance(signals, list) or observed_signal_ids != required_signal_ids:
-        raise ValueError("DeepSource parity consumer map is incomplete")
-    if len(signals) != len(required_signal_ids):
-        raise ValueError("DeepSource parity contains duplicate signal IDs")
-    if (
-        not isinstance(inventory_payload["signal_ids"], list)
-        or set(inventory_payload["signal_ids"]) != required_signal_ids
-        or len(inventory_payload["signal_ids"]) != len(required_signal_ids)
-    ):
-        raise ValueError("DeepSource parity hosted inventory signal IDs are invalid")
-    covered_profiles: set[str] = set()
-    by_id = {str(signal["id"]): signal for signal in signals if isinstance(signal, dict)}
-    allowed_owners = {
-        "strict-mypy",
-        "ruff",
-        "osv-scanner",
-        "gitleaks",
-        "trivy",
-        "platform-adapter-integrity",
-        "provider-readback",
-        "coverage-policy",
-    }
-    provider_items_by_signal: dict[str, list[str]] = {}
-    for signal_id, signal in by_id.items():
-        if signal.get("parity_status") != "proven" or signal.get("gaps") != []:
-            raise ValueError(f"DeepSource parity {signal_id} is not proven")
-        if signal.get("outcome") not in {
-            "retain-unique-defense-in-depth",
-            "replace-proven-duplicate",
-            "disable-usage-based-ai",
-        }:
-            raise ValueError(f"DeepSource parity {signal_id} has no supported outcome")
-        if signal_id == "ai-review-readback" and signal["outcome"] != "disable-usage-based-ai":
-            raise ValueError(f"DeepSource parity {signal_id} disposition outcome is invalid")
-        if signal_id != "ai-review-readback" and signal["outcome"] not in {
-            "retain-unique-defense-in-depth",
-            "replace-proven-duplicate",
-        }:
-            raise ValueError(f"DeepSource parity {signal_id} disposition outcome is invalid")
-        for field in (
-            "central_owner",
-            "command",
-            "pinned_tool_version",
-            "pinned_config_digest",
-            "scope",
-        ):
-            value = signal.get(field)
-            if not isinstance(value, str) or not value.strip():
-                raise ValueError(f"DeepSource parity {signal_id} lacks {field}")
-        if signal["central_owner"] not in allowed_owners:
-            raise ValueError(f"DeepSource parity {signal_id} owner is not allowlisted")
-        if not re.fullmatch(r"[0-9a-f]{64}", str(signal["pinned_config_digest"])):
-            raise ValueError(f"DeepSource parity {signal_id} has invalid pinned_config_digest")
-        inventory = evidence_receipt(signal.get("hosted_inventory"), f"{signal_id}.hosted_inventory")
-        inventory_keys = {
-            "schema",
-            "repository",
-            "source_sha",
-            "signal_id",
-            "provider_signal_id",
-            "provider_app",
-            "provider_check_names",
-            "observed_at",
-            "reviewer",
-            "source",
-        }
-        if signal_id in {"python-static-quality", "sca"}:
-            inventory_keys.add("provider_item_ids")
-        require_exact_keys(
-            inventory,
-            inventory_keys,
-            f"{signal_id}.hosted_inventory",
-        )
-        if (
-            inventory["schema"] != "koios-ci/deepsource-signal-inventory-v1"
-            or inventory["repository"] != repository
-            or inventory["source_sha"] != source_config_sha
-            or inventory["signal_id"] != signal_id
-            or not isinstance(inventory["provider_signal_id"], str)
-            or not inventory["provider_signal_id"]
-            or inventory["provider_app"] != DEEPSOURCE_APP
-            or inventory["provider_check_names"] != DEEPSOURCE_SIGNAL_CHECKS[signal_id]
-            or inventory["observed_at"] != timestamp
-        ):
-            raise ValueError(f"DeepSource parity {signal_id} hosted App or check inventory binding is invalid")
-        validate_source(inventory["source"], f"{signal_id}.hosted_inventory")
-        validate_reviewer(inventory["reviewer"], f"{signal_id}.hosted_inventory")
-        parse_time(inventory["observed_at"], f"{signal_id}.hosted_inventory.observed_at")
-        if signal_id in {"python-static-quality", "sca"}:
-            provider_item_ids = inventory.get("provider_item_ids")
-            if (
-                not isinstance(provider_item_ids, list)
-                or not provider_item_ids
-                or any(not isinstance(item, str) or not item for item in provider_item_ids)
-                or len(set(provider_item_ids)) != len(provider_item_ids)
-            ):
-                raise ValueError(f"DeepSource parity {signal_id} hosted rule/capability inventory is invalid")
-            provider_items_by_signal[signal_id] = provider_item_ids
-
-        for kind in ("positive", "negative"):
-            field = f"{kind}_canary"
-            expectation = canary_expectations[signal_id][kind]
-            canary = evidence_receipt(signal.get(field), f"{signal_id}.{field}")
-            require_exact_keys(
-                canary,
-                {
-                    "schema",
-                    "signal_id",
-                    "canary_kind",
-                    "owner",
-                    "expected_exit",
-                    "actual_exit",
-                    "fixture",
-                    "executed_at",
-                    "stdout",
-                    "stderr",
-                    "reviewer",
-                    "source",
-                },
-                f"{signal_id}.{field}",
-            )
-            if (
-                canary["schema"] != "koios-ci/deepsource-canary-result-v1"
-                or canary["signal_id"] != signal_id
-                or canary["canary_kind"] != kind
-            ):
-                raise ValueError(f"DeepSource parity {signal_id}.{field} signal_id or kind is invalid")
-            owner = semantic_object(canary["owner"], f"{signal_id}.{field}.owner")
-            require_exact_keys(owner, {"tool", "version", "config_digest"}, f"{signal_id}.{field}.owner")
-            if owner != {
-                "tool": signal["central_owner"],
-                "version": signal["pinned_tool_version"],
-                "config_digest": signal["pinned_config_digest"],
-            }:
-                raise ValueError(f"DeepSource parity {signal_id}.{field} owner version or config_digest is invalid")
-            expected_exit = canary["expected_exit"]
-            actual_exit = canary["actual_exit"]
-            if (
-                type(expected_exit) is not int
-                or type(actual_exit) is not int
-                or actual_exit != expected_exit
-                or expected_exit != expectation["exit"]
-            ):
-                raise ValueError(f"DeepSource parity {signal_id}.{field} expected_exit or actual_exit is invalid")
-            receipt_bytes(canary["fixture"], f"{signal_id}.{field}.fixture")
-            observed_output_digests: dict[str, str] = {}
-            for stream in ("stdout", "stderr"):
-                output_receipt = canary[stream]
-                if not isinstance(output_receipt, dict):
-                    raise ValueError(f"DeepSource parity {signal_id}.{field} {stream} output is not a receipt")
-                output_bytes = receipt_bytes(output_receipt, f"{signal_id}.{field}.{stream}")
-                observed_output_digests[stream] = hashlib.sha256(output_bytes).hexdigest()
-                if observed_output_digests[stream] != expectation[f"{stream}_sha256"]:
-                    raise ValueError(
-                        f"DeepSource parity {signal_id}.{field} {stream} output does not match "
-                        "the platform-owned expectation"
-                    )
-            diagnostic_stream = expectation["diagnostic_stream"]
-            if observed_output_digests[diagnostic_stream] != expectation["diagnostic_sha256"]:
-                raise ValueError(f"DeepSource parity {signal_id}.{field} diagnostic proof is invalid")
-            parse_time(canary["executed_at"], f"{signal_id}.{field}.executed_at")
-            validate_source(canary["source"], f"{signal_id}.{field}")
-            validate_reviewer(canary["reviewer"], f"{signal_id}.{field}")
-            attested_canary = attested_canaries[(signal_id, kind)]
-            expected_attested_canary = {
-                key: canary[key]
-                for key in (
-                    "signal_id",
-                    "canary_kind",
-                    "owner",
-                    "expected_exit",
-                    "actual_exit",
-                    "fixture",
-                    "executed_at",
-                    "stdout",
-                    "stderr",
-                )
-            }
-            expected_attested_canary["command"] = signal["command"]
-            expected_attested_canary["scope"] = signal["scope"]
-            if attested_canary != expected_attested_canary:
-                raise ValueError(
-                    f"DeepSource parity {signal_id}.{field} is not bound by the authenticated execution attestation"
-                )
-    expected_attested_item_keys = {
-        (signal_id, provider_item_id)
-        for signal_id in ("python-static-quality", "sca")
-        for provider_item_id in provider_items_by_signal.get(signal_id, [])
-    }
-    if set(attested_item_canaries) != expected_attested_item_keys:
-        raise ValueError(
-            "DeepSource parity authenticated execution attestation item inventory does not exactly match "
-            "the hosted static-rule and SCA capability inventories"
-        )
-    retain_deepsource = any(
-        signal_id != "ai-review-readback" and signal.get("outcome") == "retain-unique-defense-in-depth"
-        for signal_id, signal in by_id.items()
-    )
-    expected_ruleset_state = {
-        "transition_safe": True,
-        "required_context": "Security / required",
-        "deepsource_required": retain_deepsource,
-    }
-    expected_app_subscription_state = (
-        {
-            "app_state": "retained",
-            "subscription_state": "team-fixed-active",
-            "usage_based_ai_enabled": False,
-        }
-        if retain_deepsource
-        else {
-            "app_state": "removed",
-            "subscription_state": "cancelled",
-            "usage_based_ai_enabled": False,
-        }
-    )
-    if ruleset_state != expected_ruleset_state or app_subscription_state != expected_app_subscription_state:
-        raise ValueError("DeepSource parity hosted ruleset/App/subscription readbacks contradict the disposition")
-
-    def validate_replacement_mappings(
-        signal: dict[str, Any],
-        signal_id: str,
-        mapping_field: str,
-        expected_items: set[str],
-    ) -> None:
-        if signal.get("outcome") != "replace-proven-duplicate":
-            return
-        mappings = signal.get(mapping_field)
-        if not isinstance(mappings, list) or len(mappings) != len(expected_items):
-            raise ValueError(f"DeepSource parity {signal_id} replacement mapping is incomplete")
-        observed_items: set[str] = set()
-        for index, mapping_value in enumerate(mappings):
-            mapping = semantic_object(mapping_value, f"{signal_id}.{mapping_field}[{index}]")
-            require_exact_keys(
-                mapping,
-                {"provider_item_id", "central_owner", "negative_canary"},
-                f"{signal_id}.{mapping_field}[{index}]",
-            )
-            provider_item_id = mapping["provider_item_id"]
-            if (
-                not isinstance(provider_item_id, str)
-                or provider_item_id not in expected_items
-                or provider_item_id in observed_items
-                or mapping["central_owner"] != signal["central_owner"]
-            ):
-                raise ValueError(f"DeepSource parity {signal_id} replacement mapping item or owner is invalid")
-            observed_items.add(provider_item_id)
-            canary = evidence_receipt(
-                mapping["negative_canary"],
-                f"{signal_id}.{mapping_field}[{index}].negative_canary",
-            )
-            require_exact_keys(
-                canary,
-                {
-                    "schema",
-                    "repository",
-                    "source_sha",
-                    "signal_id",
-                    "provider_item_id",
-                    "owner",
-                    "command",
-                    "fixture",
-                    "stdout",
-                    "stderr",
-                    "diagnostic_stream",
-                    "expected_exit",
-                    "actual_exit",
-                    "executed_at",
-                    "diagnostic_sha256",
-                    "attested_parent_negative_canary_sha256",
-                    "reviewer",
-                    "source",
-                },
-                f"{signal_id}.{mapping_field}[{index}].negative_canary",
-            )
-            owner = semantic_object(canary["owner"], f"{signal_id}.{mapping_field}[{index}].owner")
-            require_exact_keys(
-                owner,
-                {"tool", "version", "config_digest"},
-                f"{signal_id}.{mapping_field}[{index}].owner",
-            )
-            expected_owner = {
-                "tool": signal["central_owner"],
-                "version": signal["pinned_tool_version"],
-                "config_digest": signal["pinned_config_digest"],
-            }
-            output_bytes = {
-                stream: receipt_bytes(
-                    canary[stream],
-                    f"{signal_id}.{mapping_field}[{index}].negative_canary.{stream}",
-                )
-                for stream in ("stdout", "stderr")
-            }
-            receipt_bytes(
-                canary["fixture"],
-                f"{signal_id}.{mapping_field}[{index}].negative_canary.fixture",
-            )
-            diagnostic_stream = canary["diagnostic_stream"]
-            if (
-                canary["schema"] != "koios-ci/deepsource-disposition-negative-canary-v1"
-                or canary["repository"] != repository
-                or canary["source_sha"] != source_config_sha
-                or canary["signal_id"] != signal_id
-                or canary["provider_item_id"] != provider_item_id
-                or owner != expected_owner
-                or canary["command"] != signal["command"]
-                or type(canary["expected_exit"]) is not int
-                or type(canary["actual_exit"]) is not int
-                or canary["expected_exit"] in {0, 126, 127}
-                or canary["actual_exit"] != canary["expected_exit"]
-                or diagnostic_stream not in {"stdout", "stderr"}
-                or not re.fullmatch(r"[0-9a-f]{64}", str(canary["diagnostic_sha256"]))
-                or canary["diagnostic_sha256"] == EMPTY_SHA256
-                or canary["diagnostic_sha256"]
-                != hashlib.sha256(output_bytes.get(str(diagnostic_stream), b"")).hexdigest()
-                or canary["attested_parent_negative_canary_sha256"] != signal["negative_canary"]["sha256"]
-            ):
-                raise ValueError(f"DeepSource parity {signal_id} replacement negative canary is invalid")
-            parse_time(canary["executed_at"], f"{signal_id}.{mapping_field}[{index}].executed_at")
-            validate_source(canary["source"], f"{signal_id}.{mapping_field}[{index}]")
-            validate_reviewer(canary["reviewer"], f"{signal_id}.{mapping_field}[{index}]")
-            if attested_item_canaries.get((signal_id, provider_item_id)) != canary:
-                raise ValueError(
-                    f"DeepSource parity {signal_id} replacement item canary is not bound by the signed attestation"
-                )
-        if observed_items != expected_items:
-            raise ValueError(f"DeepSource parity {signal_id} replacement mapping is incomplete")
-
-    python_static = by_id["python-static-quality"]
-    if (
-        not all(
-            isinstance(python_static.get(field), str) and python_static[field]
-            for field in ("severity_threshold", "quality_threshold")
-        )
-        or not isinstance(python_static.get("rule_ids"), list)
-        or not python_static["rule_ids"]
-        or any(not isinstance(rule_id, str) or not rule_id for rule_id in python_static["rule_ids"])
-        or len(set(python_static["rule_ids"])) != len(python_static["rule_ids"])
-        or python_static["rule_ids"] != provider_items_by_signal.get("python-static-quality")
-    ):
-        raise ValueError("DeepSource parity python-static-quality lacks hosted rule inventory")
-    validate_replacement_mappings(
-        python_static,
-        "python-static-quality",
-        "rule_mappings",
-        set(python_static["rule_ids"]),
-    )
-    ruff = by_id["ruff-transformer"]
-    ruff_fields = ("transformer_version", "ruff_version", "config_digest")
-    if not all(isinstance(ruff.get(field), str) and ruff[field] for field in ruff_fields):
-        raise ValueError("DeepSource parity ruff-transformer lacks version/config evidence")
-    if not re.fullmatch(r"[0-9a-f]{64}", str(ruff["config_digest"])):
-        raise ValueError("DeepSource parity ruff-transformer config_digest is invalid")
-    sca = by_id["sca"]
-    if set(provider_items_by_signal.get("sca", [])) != DEEPSOURCE_SCA_CAPABILITIES:
-        raise ValueError("DeepSource parity SCA hosted capability inventory is incomplete")
-    validate_replacement_mappings(sca, "sca", "capability_mappings", DEEPSOURCE_SCA_CAPABILITIES)
-    manifests = sca.get("manifests")
-    if not isinstance(manifests, list) or not manifests:
-        raise ValueError("DeepSource parity has no SCA manifest coverage")
-    required_manifest_profiles = {
-        "requirements.txt": {"python", "critical-ml"},
-        "constraints.txt": {"python", "critical-ml"},
-        "requirements-core-next.txt": {"python", "critical-ml"},
-        "requirements-compat-ag.txt": {"critical-ml"},
-        "requirements-maintenance.txt": {"baseline", "python", "critical-ml"},
-        "package-lock.json": {"node"},
-        "powershell.lock.json": {"powershell"},
-    }
-    manifest_profiles: dict[str, set[str]] = {}
-    for manifest in manifests:
-        if not isinstance(manifest, dict):
-            raise ValueError("DeepSource parity SCA manifest is malformed")
-        if not isinstance(manifest.get("path"), str) or not manifest["path"].strip():
-            raise ValueError("DeepSource parity SCA manifest lacks path")
-        profiles = manifest.get("profiles")
-        if not isinstance(profiles, list) or not set(profiles) <= PROFILES or not profiles:
-            raise ValueError("DeepSource parity SCA manifest profiles are invalid")
-        if manifest["path"] in manifest_profiles:
-            raise ValueError("DeepSource parity SCA manifest path is duplicated")
-        manifest_profiles[manifest["path"]] = set(profiles)
-        covered_profiles.update(profiles)
-        graph = evidence_receipt(manifest.get("resolved_graph"), "sca.resolved_graph")
-        require_exact_keys(
-            graph,
-            {"schema", "manifest", "profiles", "source", "packages"},
-            "sca.resolved_graph",
-        )
-        if (
-            graph["schema"] != "koios-ci/resolved-dependency-graph-v1"
-            or graph["manifest"] != manifest["path"]
-            or graph["profiles"] != profiles
-            or not isinstance(graph["packages"], list)
-            or not graph["packages"]
-        ):
-            raise ValueError("DeepSource parity SCA resolved graph manifest/profile binding is invalid")
-        validate_source(graph["source"], "sca.resolved_graph")
-        packages: list[dict[str, str]] = []
-        for package in graph["packages"]:
-            package = semantic_object(package, "sca.resolved_graph.package")
-            require_exact_keys(package, {"name", "version", "purl"}, "sca.resolved_graph.package")
-            if not all(isinstance(package[key], str) and package[key] for key in package):
-                raise ValueError("DeepSource parity SCA resolved package is invalid")
-            packages.append(package)
-        sbom = evidence_receipt(manifest.get("sbom"), "sca.sbom")
-        if (
-            sbom.get("bomFormat") != "CycloneDX"
-            or sbom.get("specVersion") not in {"1.5", "1.6"}
-            or not isinstance(sbom.get("version"), int)
-            or sbom["version"] < 1
-            or not isinstance(sbom.get("metadata"), dict)
-            or not isinstance(sbom.get("components"), list)
-        ):
-            raise ValueError("DeepSource parity SCA SBOM is not valid CycloneDX-shaped evidence")
-        properties = sbom["metadata"].get("properties")
-        expected_properties = [
-            {"name": "koios:manifest", "value": manifest["path"]},
-            {"name": "koios:profiles", "value": ",".join(profiles)},
-        ]
-        if properties != expected_properties:
-            raise ValueError("DeepSource parity SCA SBOM manifest/profile binding is invalid")
-        sbom_packages = [
-            {key: component.get(key) for key in ("name", "version", "purl")}
-            for component in sbom["components"]
-            if isinstance(component, dict) and component.get("type") == "library"
-        ]
-        if sbom_packages != packages:
-            raise ValueError("DeepSource parity SCA graph and SBOM resolved packages differ")
-    if sca.get("canonical_constraints") != "constraints.txt":
-        raise ValueError("DeepSource parity SCA canonical constraints binding is invalid")
-    if any(manifest_profiles.get(path) != profiles for path, profiles in required_manifest_profiles.items()):
-        raise ValueError("DeepSource parity SCA core-next, compat-ag, or maintenance manifest closure is incomplete")
-    optional_conda_surfaces = sca.get("optional_conda_surfaces")
-    if not isinstance(optional_conda_surfaces, list) or len(optional_conda_surfaces) != 3:
-        raise ValueError("DeepSource parity optional Conda surface inventory is incomplete")
-    conda_presence: dict[str, bool] = {}
-    for surface in optional_conda_surfaces:
-        if (
-            not isinstance(surface, dict)
-            or set(surface) != {"path", "present"}
-            or surface.get("path") in conda_presence
-            or type(surface.get("present")) is not bool
-        ):
-            raise ValueError("DeepSource parity optional Conda surface inventory is invalid")
-        conda_presence[str(surface["path"])] = surface["present"]
-    if set(conda_presence) != {"environment.yml", "environment.yaml", "conda-lock.yml"}:
-        raise ValueError("DeepSource parity optional Conda surface inventory is invalid")
-    if any((path in manifest_profiles) != present for path, present in conda_presence.items()):
-        raise ValueError("DeepSource parity present Conda surface lacks SCA evidence")
-    if covered_profiles != PROFILES:
-        raise ValueError("DeepSource parity does not cover every active profile")
-    secrets = by_id["secrets"]
-    if (
-        not isinstance(secrets.get("scan_scope"), list)
-        or not secrets["scan_scope"]
-        or not isinstance(secrets.get("provider_trigger_gaps"), list)
-        or set(secrets["provider_trigger_gaps"]) != {"documentation", "configuration"}
-        or len(secrets["provider_trigger_gaps"]) != 2
-    ):
-        raise ValueError("DeepSource parity secrets lacks scan scope or docs/config provider trigger gaps")
-    docker = by_id["docker-compose-config"]
-    if not isinstance(docker.get("config_scope"), list) or not docker["config_scope"]:
-        raise ValueError("DeepSource parity Docker/Compose/config scope is absent")
-    adapter = by_id["adapter-integrity"]
-    if adapter.get("hosted_app") != DEEPSOURCE_APP or not re.fullmatch(
-        r"[0-9a-f]{64}", str(adapter.get("adapter_contract_digest"))
-    ):
-        raise ValueError("DeepSource parity adapter-integrity App or contract binding is invalid")
-    ai_review = by_id["ai-review-readback"]
-    if (
-        ai_review.get("outcome") != "disable-usage-based-ai"
-        or ai_review.get("enabled_readback") is not False
-        or ai_review.get("disabled_readback") is not True
-    ):
-        raise ValueError("DeepSource parity AI Review must prove disabled state")
-    for readback_type in ("app", "subscription", "target"):
-        field = f"{readback_type}_readback"
-        readback = evidence_receipt(ai_review.get(field), f"ai-review-readback.{field}")
-        require_exact_keys(
-            readback,
-            {"schema", "repository", "signal_id", "observed_at", "state", "reviewer", "source"},
-            f"ai-review-readback.{field}",
-        )
-        state = semantic_object(readback["state"], f"ai-review-readback.{field}.state")
-        if (
-            readback["schema"] != f"koios-ci/deepsource-{readback_type}-readback-v1"
-            or readback["repository"] != repository
-            or readback["signal_id"] != "ai-review-readback"
-            or readback["observed_at"] != timestamp
-            or state != {"enabled": False}
-        ):
-            raise ValueError(f"DeepSource parity AI Review {field} contradicts disabled state")
-        validate_source(readback["source"], f"ai-review-readback.{field}")
-        validate_reviewer(readback["reviewer"], f"ai-review-readback.{field}")
-        parse_time(readback["observed_at"], f"ai-review-readback.{field}.observed_at")
-    coverage = by_id["coverage"]
-    if not isinstance(coverage.get("applicable"), bool):
-        raise ValueError("DeepSource parity coverage applicability is absent")
-    if coverage["applicable"] is False and not isinstance(coverage.get("not_applicable_reason"), str):
-        raise ValueError("DeepSource parity coverage not-applicable readback is absent")
-
-
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--as-of")
-    parser.add_argument(
-        "--structural-only",
-        action="store_true",
-        help="Validate checked-in structure without claiming hosted parity evidence.",
-    )
     args = parser.parse_args()
     try:
         raw_as_of = args.as_of or dt.datetime.now(dt.UTC).isoformat()
@@ -2628,17 +1494,6 @@ def main() -> int:
         validate_first_release_scope(json.loads((args.root / "contract/v1.json").read_text(encoding="utf-8")))
         validate_common_security(args.root)
         validate_quality_map(args.root)
-        if args.structural_only:
-            schema = json.loads((args.root / "contract/deepsource-parity-v1.schema.json").read_text(encoding="utf-8"))
-            parity = json.loads(
-                (args.root / "templates/consumer/.github/ci-platform-deepsource-parity.json").read_text(
-                    encoding="utf-8"
-                )
-            )
-            jsonschema.Draft202012Validator.check_schema(schema)
-            jsonschema.Draft202012Validator(schema).validate(parity)
-        else:
-            validate_deepsource_parity(args.root, as_of=as_of)
         validate_publication_boundary(args.root)
     except (OSError, ValueError, json.JSONDecodeError, yaml.YAMLError) as error:
         print(str(error), file=sys.stderr)

@@ -202,29 +202,6 @@ select = ["E", "F"]
     assert module._protected_pyproject_tools(base) != module._protected_pyproject_tools(weakened)
 
 
-def test_coderabbit_configuration_is_exact_protected_policy() -> None:
-    module = load_module("policy_non_regression_coderabbit")
-    assert ".coderabbit.yaml" in module.EXACT_PROTECTED_CONFIGS
-
-
-@pytest.mark.parametrize("change", ["add", "delete", "replace"])
-def test_npm_scope_changes_require_a_migration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
-    module = load_module("policy_non_regression_npm")
-    name = ".github/ci-platform-deepsource-npm.toml"
-    original = b'version = 1\n[targets]\n"package.json" = "demo1"\n'
-    monkeypatch.setattr(
-        module,
-        "_git_blob",
-        lambda root, sha, path, required: contents[sha] if path == name else None,
-    )
-    contents = {
-        "d" * 40: None if change == "add" else original,
-        "e" * 40: None if change == "delete" else b"version = 1\n[targets]\n",
-    }
-    with pytest.raises(ValueError, match="audited platform migration"):
-        module.validate_protected_configs(tmp_path, "d" * 40, "e" * 40)
-
-
 FLOORS = "coverage:\n  global_floor: {0}\n  diff_floor: {1}\n  critical_patch: {{target: {1}, paths: {2}}}\n"
 
 
@@ -292,6 +269,25 @@ def test_a_first_pyproject_may_hold_only_unprotected_sections(target: Target, to
     target.write("pyproject.toml", '[project]\nname = "example"\n' + tool)
     result = target.compare(base, target.commit())
     assert (result.returncode == 0) is accepted, result.stderr
+
+
+@pytest.mark.parametrize("change", ["add", "edit", "remove"])
+@pytest.mark.parametrize("name", ["ruff.toml", "setup.cfg"])
+def test_a_protected_tool_file_may_not_change(target: Target, name: str, change: str) -> None:
+    path = target.root / name
+    if change == "add":
+        path.unlink(missing_ok=True)
+    else:
+        target.write(name, "# before\n")
+    base = target.commit()
+    assert target.compare(base, base).returncode == 0
+    if change == "remove":
+        path.unlink()
+    else:
+        target.write(name, "# after\n")
+    result = target.compare(base, target.commit())
+    assert result.returncode != 0
+    assert f"without an audited platform migration: {name}" in result.stderr
 
 
 @pytest.mark.parametrize("name", ["quality_debt.yml", "ruff.toml", ".github/ci-platform-test-policy.json"])
