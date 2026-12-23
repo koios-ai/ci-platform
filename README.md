@@ -284,8 +284,12 @@ does not extend the merge policy's list of dependency paths.
 
 ### Live review evidence
 
-One workflow run carries both the quality lanes and the review evidence.
-Drafts run the quality lanes too. The two review jobs start only after
+One workflow run carries both the quality lanes and the review evidence. The
+first attempt for a draft runs only the scope and the fast checks. Then
+`final-candidate` fails on purpose, and every later lane is skipped. "Re-run
+failed jobs" repeats that job and everything after it, so the full work runs once.
+This stop only saves runner time: any later attempt runs every lane, and the
+review jobs reject a pull request that is still a draft. They start only after
 deterministic checks, security, isolated runtime and coverage succeed. They run
 `scripts/review_evidence.py` from the immutable platform checkout with the
 job's read-only token and never check out target code. Nothing waits, polls,
@@ -340,11 +344,18 @@ REST and GraphQL copies and blocks when anyone else ever edited it. Codex
 keeps one summary per pull request, so continue in a new pull request after
 such an edit.
 
-To finish a pull request, mark it ready and wait for the Codex review. Then use
+To finish a draft, mark it ready and wait for the Codex review. Then use
 GitHub's "Re-run failed jobs" on the newest gate run. GitHub keeps the results
 that already passed, so `findings-resolved` reads the Codex evidence again. If
-a new review is needed, repeat the re-run afterwards. Closing and reopening the
-pull request starts a complete run.
+a new review is needed, repeat the re-run afterwards. To see the tests of a
+draft earlier, re-run its failed jobs; the review jobs then still block. A pull
+request opened as ready runs everything at once and needs a re-run only if the
+Codex review was not finished in time. Closing and reopening the pull request
+starts a new run.
+
+The scope, admission, review and final jobs use the one-CPU runner
+`ubuntu-slim`, because they never build, test or scan target code. Its label
+follows GitHub's current Ubuntu image. Python stays pinned by `setup-python`.
 
 The Codex signal follows recorded output, not a documented contract. A changed
 format blocks. The GraphQL reads, the partial re-run and GitHub's use of its
@@ -901,7 +912,8 @@ A retry or PR change detected
 after dispatch blocks the handoff but does not cancel the controller.
 Revalidate independently before publishing. The broad GitHub rerun
 endpoint remains forbidden because it cannot target an exact attempt safely.
-Only the source-bound merge gate may re-run its failed review jobs. They
+Only the source-bound merge gate may re-run the failed jobs of its newest run.
+Its quality lanes stay bound to the exact head and base. Its review jobs
 reject a superseded attempt and read all evidence again.
 
 `ci-final` starts deterministic final evidence; it does not directly start AI

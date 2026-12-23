@@ -117,7 +117,7 @@ def test_policy_explicitly_rejects_fork_pull_requests() -> None:
         module.evaluate(context)
 
 
-def test_policy_runs_quality_lanes_on_drafts_but_never_on_a_ready_transition() -> None:
+def test_policy_admits_and_reports_drafts_but_never_a_ready_transition() -> None:
     """Catches ready-for-review activity synthesizing admission or a malformed draft flag passing."""
     module = load_policy()
     context = pull_request_context(default_profile="python")
@@ -125,8 +125,10 @@ def test_policy_runs_quality_lanes_on_drafts_but_never_on_a_ready_transition() -
         context["event"]["pull_request"]["draft"] = draft
         result = module.evaluate(context)
         assert result["admitted"] is True and result["blocker"] == ""
+        assert result["draft"] is draft
     context["event"]["pull_request"]["draft"] = None
-    assert module.evaluate(context)["blocker"] == "draft-to-ready-hosted-rerun-canary"
+    result = module.evaluate(context)
+    assert result["blocker"] == "draft-to-ready-hosted-rerun-canary" and result["draft"] is True
     context["event"]["pull_request"]["draft"] = False
     context["event"]["action"] = "ready_for_review"
     result = module.evaluate(context)

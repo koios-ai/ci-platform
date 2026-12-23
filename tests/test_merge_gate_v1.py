@@ -1852,6 +1852,89 @@ def test_final_candidate_blocks_false_and_allows_true_without_inverting_admissio
             assert "needs.final-candidate.outputs.admitted == 'true'" in job["if"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="runs the job's own bash step")
+@pytest.mark.parametrize(
+    ("admitted", "draft", "attempt", "passes"),
+    [
+        ("true", "false", "1", True),
+        ("true", "true", "2", True),
+        ("true", "true", "1", False),
+        ("true", "", "1", False),
+        ("false", "false", "1", False),
+        ("false", "true", "2", False),
+        ("", "false", "2", False),
+    ],
+)
+def test_admission_stops_only_the_first_attempt_of_a_draft(
+    admitted: str, draft: str, attempt: str, passes: bool
+) -> None:
+    """Catches a draft spending the heavy lanes, or a re-run that could never finish it."""
+    values = {
+        "needs.fast-scope.outputs.admitted": admitted,
+        "needs.fast-scope.outputs.blocker": "example",
+        "needs.fast-scope.outputs.draft": draft,
+        "github.run_attempt": attempt,
+    }
+    for workflow_name in PROFILE_WORKFLOWS.values():
+        jobs = yaml.safe_load((ROOT / ".github/workflows" / workflow_name).read_text(encoding="utf-8"))["jobs"]
+        script = jobs["final-candidate"]["steps"][0]["run"]
+        for name, value in values.items():
+            script = script.replace("${{ " + name + " }}", value)
+        assert "${{" not in script
+        result = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True, check=False)
+        assert (result.returncode == 0) is passes
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="runs the job's own bash step")
+@pytest.mark.parametrize("result", ["skipped", "failure", "cancelled", ""])
+def test_terminal_job_needs_every_lane_to_have_succeeded(result: str) -> None:
+    """Catches a stopped draft or a job without a runner ending in a green required context."""
+    jobs = yaml.safe_load((ROOT / ".github/workflows/merge-gate-python-v1.yml").read_text(encoding="utf-8"))["jobs"]
+    terminal = jobs["merge"]
+
+    def passes(results: dict[str, str]) -> bool:
+        script = terminal["steps"][0]["run"].replace("${{ needs.final-candidate.outputs.admitted }}", "true")
+        for job_id, value in results.items():
+            script = script.replace("${{ needs." + job_id + ".result }}", value)
+        assert "${{" not in script
+        return subprocess.run(["bash", "-e", "-c", script], capture_output=True, check=False).returncode == 0
+
+    success = dict.fromkeys(terminal["needs"], "success")
+    assert passes(success)
+    for job_id in terminal["needs"]:
+        assert not passes({**success, job_id: result})
+
+
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    [
+        ("attempt", "admission differs"),
+        ("no-stop", "admission differs"),
+        ("draft-output", "authoritative scope"),
+        ("docker-lane", "unexpected runner"),
+        ("small-job", "unexpected runner"),
+    ],
+)
+def test_validator_pins_the_draft_stop_and_the_runners(mutation: str, message: str) -> None:
+    """Catches a draft that skips the stop as a success, or target code on the shared small runner."""
+    validator = load_validator()
+    jobs = yaml.safe_load((ROOT / ".github/workflows/merge-gate-python-v1.yml").read_text(encoding="utf-8"))["jobs"]
+    validator._check_admission(jobs)
+    step = jobs["final-candidate"]["steps"][0]
+    if mutation == "attempt":
+        step["run"] = step["run"].replace("== '1'", "== '2'")
+    elif mutation == "no-stop":
+        step["if"] = "needs.fast-scope.outputs.draft == 'false'"
+    elif mutation == "draft-output":
+        jobs["fast-scope"]["outputs"]["draft"] = "false"
+    elif mutation == "docker-lane":
+        jobs["runtime-evidence"]["runs-on"] = "ubuntu-slim"
+    else:
+        jobs["merge"]["runs-on"] = "ubuntu-latest"
+    with pytest.raises(ValueError, match=message):
+        validator._check_admission(jobs)
+
+
 def test_non_final_candidates_cannot_launch_profile_commands() -> None:
     """Catches draft/initial runs escaping the bounded deterministic-plus-secret fast lane."""
     for workflow_name in PROFILE_WORKFLOWS.values():
@@ -2761,7 +2844,9 @@ def test_validator_compares_the_gate_jobs_with_the_reviewed_ones(tmp_path: Path,
     else:
         workflow["defaults"] = {"run": {"shell": "true {0}"}}
     path.write_text(yaml.safe_dump(workflow), encoding="utf-8")
-    with pytest.raises(ValueError, match=r"differ from the reviewed ones|unexpected or missing workflow settings"):
+    with pytest.raises(
+        ValueError, match=r"differ from the reviewed ones|unexpected or missing workflow settings|unexpected runner"
+    ):
         validator._validate_merge_gate(path, "python")
 
 

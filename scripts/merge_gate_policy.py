@@ -225,7 +225,8 @@ def dependency_paths(changed_files: Any) -> set[str] | None:
 def _pull_request_blocker(context: dict[str, Any], event: dict[str, Any], profile: str) -> tuple[str, str]:
     """Return the blocker, if any, and the diagnostic Dependabot digest."""
     pull_request = event["pull_request"]
-    # Drafts run the quality lanes. The live review readers reject a draft.
+    # A draft is admitted here. The admission job stops its first attempt, and the
+    # live review readers reject a pull request that is still a draft.
     if type(pull_request.get("draft")) is not bool or event.get("action") == "ready_for_review":
         return "draft-to-ready-hosted-rerun-canary", ""
     runtime = _mapping(context.get("runtime", {}), "runtime")
@@ -263,6 +264,7 @@ def evaluate(context: dict[str, Any]) -> dict[str, Any]:
     result: dict[str, Any] = {
         "profile": profile,
         "admitted": False,
+        "draft": False,
         "dependabot_scope_digest": "",
         **lanes,
     }
@@ -306,6 +308,7 @@ def evaluate(context: dict[str, Any]) -> dict[str, Any]:
         {
             "head_sha": head_sha,
             "base_sha": base_sha,
+            "draft": pull_request.get("draft") is not False,
             "concurrency_group": f"merge-gate-v1-{profile}-{repository_id}-pr-{number}",
         }
     )
@@ -556,6 +559,7 @@ def main() -> int:
         "concurrency_group",
         "admitted",
         "blocker",
+        "draft",
         "native",
         "deterministic_status",
         "security_status",
