@@ -247,10 +247,12 @@ jobs:
         shell: bash
         env:
           CI_PROFILE: ${{ needs.fast-scope.outputs.profile }}
+          BASE_SHA: ${{ needs.fast-scope.outputs.base_sha }}
         run: >-
           python platform/scripts/profile_runner.py --execute
           --profile "$CI_PROFILE" --lane security
           --root target --platform-root platform
+          --base-sha "$BASE_SHA"
       - name: Record explicit security not-applicable
         if: needs.fast-scope.outputs.security_extension_status == 'not-applicable'
         shell: bash

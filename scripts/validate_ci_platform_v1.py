@@ -1386,7 +1386,7 @@ def _check_source_admission(root: Path) -> None:
 # The checks above explain what each job must do. This digest also stops a change
 # they do not foresee, such as a disabled step or another shell. Update it only
 # with a reviewed change to the gate jobs, which are the same in every profile.
-REVIEWED_GATE_JOBS_SHA256 = "044d3c13baea9e3a59e822fdf9b8ab22e932e4e1e3d78e6aefc01104ff6a3e90"
+REVIEWED_GATE_JOBS_SHA256 = "b6afb1cf90ada2378c3f7383cfdb55186df66f524ad599fe9d7afe4e8d5fdd7b"
 
 
 def _check_reviewed_jobs(workflow: dict[str, Any]) -> None:

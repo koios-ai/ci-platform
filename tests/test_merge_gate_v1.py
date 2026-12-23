@@ -771,9 +771,13 @@ def test_v1_contract_validator_rejects_heavy_work_smuggled_into_the_fast_lane(tm
             "closed read-only review reader",
         ),
         (
-            "          CI_PROFILE: ${{ needs.fast-scope.outputs.profile }}\n        run: >-",
-            "          CI_PROFILE: ${{ needs.fast-scope.outputs.profile }}\n"
-            "          TOKEN: ${{ github.token }}\n        run: >-",
+            "          BASE_SHA: ${{ needs.fast-scope.outputs.base_sha }}\n        run: >-\n"
+            "          python platform/scripts/profile_runner.py --execute\n"
+            '          --profile "$CI_PROFILE" --lane security',
+            "          BASE_SHA: ${{ needs.fast-scope.outputs.base_sha }}\n"
+            "          TOKEN: ${{ github.token }}\n        run: >-\n"
+            "          python platform/scripts/profile_runner.py --execute\n"
+            '          --profile "$CI_PROFILE" --lane security',
             "forbidden capability: github.token",
         ),
         (
@@ -850,6 +854,9 @@ def test_all_profile_execution_lanes_are_real_or_explicitly_not_applicable() -> 
             step for step in security["steps"] if step.get("name") == "Record explicit security not-applicable"
         )
         assert "--lane security" in required["run"]
+        # The scan reads the test folders from the protected base.
+        assert '--base-sha "$BASE_SHA"' in required["run"]
+        assert required["env"]["BASE_SHA"] == "${{ needs.fast-scope.outputs.base_sha }}"
         assert "not-applicable" in not_applicable["run"]
         assert "run_isolated_runtime.py" in raw
         assert "verify_runtime_evidence.py" in raw
