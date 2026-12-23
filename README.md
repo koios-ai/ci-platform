@@ -721,8 +721,10 @@ context is an allowlist of its Dockerfile, Linux wheel lock, three
 runtime configs, and five runtime scripts; unrelated checkout bytes never
 enter the Docker daemon context.
 
-Bandit applies every rule to every Python file outside the Git directory. This
-includes tests, so a plain `assert` in a test stops the gate.
+Bandit scans every `.py` and `.pyw` file outside the Git directory, tests
+included, with no rule switched off. A plain `assert` in a test therefore stops
+the gate. An inline `# nosec` comment still silences a finding, Bandit skips a
+file that it cannot parse, and Python under any other name is not scanned.
 
 The validator compares all managed consumer controllers and the provider evaluator
 against the templates shipped by the exact platform commit. It rejects mutable
@@ -1179,12 +1181,16 @@ covered, and its other changed lines count as missed.
 Coverage counts a statement on its first line, so a change on any later line of
 the statement counts there too. A changed Python file anywhere else, such as a
 script or a migration, stops the verification until the protected base lists its
-folder. So does a changed Python program without a `.py` ending, which is
-recognized by a `.pyw` ending or a `python` interpreter line. A file that moves
+folder. So does a changed `.pyw` file, and a changed file whose name has no
+ending and whose first line names a `python` interpreter. Python under any other
+ending, such as `run.cgi` or `tool-1.0`, is not recognized. A file that moves
 into the sources, the tests or a critical path from elsewhere counts as new in
 full. An unchanged file that moves within one of them keeps its state: no line
-counts as changed, even if it was never tested. A test file that pytest should
-collect, `test_*.py` or `*_test.py`, must appear in the report.
+counts as changed, even if it was never tested. Such a move can also make
+untested code active, for example when a renamed folder replaces a tested module
+of the same name. Review must check renames. A test file that pytest should
+collect, `test_*.py` or `*_test.py`, must appear in the report. A file with such
+a name that pytest never collects therefore stops every pull request.
 
 Sources and test roots must not overlap. A source name must not match both a
 folder and a module, because the folder would replace the protected module.

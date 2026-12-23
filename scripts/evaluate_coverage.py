@@ -466,10 +466,11 @@ def _changed_entries(
         names = fields[position + 1 : position + (3 if status[:1] == b"R" else 2)]
         position += 1 + len(names)
         path = names[-1].decode("utf-8")
-        if status == b"D" or mode == b"160000":
+        if status == b"D":
             continue
         if not path.endswith(".py"):
-            if _hidden_python(path, new):
+            # A submodule has no file content to read here.
+            if mode != b"160000" and _hidden_python(path, new):
                 raise ValueError(f"changed Python program needs a .py ending: {path}")
             continue
         if mode not in {b"100644", b"100755"} or "\\" in path:

@@ -978,6 +978,18 @@ def test_a_python_program_needs_a_recognizable_name(history: str, path: str, sou
         assert load_module().changed_python_lines(history, head, ["app"]) == {}
 
 
+@pytest.mark.parametrize(("path", "stops"), [("tools/x.py", True), ("tools/x", False)])
+def test_a_submodule_cannot_take_a_python_name(history: str, path: str, stops: bool) -> None:
+    git("update-index", "--add", "--cacheinfo", f"160000,{history},{path}")
+    git("-c", "user.name=CI", "-c", "user.email=ci@example.invalid", "commit", "--quiet", "-m", "x")
+    head = git("rev-parse", "HEAD")
+    if stops:
+        with pytest.raises(ValueError, match="ordinary tracked files"):
+            load_module().changed_python_lines(history, head, ["app"])
+    else:
+        assert load_module().changed_python_lines(history, head, ["app"]) == {}
+
+
 def test_colliding_xml_names_need_matching_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Uses real reports in which product and test files share a name, with equal and with different data."""
     module = load_module()
