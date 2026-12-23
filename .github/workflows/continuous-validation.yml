@@ -49,7 +49,7 @@ jobs:
         run: python scripts/generate_merge_gate_profiles.py --root . --check
       - name: Validate immutable platform contract
         shell: bash
-        run: python scripts/validate_ci_platform_v1.py --root . --structural-only
+        run: python scripts/validate_ci_platform_v1.py --root .
       - name: Lint platform source
         shell: bash
         run: python -m ruff check . --no-cache

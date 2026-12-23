@@ -8,19 +8,19 @@ stale, pending, rate-limited, edited or ambiguous signal blocks the gate.
 from __future__ import annotations
 
 import argparse
-import importlib.util
+import http.client
 import json
 import os
 import re
 import sys
+import urllib.error
+import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
-SCRIPTS = Path(__file__).resolve().parent
-PUBLISHER = SCRIPTS.parent / ".github/actions/publish-final-contexts/publish_final_contexts.py"
+API_URL = "https://api.github.com"
 SHA = re.compile(r"[0-9a-f]{40}")
 REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}")
 BASE_BRANCH = "main"
@@ -32,6 +32,9 @@ MAX_EVENT_BYTES = 4 * 1024 * 1024
 # Codex is the only review provider. See x-first-release in contract/v1.json.
 READERS = ("codex", "threads")
 CODEX_USER = 199175422
+CODEX_LOGIN = "chatgpt-codex-connector[bot]"
+CODEX_APP_ID = 1144995
+CODEX_APP_SLUG = "chatgpt-codex-connector"
 
 CODEX_SUMMARY = "<!-- codex-pull-request-review-summary -->"
 CODEX_STATE = re.compile(r"<!-- codex-review-state:v1 (\{[^\r\n]*\}) -->")
@@ -85,18 +88,60 @@ class Subject:
     workflow_path: str
 
 
-def _load(name: str, path: Path) -> ModuleType:
-    spec = importlib.util.spec_from_file_location(name, path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError("platform review reader is incomplete")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        request: urllib.request.Request,
+        file_pointer: Any,
+        code: int,
+        message: str,
+        headers: Any,
+        new_url: str,
+    ) -> None:
+        del request, file_pointer, code, message, headers, new_url
 
 
-koios_ci = _load("_ci_koios", SCRIPTS / "koios_ci.py")
-publisher = _load("_ci_publisher", PUBLISHER)
+def _opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(_NoRedirect)
+
+
+def api_request(method: str, path: str, *, token: str, payload: Mapping[str, Any] | None = None) -> Any:
+    """Send one GitHub API request. Refuse every redirect, so the token stays on this host."""
+    if (
+        not path.startswith("/")
+        or path.startswith("//")
+        or "://" in path
+        or "\\" in path
+        or any(character in path for character in "\r\n")
+    ):
+        raise ValueError("GitHub API path is not repository-relative")
+    request = urllib.request.Request(
+        f"{API_URL}{path}",
+        data=None if payload is None else json.dumps(payload).encode("utf-8"),
+        method=method,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "User-Agent": "koios-ci-platform",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    try:
+        with _opener().open(request, timeout=30) as response:
+            if response.geturl() != request.full_url:
+                raise RuntimeError("GitHub API redirect refused")
+            status = getattr(response, "status", None)
+            if type(status) is not int or not 200 <= status < 300:
+                raise RuntimeError("GitHub API returned a malformed HTTP status")
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        if 300 <= error.code < 400:
+            raise RuntimeError("GitHub API redirect refused") from error
+        raise RuntimeError(f"GitHub API {method} {path} failed with HTTP {error.code}") from error
+    except (OSError, http.client.HTTPException) as error:
+        raise RuntimeError(f"GitHub API {method} request failed") from error
+
+
 Request = Callable[[str, str, dict[str, Any] | None], Any]
 
 
@@ -277,11 +322,14 @@ def _codex(actor: Any) -> bool:
 
 
 def _written_by_app(comment: Mapping[str, Any], user: Mapping[str, Any]) -> bool:
-    identity = next(item for item in koios_ci.DEFAULT_PROVIDERS if item.name == "codex")
+    app = comment.get("performed_via_github_app")
     return (
-        user.get("login") == identity.login
+        user.get("login") == CODEX_LOGIN
         and user.get("type") == "Bot"
-        and koios_ci._provider_app_matches(comment.get("performed_via_github_app"), identity)
+        and isinstance(app, Mapping)
+        and type(app.get("id")) is int
+        and app["id"] == CODEX_APP_ID
+        and app.get("slug") == CODEX_APP_SLUG
         and isinstance(comment.get("node_id"), str)
         and _positive(comment.get("id"))
     )
@@ -379,7 +427,7 @@ class Reader:
         self._request = request or self._http
 
     def _http(self, method: str, path: str, payload: dict[str, Any] | None) -> Any:
-        return publisher.api_request(method, path, token=self._token, payload=payload)
+        return api_request(method, path, token=self._token, payload=payload)
 
     def get(self, path: str) -> Any:
         return self._request("GET", path, None)

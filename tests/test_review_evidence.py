@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import io
 import json
 import sys
+import urllib.error
+import urllib.request
+import urllib.response
 from collections.abc import Callable
+from email.message import Message
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -174,7 +179,7 @@ def github(monkeypatch: pytest.MonkeyPatch) -> GitHub:
         assert token == "ghs_example"
         return api(method, path, payload)
 
-    monkeypatch.setattr(reader.publisher, "api_request", request)
+    monkeypatch.setattr(reader, "api_request", request)
     return api
 
 
@@ -395,7 +400,9 @@ def test_no_other_reviewer_can_stand_in_for_codex(github: GitHub, user: int) -> 
         evaluate("codex")
 
 
-@pytest.mark.parametrize("change", ["missing", "duplicate", "human", "no-app", "other-app", "copied"])
+@pytest.mark.parametrize(
+    "change", ["missing", "duplicate", "human", "no-app", "other-app", "app-id-text", "app-slug", "copied"]
+)
 def test_summary_identity_cannot_be_borrowed(github: GitHub, change: str) -> None:
     row = github.comments[0]
     if change == "missing":
@@ -408,6 +415,10 @@ def test_summary_identity_cannot_be_borrowed(github: GitHub, change: str) -> Non
         row["performed_via_github_app"] = None
     elif change == "other-app":
         row["performed_via_github_app"] = {"id": 15368, "slug": "github-actions"}
+    elif change == "app-id-text":
+        row["performed_via_github_app"] = {"id": "1144995", "slug": "chatgpt-codex-connector"}
+    elif change == "app-slug":
+        row["performed_via_github_app"] = {"id": 1144995, "slug": "github-actions"}
     else:
         row["user"] = {**row["user"], "login": "someone[bot]"}
     with pytest.raises(reader.EvidenceError, match=r"missing|ambiguous|untrusted"):
@@ -518,8 +529,112 @@ def test_command_blocks_without_echoing_api_data(
     def fail(*_: Any, **__: Any) -> Any:
         raise RuntimeError("::error::provider text")
 
-    monkeypatch.setattr(reader.publisher, "api_request", fail)
+    monkeypatch.setattr(reader, "api_request", fail)
     assert reader.main(["--reader", "codex"]) == 1
     output = capsys.readouterr()
     assert "provider text" not in output.out + output.err
     assert "RuntimeError" in output.err
+
+
+class Transport(urllib.request.HTTPSHandler):
+    """Answer requests without a network and record every host that was contacted."""
+
+    handler_order = 100
+
+    def __init__(self, *replies: tuple[int, dict[str, str], bytes]) -> None:
+        super().__init__()
+        self.replies = list(replies)
+        self.requests: list[urllib.request.Request] = []
+
+    def https_open(self, req: urllib.request.Request) -> Any:
+        self.requests.append(req)
+        status, headers, body = self.replies.pop(0)
+        message = Message()
+        for name, value in headers.items():
+            message[name] = value
+        response = urllib.response.addinfourl(io.BytesIO(body), message, req.full_url, status)
+        response.msg = "reply"  # type: ignore[attr-defined]
+        return response
+
+
+def transport(monkeypatch: pytest.MonkeyPatch, *replies: tuple[int, dict[str, str], bytes]) -> Transport:
+    handler = Transport(*replies)
+    opener = reader._opener()
+    opener.add_handler(handler)
+    monkeypatch.setattr(reader, "_opener", lambda: opener)
+    return handler
+
+
+def test_api_request_sends_the_token_only_to_the_github_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = transport(monkeypatch, (200, {}, b'{"ok": true}'), (200, {}, b"[]"))
+    assert reader.api_request("GET", "/repos/example/repository", token="ghs_example") == {"ok": True}
+    assert reader.api_request("POST", "/graphql", token="ghs_example", payload={"query": "q"}) == []
+    assert [(item.get_method(), item.full_url, item.data) for item in calls.requests] == [
+        ("GET", "https://api.github.com/repos/example/repository", None),
+        ("POST", "https://api.github.com/graphql", b'{"query": "q"}'),
+    ]
+    assert {item.get_header("Authorization") for item in calls.requests} == {"Bearer ghs_example"}
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_api_request_never_opens_a_redirect_target(monkeypatch: pytest.MonkeyPatch, status: int) -> None:
+    location = {"Location": "https://attacker.invalid/collect"}
+    calls = transport(monkeypatch, (status, location, b""), (200, {}, b"{}"))
+    with pytest.raises(RuntimeError, match="redirect refused"):
+        reader.api_request("GET", "/repos/example/repository", token="ghs_example")
+    assert [item.full_url for item in calls.requests] == ["https://api.github.com/repos/example/repository"]
+
+
+@pytest.mark.parametrize(
+    ("url", "status", "message"),
+    [
+        ("https://attacker.invalid/collect", 200, "redirect refused"),
+        ("https://api.github.com/user", None, "malformed HTTP status"),
+        ("https://api.github.com/user", True, "malformed HTTP status"),
+        ("https://api.github.com/user", 304, "malformed HTTP status"),
+    ],
+)
+def test_api_request_rejects_an_unexpected_response(
+    monkeypatch: pytest.MonkeyPatch, url: str, status: Any, message: str
+) -> None:
+    class Response(io.BytesIO):
+        def geturl(self) -> str:
+            return url
+
+    class Opener:
+        def open(self, request: urllib.request.Request, timeout: int) -> Response:
+            response = Response(b"{}")
+            response.status = status  # type: ignore[attr-defined]
+            return response
+
+    monkeypatch.setattr(reader, "_opener", Opener)
+    with pytest.raises(RuntimeError, match=message):
+        reader.api_request("GET", "/user", token="ghs_example")
+
+
+@pytest.mark.parametrize("status", [401, 403, 404, 429, 500, 502])
+def test_api_request_fails_on_every_http_error(monkeypatch: pytest.MonkeyPatch, status: int) -> None:
+    transport(monkeypatch, (status, {}, b'{"message": "provider text"}'))
+    with pytest.raises(RuntimeError, match=f"HTTP {status}") as caught:
+        reader.api_request("GET", "/user", token="ghs_example")
+    assert "provider text" not in str(caught.value)
+
+
+def test_api_request_fails_when_the_connection_does(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Opener:
+        def open(self, request: urllib.request.Request, timeout: int) -> Any:
+            raise urllib.error.URLError("no route")
+
+    monkeypatch.setattr(reader, "_opener", Opener)
+    with pytest.raises(RuntimeError, match="request failed"):
+        reader.api_request("GET", "/user", token="ghs_example")
+
+
+@pytest.mark.parametrize(
+    "path", ["user", "//attacker.invalid/x", "/x?next=https://attacker.invalid", "/x\\y", "/x\r\nHost: y"]
+)
+def test_api_request_accepts_only_a_path_on_the_api_host(monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+    calls = transport(monkeypatch)
+    with pytest.raises(ValueError, match="not repository-relative"):
+        reader.api_request("GET", path, token="ghs_example")
+    assert calls.requests == []

@@ -50,13 +50,6 @@ def copy_publication_fixture(tmp_path: Path) -> Path:
     return fixture
 
 
-def test_preflight_never_uses_consumer_token_for_central_repository_rest() -> None:
-    source = (ROOT / ".github" / "actions" / "final-preflight" / "preflight.py").read_text(encoding="utf-8")
-    assert 'f"/repos/{ACTION_REPOSITORY}/actions/workflows/' not in source
-    assert 'run.get("workflow_url")' in source
-    assert 'run.get("path")' in source
-
-
 def test_public_prerelease_publication_is_authorized_without_authorizing_cutover() -> None:
     contract = json.loads((ROOT / "contract" / "v1.json").read_text(encoding="utf-8"))
     delivery = contract["x-platform-delivery"]
@@ -87,12 +80,8 @@ def test_public_prerelease_publication_is_authorized_without_authorizing_cutover
     assert contract["x-rollout-status"]["cutover_permitted"] is False
     assert contract["x-rollout-status"]["disposition"] == "NOT READY"
 
-    for relative in (
-        ".github/workflows/required.yml",
-        ".github/workflows/reusable-final.yml",
-    ):
-        raw = (ROOT / relative).read_text(encoding="utf-8")
-        assert "repository: ${{ job.workflow_repository }}" in raw
+    for path in sorted((ROOT / ".github/workflows").glob("merge-gate*.yml")):
+        assert "repository: ${{ job.workflow_repository }}" in path.read_text(encoding="utf-8")
 
 
 def test_public_prerelease_manifest_binds_the_publishable_runtime_tree() -> None:
@@ -355,7 +344,7 @@ def test_first_release_scope_classifies_every_open_blocker_once() -> None:
         item for item in scope["required_before_release"] for name in scope["withdrawn_services"] if name in item
     ]
     assert scope["disposition"] == "NOT READY"
-    assert set(scope["required_contexts"]) < set(contract["x-required-contexts"])
+    assert scope["required_contexts"] == contract["x-required-contexts"]
     load_validator().validate_first_release_scope(contract)
 
 
@@ -429,6 +418,6 @@ def test_the_command_enforces_the_first_release_scope(
         raise ValueError("scope rejected")
 
     monkeypatch.setattr(validator, "validate_first_release_scope", reject)
-    monkeypatch.setattr(sys, "argv", ["validator", "--root", str(ROOT), "--structural-only"])
+    monkeypatch.setattr(sys, "argv", ["validator", "--root", str(ROOT)])
     assert validator.main() == 1
     assert "scope rejected" in capsys.readouterr().err

@@ -134,7 +134,7 @@ def pytest_runtime_argument_path(path: pathlib.Path, target_root: pathlib.Path) 
 
 def pytest_basetemp_path(junit_path: pathlib.Path, purpose: str) -> pathlib.Path:
     """Return a per-target temporary root so nested pytest runs never share global state."""
-    if purpose not in {"critical", "fast", "full"}:
+    if purpose not in {"critical", "full"}:
         raise ValueError(f"unsupported pytest basetemp purpose: {purpose}")
     identity = f"{junit_path.resolve()}\0{purpose}".encode()
     digest = hashlib.sha256(identity).hexdigest()[:24]
@@ -721,55 +721,6 @@ def build_critical_command(
     return command
 
 
-def build_fast_pytest_command(
-    policy: Mapping[str, Any],
-    *,
-    selected_tests: Sequence[str],
-    junit_path: pathlib.Path,
-    trusted_site: pathlib.Path,
-    target_root: pathlib.Path,
-    target_site: pathlib.Path | None = None,
-    protected_pytest_config: pathlib.Path | None = None,
-) -> list[str]:
-    """Build a fixed fast command for a prevalidated affected-test selection."""
-    if not selected_tests or len(selected_tests) > 128:
-        raise ValueError("fast pytest selection must be non-empty and bounded")
-    declared_roots = policy["test_roots"]
-    parsed = [_safe_repository_path(path, "fast selected test") for path in selected_tests]
-    if parsed != sorted(set(parsed)):
-        raise ValueError("fast pytest selection must be sorted and unique")
-    if any(not path.endswith(".py") or not _path_under_roots(path, declared_roots) for path in parsed):
-        raise ValueError("fast pytest selection escapes protected test roots")
-    command = [
-        *_pytest_prefix(
-            basetemp=pytest_basetemp_path(junit_path, "fast"),
-            trusted_site=trusted_site,
-            target_root=target_root,
-            target_site=target_site,
-            registered_markers=policy.get("registered_markers", []),
-            protected_pytest_config=protected_pytest_config,
-        ),
-        "-q",
-        "-x",
-        "--tb=short",
-        "-W",
-        "error",
-        "-o",
-        "addopts=",
-        "-o",
-        "console_output_style=classic",
-    ]
-    command.extend(_cache_provider_arguments())
-    for plugin in policy["disabled_plugins"]:
-        command.extend(("-p", f"no:{plugin}"))
-    markers = _marker_expression(policy["marker_exclusions"])
-    if markers:
-        command.extend(("-m", markers))
-    command.append(f"--junitxml={pytest_runtime_argument_path(junit_path, target_root)}")
-    command.extend(parsed)
-    return command
-
-
 def canonical_policy_digest(policy: Mapping[str, Any]) -> str:
     return hashlib.sha256(
         (
@@ -782,20 +733,6 @@ def canonical_policy_digest(policy: Mapping[str, Any]) -> str:
             + "\n"
         ).encode("utf-8")
     ).hexdigest()
-
-
-def load_policy_file(
-    path: pathlib.Path,
-    *,
-    root: pathlib.Path | None = None,
-) -> dict[str, Any]:
-    try:
-        metadata = path.lstat()
-    except OSError:
-        metadata = None
-    if metadata is None or path.is_symlink() or not stat.S_ISREG(metadata.st_mode):
-        raise ValueError(f"test policy is missing: {path}")
-    return validate_test_policy(parse_policy_bytes(path.read_bytes()), root=root)
 
 
 def _discover_candidate_conftests(

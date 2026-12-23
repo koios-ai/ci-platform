@@ -28,9 +28,6 @@ MAX_POLICY_BYTES = 256 * 1024
 EXACT_PROTECTED_CONFIGS = frozenset(
     {
         ".bandit",
-        ".coderabbit.yaml",
-        ".deepsource.toml",
-        ".github/ci-platform-deepsource-npm.toml",
         ".mypy.ini",
         ".ruff.toml",
         ".semgrep.yml",

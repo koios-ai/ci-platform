@@ -117,18 +117,25 @@ def test_closed_test_policy_accepts_generic_critical_consumer_selectors(tmp_path
     assert not any(len(argument) >= 3 and argument[1:3] in {":\\", ":/"} for argument in pytest_tail)
 
 
+def full_command(module: ModuleType, *, junit_path: Path, target_root: Path, **options: Any) -> list[str]:
+    """The command of the gate's own test run, for a repository that has only a tests folder."""
+    return module.build_pytest_command(
+        {"marker_exclusions": [], "disabled_plugins": [], "test_roots": ["tests"], "coverage_sources": []},
+        junit_path=junit_path,
+        coverage_xml=junit_path.with_suffix(".coverage.xml"),
+        coverage_json=junit_path.with_suffix(".coverage.json"),
+        target_root=target_root,
+        **options,
+    )
+
+
 def test_external_protected_pytest_config_runs_without_writing_the_target(tmp_path: Path) -> None:
     """Catches container execution trying to stage its config inside a read-only PR checkout."""
     module = load_module(POLICY_SCRIPT, "test_policy_external_protected_config")
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests" / "test_real.py").write_text("def test_real():\n    assert True\n", encoding="utf-8")
-    command = module.build_fast_pytest_command(
-        {
-            "marker_exclusions": [],
-            "disabled_plugins": [],
-            "test_roots": ["tests"],
-        },
-        selected_tests=["tests/test_real.py"],
+    command = full_command(
+        module,
         junit_path=tmp_path / "external.xml",
         trusted_site=TRUSTED_SITE,
         target_root=tmp_path,
@@ -837,13 +844,8 @@ def test_isolated_pytest_entrypoint_cannot_be_shadowed_by_target_module(tmp_path
         "def test_real_failure():\n    assert False\n",
         encoding="utf-8",
     )
-    command = module.build_fast_pytest_command(
-        {
-            "marker_exclusions": [],
-            "disabled_plugins": [],
-            "test_roots": ["tests"],
-        },
-        selected_tests=["tests/test_failure.py"],
+    command = full_command(
+        module,
         junit_path=tmp_path / "failure.xml",
         trusted_site=TRUSTED_SITE,
         target_root=tmp_path,
@@ -860,8 +862,8 @@ def test_isolated_pytest_entrypoint_cannot_be_shadowed_by_target_module(tmp_path
 
     assert result.returncode == 1
     assert "test_real_failure" in result.stdout
-    fast_basetemp = module.pytest_basetemp_path(tmp_path / "failure.xml", "fast")
-    assert f"--basetemp={module.pytest_runtime_argument_path(fast_basetemp, tmp_path)}" in command
+    full_basetemp = module.pytest_basetemp_path(tmp_path / "failure.xml", "full")
+    assert f"--basetemp={module.pytest_runtime_argument_path(full_basetemp, tmp_path)}" in command
 
 
 def test_isolated_pytest_ignores_target_sitecustomize_pth_and_entrypoint_plugins(
@@ -885,13 +887,8 @@ def test_isolated_pytest_ignores_target_sitecustomize_pth_and_entrypoint_plugins
         "from dependency import VALUE\n\ndef test_dependency():\n    assert VALUE == 7\n",
         encoding="utf-8",
     )
-    command = module.build_fast_pytest_command(
-        {
-            "marker_exclusions": [],
-            "disabled_plugins": [],
-            "test_roots": ["tests"],
-        },
-        selected_tests=["tests/test_dependency.py"],
+    command = full_command(
+        module,
         junit_path=tmp_path / "hooks.xml",
         trusted_site=TRUSTED_SITE,
         target_root=target,
@@ -925,9 +922,8 @@ def test_isolated_pytest_prefers_src_to_wheels_but_keeps_trusted_tools(tmp_path:
         f"    assert Path(pytest.__file__).resolve().is_relative_to(Path({str(TRUSTED_SITE)!r}))\n",
         encoding="utf-8",
     )
-    command = module.build_fast_pytest_command(
-        {"marker_exclusions": [], "disabled_plugins": [], "test_roots": ["tests"]},
-        selected_tests=["tests/test_sample.py"],
+    command = full_command(
+        module,
         junit_path=tmp_path / "src.xml",
         trusted_site=TRUSTED_SITE,
         target_root=root,
@@ -981,13 +977,8 @@ def test_full_policy_rejects_pr_owned_collect_only_and_zero_test_junit(
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests" / "test_real.py").write_text("def test_real():\n    assert True\n", encoding="utf-8")
     (tmp_path / config_name).write_text(config_body, encoding="utf-8")
-    command = module.build_fast_pytest_command(
-        {
-            "marker_exclusions": [],
-            "disabled_plugins": [],
-            "test_roots": ["tests"],
-        },
-        selected_tests=["tests/test_real.py"],
+    command = full_command(
+        module,
         junit_path=tmp_path / "real.xml",
         trusted_site=TRUSTED_SITE,
         target_root=tmp_path,
@@ -1040,13 +1031,8 @@ def test_isolated_pytest_fails_if_target_tampers_with_staged_config(
         f"    {action}\n",
         encoding="utf-8",
     )
-    command = module.build_fast_pytest_command(
-        {
-            "marker_exclusions": [],
-            "disabled_plugins": [],
-            "test_roots": ["tests"],
-        },
-        selected_tests=["tests/test_attack.py"],
+    command = full_command(
+        module,
         junit_path=tmp_path / "attack.xml",
         trusted_site=TRUSTED_SITE,
         target_root=tmp_path,

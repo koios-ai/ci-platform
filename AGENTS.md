@@ -16,7 +16,7 @@ Fail-closed GitHub Actions building blocks for `koios-ai` repositories; a public
 - Put personal or consumer-identifying text (`PUBLICATION_FORBIDDEN_TEXT_HEX` in `scripts/validate_ci_platform_v1.py`), machine paths, real email addresses or secrets in files, commit messages or PR titles and bodies — the repo is public; the validator scans only files. Use synthetic identities such as `ci@example.invalid`; the only real addresses allowed are vendor `noreply` ones in commit-message trailers.
 - Post suspected vulnerabilities, credentials, exploit details or repository-specific evidence in a public issue, PR or comment — report privately per `SECURITY.md`.
 - Push this repository's reachable history to another remote, or create tags or releases — publication is only the sanitized root snapshot (the `README.md` archive recipe, with approval); tags are ruleset-blocked.
-- Introduce a PAT, `secrets: inherit`, `CODECOV_TOKEN`, `CODERABBIT_AUTOFIX_TOKEN`, a new external action, or an action not pinned to a full commit SHA — no-PAT, least-privilege design.
+- Introduce a PAT, `secrets: inherit`, any review, coverage or analysis provider token, a new external action, or an action not pinned to a full commit SHA — no-PAT, least-privilege design.
 - Enable paid Actions overage, usage-based or pooled-credit AI, credit purchases, auto-reload or top-up, AI Autofix or any other write-capable finishing touch, or GitHub Code Quality; or change the disabled repo Issues, workflow-token or PR-approval settings — cost and trust policy (`README.md` "Consumer installation").
 - Change protected lint, test, coverage or security policy (lower a floor, add an exclusion, remove a root, source or critical test, disable a hook) — that needs a separately audited platform migration.
 
@@ -26,7 +26,7 @@ python -m pip install -r requirements-dev.txt && python -m pip check  # venv out
 PYTHON=python bash scripts/run-tests.sh tests/test_workflow_contract.py -q  # focused; PowerShell: scripts/run-tests.ps1 -Python python <args>
 # Full gate = CI job "Koios CI / source validation" (pinned by the validator):
 python scripts/generate_merge_gate_profiles.py --root . --check
-python scripts/validate_ci_platform_v1.py --root . --structural-only
+python scripts/validate_ci_platform_v1.py --root .
 python -m ruff check . --no-cache
 python -m ruff format --check . --no-cache
 python -m mypy scripts --ignore-missing-imports  # ~30 s
@@ -59,7 +59,7 @@ If pytest cannot write its temp dir, add `--basetemp=<dir outside the repo>` (th
 | When you are… | Read |
 |---|---|
 | Changing trust-boundary or finalization logic | `README.md` "Trust boundary" |
-| Changing byte-exact consumer templates, or planning rollout or operator steps | `README.md` "Consumer installation", "Required GitHub configuration and rollout" |
+| Changing what a consumer must provide, or planning rollout or operator steps | `README.md` "Consumer installation", "Required GitHub configuration and rollout" |
 
 ## Git and PRs
 - Squash merge only, linear history, branch up to date with `main`, all review threads resolved. Required checks: `Koios CI / source validation` and `CodeQL`.
@@ -68,8 +68,8 @@ If pytest cannot write its temp dir, add `--basetemp=<dir outside the repo>` (th
 ### Fail closed
 Missing, pending, duplicated, malformed, timed-out or budget- or quota-exhausted evidence blocks — a gap lets an unchecked head merge. Safe path: return failure, never a default pass.
 ### Exact-head, native evidence only
-Only the provider's own clean result for the current head counts: an exact native `PASS` review on the dispatch path, or the App-owned clean summary that `scripts/review_evidence.py` accepts in the merge gate — copied, relabeled or synthetic success forges review. Safe path: bind to the exact SHA and attempt; never accept arbitrary historical SHAs or reuse PR-head AI success for a merge group.
+Only the provider's own clean result for the current head counts: the App-owned clean summary that `scripts/review_evidence.py` accepts in the merge gate — copied, relabeled or synthetic success forges review. Safe path: bind to the exact SHA and attempt; never accept arbitrary historical SHAs or reuse PR-head AI success for a merge group.
 ### Least privilege
-Consumer templates: only the five publisher jobs get `checks:write`, only the coverage uploader `id-token: write`. This repo's workflows: no `id-token: write`; checkout jobs `contents: read`, except the merge gate's two review jobs, which check out only the immutable platform and add read-only evidence scopes. Nowhere `statuses: write` or a job name spoofing a required context — broader tokens forge or widen evidence. Safe path: privileged `pull_request_target` controllers admit only same-repo heads on base `main`.
+Every permission is read-only: no `checks: write`, `statuses: write` or `id-token: write`, and no `pull_request_target`. Checkout jobs get `contents: read`, except the merge gate's two review jobs, which check out only the immutable platform and add read-only evidence scopes. No job name spoofs a required context — broader tokens forge or widen evidence. Safe path: read live evidence with the job's own token and end in `CI / required`.
 ### No unsafe re-triggers
-Labels from `GITHUB_TOKEN` or other actors are notification only, `ready_for_review` never re-finalizes, and the broad rerun endpoint is forbidden — each can bind evidence to the wrong attempt. The one exception is re-running the failed jobs of the newest merge-gate run: its quality lanes stay bound to the exact head and base, and its review jobs reject superseded attempts and read all evidence live. Safe path: exact-attempt dispatch after revalidation.
+Labels are never orchestration authority, `ready_for_review` never re-finalizes, and the broad rerun endpoint is forbidden — each can bind evidence to the wrong attempt. The one exception is re-running the failed jobs of the newest merge-gate run: its quality lanes stay bound to the exact head and base, and its review jobs reject superseded attempts and read all evidence live. Safe path: that re-run, or a new run from closing and reopening the pull request.

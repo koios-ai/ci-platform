@@ -1,74 +1,7 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/koios-ai/ci-platform/blob/main/contract/v1.json",
-  "title": "Koios CI Platform workflow contract v1",
-  "description": "Closed input boundary for the immutable reusable final CI core.",
-  "type": "object",
-  "additionalProperties": false,
-  "required": [
-    "profile",
-    "head_sha",
-    "base_sha",
-    "changed_files_digest",
-    "python_version",
-    "artifact_retention_days"
-  ],
-  "properties": {
-    "profile": {
-      "type": "string",
-      "enum": [
-        "baseline",
-        "python",
-        "node",
-        "powershell",
-        "critical-ml"
-      ]
-    },
-    "head_sha": {
-      "type": "string",
-      "pattern": "^[0-9a-f]{40}$"
-    },
-    "base_sha": {
-      "type": "string",
-      "pattern": "^[0-9a-f]{40}$"
-    },
-    "changed_files_digest": {
-      "type": "string",
-      "pattern": "^[0-9a-f]{64}$"
-    },
-    "python_version": {
-      "type": "string",
-      "pattern": "^3\\.(?:11|12|13)$",
-      "default": "3.12"
-    },
-    "artifact_retention_days": {
-      "type": "integer",
-      "minimum": 1,
-      "maximum": 7,
-      "default": 3
-    }
-  },
-  "x-outputs": {
-    "head_sha": {
-      "type": "string"
-    },
-    "profile": {
-      "type": "string"
-    },
-    "deterministic_passed": {
-      "type": "boolean"
-    },
-    "coverage_passed": {
-      "type": "boolean"
-    },
-    "security_passed": {
-      "type": "boolean"
-    },
-    "evidence_digest": {
-      "type": "string",
-      "pattern": "^[0-9a-f]{64}$"
-    }
-  },
+  "title": "Koios CI Platform contract v1",
+  "description": "Closed policy, scope and release state of the shared merge gate.",
   "x-consumer-test-policy": {
     "path": ".github/ci-platform-test-policy.json",
     "schema": "contract/test-policy-v1.schema.json",
@@ -84,20 +17,6 @@
     ],
     "coverage_floor_source": "quality_debt.yml"
   },
-  "x-fast-test-lane": {
-    "policy_source": "exact-protected-base-commit",
-    "selection": [
-      "changed-declared-tests",
-      "direct-static-import-consumers",
-      "basename-matches",
-      "explicit-critical-manifest"
-    ],
-    "maximum_selected_tests": 128,
-    "dependency_setup": "protected-base-established-fixed-strategy",
-    "full_tree_fallback": false,
-    "unexpected_skip_policy": "fail",
-    "job_timeout_minutes": 20
-  },
   "x-coverage-exclusion-policy": {
     "changed_excluded_executable_line": "fail",
     "coverage_json_excluded_lines_required": true,
@@ -107,7 +26,7 @@
   "x-required-context-spoofing-policy": {
     "untrusted_job_level_reusable_workflows": "forbidden",
     "reason": "Called workflow job names can synthesize GitHub Actions required-context names.",
-    "checks_api_writers": "exact-closed-publisher-tuples-only"
+    "checks_api_writers": "forbidden"
   },
   "x-platform-delivery": {
     "current_required_and_final_workflow_dependency": "cross-repository-checkout",
@@ -131,12 +50,7 @@
     "required_resolution": "protected-supported-release-manifest-with-closed-template-digests"
   },
   "x-required-contexts": [
-    "CI / required",
-    "Security / required",
-    "Coverage / required",
-    "AI / CodeRabbit final",
-    "AI / Codex final",
-    "AI / findings resolved"
+    "CI / required"
   ],
   "x-protected-default-branch": "main",
   "x-context-owners": {
@@ -153,225 +67,7 @@
       "required_job": "CI / required",
       "target": "event-head",
       "trusted_metadata_only": false
-    },
-    "Security / required": {
-      "publisher": "checks-api",
-      "controller": ".github/workflows/final-required.yml:publish-security",
-      "evidence_source": ".github/workflows/reusable-final.yml",
-      "native_provider_evidence": {
-        "provider": "DeepSource",
-        "activation": "trusted-base-.deepsource.toml",
-        "target": "exact-pull-request-head",
-        "required_configured_dependency_contexts": true,
-        "retained_signal_policy": "defense-in-depth-until-central-parity-proven",
-        "retained_sca_signals": [
-          "reachability",
-          "dynamic-risk",
-          "epss",
-          "cvss",
-          "license-compliance"
-        ],
-        "ai_review_desired_state": "disabled",
-        "ai_review_disabled_readback_required": true,
-        "ai_review_context_permitted": false,
-        "observed_ai_review_context_policy": "fail-closed-hosted-drift",
-        "ignore_disabled_test_coverage": true,
-        "fail_on_no_data_required": true,
-        "checked_in_configuration_required": true,
-        "local_wrapper_removal_gate": "hosted-exact-head-canary"
-      },
-      "target": "pull-request-head",
-      "trusted_metadata_only": true
-    },
-    "Coverage / required": {
-      "publisher": "checks-api",
-      "controller": ".github/workflows/final-required.yml:publish-coverage",
-      "evidence_source": ".github/workflows/reusable-final.yml",
-      "target": "pull-request-head",
-      "trusted_metadata_only": true
-    },
-    "AI / CodeRabbit final": {
-      "publisher": "checks-api",
-      "controller": ".github/workflows/coderabbit-final.yml:publish-coderabbit",
-      "evidence_source": ".github/ci/evaluate_ai_provider.py",
-      "target": "pull-request-head",
-      "trusted_metadata_only": true
-    },
-    "AI / Codex final": {
-      "publisher": "checks-api",
-      "controller": ".github/workflows/codex-final-gate.yml:publish-codex",
-      "evidence_source": ".github/ci/evaluate_ai_provider.py",
-      "target": "pull-request-head",
-      "trusted_metadata_only": true
-    },
-    "AI / findings resolved": {
-      "publisher": "checks-api",
-      "controller": ".github/workflows/ai-findings-resolved.yml:publish-findings",
-      "evidence_source": ".github/ci/evaluate_ai_provider.py",
-      "target": "pull-request-head",
-      "trusted_metadata_only": true
     }
-  },
-  "x-consumer-final-topology": {
-    "event": "pull_request_target:labeled",
-    "label": "ci-final",
-    "jobs": {
-      "final-preflight": {
-        "role": "final-preflight",
-        "executes_pull_request_code": false,
-        "permissions": {
-          "actions": "read",
-          "checks": "read",
-          "contents": "read",
-          "pull-requests": "read"
-        }
-      },
-      "platform-final": {
-        "role": "immutable-reusable-evidence",
-        "needs": [
-          "final-preflight"
-        ],
-        "permissions": {
-          "actions": "read",
-          "contents": "read"
-        }
-      },
-      "coverage-upload": {
-        "role": "coverage-uploader",
-        "needs": [
-          "final-preflight",
-          "platform-final"
-        ],
-        "executes_pull_request_code": false,
-        "permissions": {
-          "actions": "read",
-          "contents": "read",
-          "id-token": "write"
-        }
-      },
-      "publish-security": {
-        "role": "security-context-publisher",
-        "needs": [
-          "final-preflight",
-          "platform-final"
-        ],
-        "executes_pull_request_code": false,
-        "permissions": {
-          "actions": "read",
-          "checks": "write",
-          "contents": "read",
-          "pull-requests": "read",
-          "statuses": "read"
-        }
-      },
-      "publish-coverage": {
-        "role": "final-context-publisher",
-        "needs": [
-          "final-preflight",
-          "platform-final",
-          "coverage-upload"
-        ],
-        "executes_pull_request_code": false,
-        "permissions": {
-          "actions": "read",
-          "checks": "write",
-          "contents": "read",
-          "pull-requests": "read"
-        }
-      },
-      "promote-ai-review": {
-        "role": "ai-review-promoter",
-        "needs": [
-          "final-preflight",
-          "publish-security",
-          "publish-coverage"
-        ],
-        "executes_pull_request_code": false,
-        "permissions": {
-          "actions": "read",
-          "checks": "read",
-          "contents": "read",
-          "pull-requests": "write"
-        }
-      }
-    }
-  },
-  "x-ai-review-cadence": {
-    "final_success_promoter": ".github/workflows/final-required.yml:promote-ai-review",
-    "source_label": "ci-final",
-    "review_label": "ai-review-ready",
-    "promotion_requires": [
-      "Security / required",
-      "Coverage / required"
-    ],
-    "provider_controllers": [
-      ".github/workflows/coderabbit-final.yml",
-      ".github/workflows/codex-final-gate.yml",
-      ".github/workflows/ai-findings-resolved.yml"
-    ],
-    "promotion_target": "exact-pull-request-head",
-    "provider_native_evidence": {
-      "coderabbit": "exact-head-review-plus-App-delivery-plus-App-check",
-      "codex": "exact-head-review-plus-App-delivery-hosted-canary-disabled-by-default",
-      "provider_and_head_bound": true,
-      "complete_review_thread_readback": true,
-      "unresolved_threads": 0,
-      "failure_markers": 0,
-      "synthetic_pass_envelope_permitted": false,
-      "hosted_canary_required": true
-    },
-    "superseded_attempts_rejected": true,
-    "candidate_concurrency_group": "ci-final-only",
-    "noncandidate_label_runs_isolated": true,
-    "github_token_label_event_triggers_workflows": false,
-    "current_provider_controller_dispatch": "nonfunctional",
-    "label_is_orchestration_authority": false,
-    "current_label_trigger_provenance": "untrusted",
-    "required_resolution": [
-      "same-trusted-final-workflow-downstream-jobs",
-      "exact-head-revalidated-workflow-dispatch-or-repository-dispatch"
-    ]
-  },
-  "x-consumer-ai-publishers": {
-    ".github/workflows/coderabbit-final.yml": {
-      "job": "publish-coderabbit",
-      "context": "AI / CodeRabbit final",
-      "provider_review_login": "coderabbitai[bot]",
-      "delivery_app": {
-        "id": 347564,
-        "slug": "coderabbitai"
-      }
-    },
-    ".github/workflows/codex-final-gate.yml": {
-      "job": "publish-codex",
-      "context": "AI / Codex final",
-      "provider_review_login": "chatgpt-codex-connector[bot]",
-      "delivery_app": {
-        "id": 1144995,
-        "slug": "chatgpt-codex-connector"
-      }
-    },
-    ".github/workflows/ai-findings-resolved.yml": {
-      "job": "publish-findings",
-      "context": "AI / findings resolved"
-    }
-  },
-  "x-coderabbit-policy": {
-    "path": ".coderabbit.yaml",
-    "source": "exact-platform-template",
-    "profile": "assertive",
-    "label_opt_in": "ai-review-ready",
-    "review_cadence": "final-only-label-opt-in",
-    "automatic_review": false,
-    "incremental_review": false,
-    "draft_review": false,
-    "autofix": false,
-    "write_capable_finishing_touches": false,
-    "usage_based_add_on": "disabled",
-    "recurring_credit_purchases": false,
-    "automatic_credit_top_up": false,
-    "rate_limit_exhaustion": "fail-closed-wait-no-provider-pass",
-    "organization_override_readback_required": true
   },
   "x-codex-policy": {
     "review_cadence": "exact-head-final-only",
@@ -381,24 +77,6 @@
     "usage_overage_permitted": false,
     "quota_exhaustion": "fail-closed-wait-no-provider-pass",
     "hosted_readback_required": true
-  },
-  "x-deepsource-policy": {
-    "subscription": "team-fixed-30-usd-per-month-per-contributor",
-    "deterministic_analysis_enabled": true,
-    "sca_enabled": true,
-    "fail_on_no_data_enabled": true,
-    "checked_in_deepsource_toml_enabled": true,
-    "master_ai_agents_enabled": false,
-    "automatic_ai_credit_recharge_enabled": false,
-    "ai_features_required_disabled": [
-      "ai-review",
-      "ai-autofix",
-      "enhanced-secrets-ai",
-      "pr-report-card-ai"
-    ],
-    "ai_review_context_permitted": false,
-    "hosted_feature_readback_required": true,
-    "observed_on": "2026-07-27"
   },
   "x-github-code-quality-policy": {
     "state": "disabled",
@@ -440,56 +118,6 @@
       "changed_paths": "dependency-only-full-copy-rename-delete-proof"
     },
     "synthetic_provider_pass_permitted": false
-  },
-  "x-sha-invalidation-controller": {
-    "implementation_status": "implemented-hosted-unverified",
-    "design_template": "templates/consumer/.github/workflows/invalidate-final-labels.yml",
-    "planned_consumer_path": ".github/workflows/invalidate-final-labels.yml",
-    "platform_canary_workflow": ".github/workflows/invalidate-final-labels.yml",
-    "required_source": "trusted-default-branch",
-    "hosted_readback_required": true,
-    "events": [
-      "pull_request_target:synchronize",
-      "pull_request_target:reopened",
-      "pull_request_target:converted_to_draft"
-    ],
-    "labels": [
-      "ai-review-ready",
-      "ci-final"
-    ],
-    "labels_only": true,
-    "required_check_contexts_invalidated": false,
-    "same_sha_lifecycle_transitions_blocked_until_external_enforcement": [
-      "closed-to-reopened",
-      "draft-to-ready"
-    ]
-  },
-  "x-exact-head-finalizer": {
-    "implementation_status": "local-complete-hosted-unverified",
-    "subject_template": "templates/consumer/.github/workflows/final-subject-v1.yml",
-    "controller_template": "templates/consumer/.github/workflows/finalize-python-v1.yml",
-    "resume_template": "templates/consumer/.github/workflows/resume-finalizer-v1.yml",
-    "dispatch_action": ".github/actions/dispatch-finalizer",
-    "subject_run_name": "koios-final-subject-v1",
-    "controller_run_name": "koios-finalizer-v1",
-    "source_attestation_schema": "koios-run-source-v3",
-    "source_commit_binding": "controller-and-subject-head-sha-equal-pr-base-sha",
-    "complete_review_thread_pagination": true,
-    "complete_same_head_attempt_inventory": true,
-    "gate_job_names": {
-      "deterministic": "Platform / deterministic final evidence",
-      "security": "Platform / security evidence",
-      "coverage": "Platform / coverage evidence verification"
-    },
-    "github_caller_job_prefix_permitted": true,
-    "cross_run_singleflight": "github-actions-concurrency-repository-pr-head",
-    "cancel_in_progress": false,
-    "broad_rerun_endpoint_permitted": false,
-    "resume_mode": "automatic-workflow-run-completed-bound-to-exact-subject-run-and-attempt",
-    "hosted_readback_flags_default_false": true,
-    "codex_hosted_canary_default": "disabled",
-    "codex_native_result": "exact-current-review-body-PASS",
-    "cutover_permitted": false
   },
   "x-merge-gate-v1": {
     "profile_workflows": {
@@ -665,7 +293,7 @@
   "x-rollout-guards": {
     "merge_queue": {
       "initially_enabled": false,
-      "required_context_count": 6,
+      "required_context_count": 1,
       "synthetic_sha_binding_required": true,
       "pr_head_success_relabeling_permitted": false,
       "activation_gate": "hosted-fail-closed-mapping-canary"

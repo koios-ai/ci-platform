@@ -2,9 +2,8 @@
 
 Centrally owned GitHub Actions building blocks for `koios-ai`. A sanitized
 public pre-release is authorized solely for non-authoritative hosted canaries.
-The platform separates an organization ruleset workflow from label-driven
-consumer controllers because GitHub ruleset workflows cannot implement the
-final-review cadence by themselves.
+One organization ruleset workflow per profile runs the whole gate and ends in
+the single required check `CI / required`.
 
 > **NOT READY — CUTOVER IS FORBIDDEN.** Publication is permitted only as the
 > sanitized root snapshot attested by `contract/public-prerelease-v1.json`.
@@ -19,29 +18,14 @@ final-review cadence by themselves.
 > feature-branch Actions secret/token boundary.
 > The final blocker is a hosted-proven, exact-head provider-native PASS
 > attestation for Codex, plus a bounded supported-release
-> manifest for staged fleet upgrades. The no-PAT dispatch topology is locally
-> implemented but remains hosted-unverified.
-> Hosted canary generation 2 exposed a least-privilege mismatch: a same-repo
-> trusted-base controller received `issues: write` but GitHub rejected both PR
-> label deletions with HTTP 403. The repair requests only
-> `pull-requests: write`; it remains unverified until that exact workflow is on
-> the protected default branch and a new labeled lifecycle canary proves both
-> deletions and absence readback. This does not change release or cutover
-> authority.
+> manifest for staged fleet upgrades.
 
-## Closed reusable contract
+## Platform contract
 
-`contract/v1.json` permits only:
-
-- profiles `baseline`, `python`, `node`, `powershell`, and `critical-ml`;
-- full lowercase 40-character head and base commit SHAs;
-- a SHA-256 digest of the canonical changed-file list;
-- Python 3.11, 3.12, or 3.13 (default 3.12);
-- evidence retention from one through seven days (default three).
-
-There is no command input and no secret input. A consumer must pin every
-platform workflow and action to one literal full commit SHA recorded in
-`.github/ci-platform.lock.json`. `secrets: inherit` is forbidden.
+`contract/v1.json` holds the policy, the release scope and every open blocker.
+The validator accepts only its known sections. The merge gate has the profiles
+`baseline`, `python`, `node`, `powershell` and `critical-ml`. It takes no input,
+command or secret from a consumer, and `secrets: inherit` is forbidden.
 
 ## First release scope
 
@@ -50,23 +34,18 @@ the `python` profile. Merge queues, Dependabot admission and critical
 consumers are excluded. Consumers keep their own CI for protected `main`
 until a later release provides that evidence.
 
-The first release finalizes only through the source-bound merge gate. The
-consumer finalization templates and their dispatch chain are excluded too.
-Their controller still requires the hosted single-flight and label
-invalidation proofs, which stay open for the release that adds it.
-
-`CI / required` is therefore the only required context of the first release.
-Its terminal job already needs the security, coverage, review and findings
-jobs of the same run. The other five contexts come from the excluded
-consumer publishers and become required with the release that adds them.
+`CI / required` is the only required context. Its terminal job needs the
+security, coverage, review and findings jobs of the same run. No workflow may
+write checks or commit statuses, so nothing else can publish that context.
 
 Codex is the only required review provider. CodeRabbit, DeepSource and Codecov
 are withdrawn, so no part of the first release may require, wait for or upload
 to them. Codex is therefore a single point of failure on purpose: a missing,
 pending, stale, rate-limited or ambiguous Codex review blocks the merge, and
-nothing else can stand in for it. The sections below that describe the
-withdrawn services document the excluded consumer templates. A later release
-must remove those parts before it adds the templates back.
+nothing else can stand in for it. The label-driven workflows and consumer
+templates that used the withdrawn services are removed. Their blockers stay
+open, as described below. A later release that needs a second reviewer or a
+dispatch path must design it anew.
 
 Affected-test selection is excluded as well. The Python profile depends on
 the full isolated suite instead, so only the other profiles still stop at
@@ -200,9 +179,8 @@ pinned xdist workers; isolated mode loads only `xdist.plugin` explicitly, and
 the local complete-suite subprocess deadline remains fixed at 120 seconds.
 Its repository-and-event concurrency cancels only superseded pull-request
 runs; merge-group, `main` push, and scheduled runs retain independent keys and
-are never cancelled by that policy. The platform's privileged
-`pull_request_target` label invalidator also admits only same-repository heads,
-so an external fork cannot allocate its write-capable runner.
+are never cancelled by that policy. No workflow uses `pull_request_target` or a
+write permission.
 Source validation and the five candidate profile workflows install the same
 Linux x86-64 wheel lock with `--require-hashes` and binary distributions only.
 The lock covers direct tools and their dependencies. Hosted consumer evidence
@@ -329,8 +307,6 @@ blockers for the supported release and the ruleset readback:
   another pull request can change between the last read and the merge. Require
   resolved conversations and up-to-date branches in the repository's own rules.
   They narrow that window but do not close it.
-- The gate does not run `scripts/validate_consumer.py`. That check belongs to
-  the excluded consumer templates.
 
 The boundary is read again after the evidence. The accepted signals are:
 
@@ -352,6 +328,17 @@ draft earlier, re-run its failed jobs; the review jobs then still block. A pull
 request opened as ready runs everything at once and needs a re-run only if the
 Codex review was not finished in time. Closing and reopening the pull request
 starts a new run.
+
+A re-run has limits:
+
+- It cannot repair a failed coverage job, because the runtime evidence belongs
+  to the earlier attempt. Close and reopen the pull request instead.
+- Any re-run of a draft runs everything, even if only a fast check had failed.
+- GitHub allows re-runs for 30 days after the first run and at most 50 times.
+  After that, push a commit or reopen the pull request.
+
+A pull request can keep reporting its old base commit after `main` has moved.
+Every repository therefore needs the strict “branch must be up to date” rule.
 
 The scope, admission, review and final jobs use the one-CPU runner
 `ubuntu-slim`, because they never build, test or scan target code. Its label
@@ -441,18 +428,12 @@ extension not applicable, but never skip the common scan. Coverage is
 explicitly not applicable for baseline, Node, and PowerShell rather than being
 represented as a synthetic PASS.
 
-`.github/workflows/required.yml` and `reusable-final.yml` are explicitly named
-legacy/inactive; the former is manual-dispatch-only and its terminal job is
-named `LEGACY / inactive fast diagnostics`, so it cannot publish the stable
-`CI / required` context. Therefore
-the five mapped profile workflows are the complete source-bound
-`pull_request` plus `merge_group` candidate set for v1.
-Legacy workflows must still parse before hosted evidence can run: `job.*` and
-`runner.*` contexts are forbidden in job-level environment maps. Immutable
-workflow provenance is bound in step-level environment maps, while runner temp
-paths are exported by the first shell step through `GITHUB_ENV`. The
-PowerShell test wrapper derives every owned artifact path with `Join-Path`, so
-cleanup remains contained on Windows and Linux runners.
+The five mapped profile workflows are the complete source-bound `pull_request`
+plus `merge_group` candidate set for v1. `job.*` and `runner.*` contexts are
+forbidden in job-level environment maps, because such a workflow fails before
+hosted evidence can run. The PowerShell test wrapper derives every owned
+artifact path with `Join-Path`, so cleanup remains contained on Windows and
+Linux runners.
 
 The 2026-07-27 organization readback shows GitHub Code Quality disabled (the UI
 offers `Enable Code Quality`), with no context, threshold, configuration, or
@@ -472,199 +453,6 @@ to the production Ruff or strict-mypy configuration, its exact diagnostic ID,
 and a failing canary; CodeQL and other repository-owned security checks remain
 distinct.
 
-DeepSource disposition is also blocked. JSON Schema validates both the blocked
-template (including null evidence) and the stronger complete-map shape. A
-complete map must then pass semantic receipt validation: source config receipts
-bind repository/source SHA/config digest/analyzers; hosted inventories bind
-repository, provider signal IDs, reviewer/source metadata, and fresh
-timestamps; positive and negative canaries bind allowlisted owners, exact
-versions/config digests, fixture digests, output digests, and execution time.
-The live-ruleset and App/subscription preconditions are hashed evidence-file
-receipts with authenticated DeepSource/provider, source, reviewer, freshness,
-and semantic-state validation; bare booleans cannot authorize a transition.
-Expected exits and diagnostic hashes come from the immutable platform schema,
-not the execution receipt; actual values must match them exactly. Boolean
-exits, exit 126/127, coordinated receipt mutations, and unrelated failures
-therefore cannot prove a vulnerability. SCA graphs bind
-manifest/profile/package sets to CycloneDX-shaped SBOMs.
-
-The 2026-07-27 DeepSource readback records the fixed Team subscription,
-fail-on-no-data enabled, checked-in `.deepsource.toml` enabled, automatic AI
-credit recharge disabled, and the master AI Agents switch disabled. AI Review,
-AI Autofix, enhanced-secrets AI, and PR-report-card AI must remain disabled,
-but their individual hosted child-state receipts (including PR report card)
-and the hard overage stop remain blockers. A `DeepSource: AI Review` context is
-forbidden drift that fails closed.
-Deterministic analysis and SCA remain active. For each non-AI signal, a complete
-evidence set may support either `retain-unique-defense-in-depth` under the
-fixed-price/unlimited-PR policy or `replace-proven-duplicate`; the validator
-does not impose one estate-wide answer. Reachability, Dynamic Risk, EPSS, CVSS,
-and license-compliance are never silently retired. A replacement disposition
-requires an exhaustive, unique typed mapping for every hosted static rule and
-each of those five SCA capabilities to one deterministic central owner and an
-executed negative canary bound to the parent proof. The complete per-item
-semantic record—provider item, owner/tool/version/config, command, fixture,
-captured output, diagnostic digest, nonzero exit, and execution time—is covered
-by the RSA-signed execution payload. Its signed key set must exactly equal the
-hosted static-rule plus SCA-capability inventories, and each replacement receipt
-must exactly match its signed record; recomputing ordinary file hashes is not
-authorization. Missing, extra, duplicated, mismatched, or misowned entries
-retain/block the provider signal instead of claiming parity.
-Usage-priced AI Review has
-only one permitted outcome: `disable-usage-based-ai`. Hash-valid but
-semantically empty receipts are not proof.
-
-## Required-context ownership
-
-| Required context | Sole publisher |
-| --- | --- |
-| `CI / required` | the selected profile workflow's `merge` terminal job (exactly one of five immutable paths) |
-| `Security / required` | `.github/workflows/final-required.yml:publish-security` |
-| `Coverage / required` | `.github/workflows/final-required.yml:publish-coverage` |
-| `AI / CodeRabbit final` | `.github/workflows/coderabbit-final.yml:publish-coderabbit` |
-| `AI / Codex final` | `.github/workflows/codex-final-gate.yml:publish-codex` |
-| `AI / findings resolved` | `.github/workflows/ai-findings-resolved.yml:publish-findings` |
-
-Only those five consumer jobs have `checks:write`. They are metadata-only,
-never check out pull-request code, never receive provider credentials, and
-cannot write commit statuses. Security and coverage are published separately;
-one successful gate cannot mint the other context.
-
-`Security / required` also folds in native DeepSource evidence when the exact
-protected-base commit contains `.deepsource.toml`. The immutable platform
-publisher polls commit statuses and check runs for the exact PR head, pins the
-native DeepSource App/status identities, and requires a distinct status for
-each enabled analyzer (Python, JavaScript, Docker, Secrets or Test coverage) and each
-configured Python dependency file. Declare `dependency_file_paths` directly
-on the [Python analyzer](https://docs.deepsource.com/docs/platform/reference/core-analyzers).
-The parser also accepts the existing nested metadata form. Declaring both
-or setting paths on another enabled analyzer blocks evaluation. In particular,
-JavaScript directory hints do not establish which npm target is monitored.
-
-An enabled JavaScript analyzer also requires an explicit npm scope in
-`.github/ci-platform-deepsource-npm.toml` at the same protected base commit.
-The following synthetic example requires separate JavaScript and root npm
-results. The target ID is the stable segment following `sca/` in the
-authenticated dependency report. Check it across multiple runs before use.
-
-```toml
-version = 1
-[targets]
-"package.json" = "demo1"
-```
-
-For static analysis alone, leave the targets table empty. Keep the table and
-version. An unexpected npm result blocks that profile. A missing scope file,
-unknown target, different report ID or missing JavaScript verdict cannot pass.
-The scope records existing provider configuration and never provisions a scan.
-Its blob SHA is part of the evidence digest. Adding, removing or changing this
-file requires the same audited migration as other protected policies. Do not
-install this example during the release freeze.
-
-Unknown enabled analyzers, duplicate
-names, ambiguous dependency basenames and empty active policies fail closed.
-A latest status from another author blocks. Only authenticated provider
-updates count toward run history. Each such update must link to the exact repository and commit in GitHub
-and to a distinct analyzer or dependency report in one DeepSource run.
-Repeated updates to the same report use the newest status ID. Multiple
-run IDs in the active history block evaluation, even on a retry of the
-same commit. Status order alone cannot establish which run superseded
-another. Verify provider run ownership and retry behavior before adoption.
-The publisher also requires the unique newest App-owned `DeepSource analysis` check
-and includes a digest of that evidence in the published check. Missing,
-pending, duplicated, malformed, failed, timed-out, or unavailable analysis
-evidence fails closed. Separate Python and Docker commit statuses do not
-substitute for the App-owned analysis check. Verify the delivery format before
-any consumer adoption. An authenticated `DeepSource: AI Review` status or check
-signals configuration drift. Name collisions fail separately as untrusted
-evidence. Neither can authorize a pass. The refusal digest includes the
-observed record IDs and outcomes when their IDs are valid.
-`DeepSource: Test coverage` is ignored only while the trusted base config keeps
-that analyzer disabled. A
-pull request cannot delete or weaken its own config to bypass this gate because
-activation and policy come from the protected base.
-
-The central AI publisher does not decide whether CodeRabbit or Codex passed.
-Consumer-local, default-branch source at
-`.github/ci/evaluate_ai_provider.py` evaluates provider-native reviews,
-App-backed deliveries, failure/usage messages, and unresolved threads. The
-platform action validates and binds that evidence before publishing it.
-
-No synthetic text envelope is a success signal. CodeRabbit requires the newest
-unambiguous exact-head native review, the newest exact App-owned delivery after
-that review, its successful exact-head `CodeRabbit` check from the same App,
-complete review-thread pagination, zero unresolved provider threads, and no
-failure, quota, or outage marker. Duplicate IDs, malformed timestamps, stale
-heads, wrong Apps, skipped reviews, and incomplete pagination fail closed.
-The latest CodeRabbit review must contain text. Both readers also check
-every CodeRabbit review of that commit for architecture findings and comments
-outside the diff, including quoted sections and collapsed badges. These findings
-have no inline thread to resolve. A later comment on the
-same commit cannot clear them. Review the fix on a new commit, with fresh
-provider evidence. Unresolved inline threads still block across commits.
-
-Both readers first validate all same-name checks on the commit. Every
-entry needs a unique ID and a valid time interval. A completion time can
-sort correctly even when it precedes the start of its own check. The
-readers reject that history even if the invalid entry currently identifies
-another pull request. A pull request association at read time cannot prove
-who owned a check throughout its lifetime. This rule can delay a valid
-review, but keeps the history validation independent of that association.
-
-Both readers then bind each check to one pull request, repository and head.
-A valid failure on another pull request cannot replace the current result.
-If only other pull requests have checks, the current one stays pending
-until its own check arrives or polling expires. Unknown ownership or
-overlapping attempts for the current pull request block that revision.
-Correct the source of the ambiguity and review a new revision. A retry
-cannot repair malformed history.
-
-**Recovering a review with ambiguous ownership**
-
-A new success on the same commit cannot repair an earlier check whose
-owner is unknown. A pull request link can follow the branch to its new
-head while the check still describes the earlier commit.
-
-1. Pause promotion. Record the check IDs, App identities, check revisions
-   and pull request associations from the complete history before merging.
-   Keep the evidence private. A missing association after the pull request
-   closes cannot reconstruct what was verified earlier.
-2. Identify and correct the cause, such as a second writer using the same
-   check name. If the cause is unresolved, keep the hold. Do not retry
-   the same commit, reassign old results or remove review threads.
-3. On the next reviewed change, require a new provider review, delivery and
-   check for the new head. Verify their order, repository identities and
-   pull request. Confirm the full thread history remains resolved.
-
-Before activation, demonstrate both the refusal and the recovery on a
-hosted pull request. Preserve the two revisions and their separate evidence.
-An offline fixture can check reader behavior but cannot prove provider delivery.
-
-The AI and final context publishers check for other open pull requests
-using the same head on `main`. Each check reads one complete response including
-drafts. At 100 or more open pull requests targeting that branch, or if the
-response indicates pagination or a partial result, publication of success
-stops. Both publishers repeat the check after writing and after readback.
-A later change can invalidate this observation. A trusted
-merge decision must still bind the pull request, its current lifecycle and
-the revision being admitted. A named commit check alone cannot do this.
-
-Codex has no assumed native check and remains disabled unless a protected
-hosted-canary flag proves the exact native review/App-delivery shapes. Even
-with that flag, only a current-head native Codex review whose complete trimmed
-body is exactly `PASS`, followed by its App-owned delivery, can pass. Generic
-prose alone never flips that flag.
-
-Provider identities are closed:
-
-- CodeRabbit review actor `coderabbitai[bot]`; delivery App ID `347564`,
-  slug `coderabbitai`. Its native `CodeRabbit` check is mandatory and must be
-  completed successfully on the exact head by that App; “Review skipped” never
-  passes.
-- Codex review actor `chatgpt-codex-connector[bot]`; delivery App ID `1144995`,
-  slug `chatgpt-codex-connector`. No Codex-native check is assumed or invented,
-  and the local evaluator defaults its hosted-canary gate to false.
-
 ## Trust boundary
 
 Each profile-specific required workflow, when evaluated for a consumer
@@ -679,21 +467,12 @@ repository:
 - keeps bounded fast policy evaluation separate from all final-candidate
   dependency, test, security, and coverage execution.
 
-Final preflight keeps the repository read credential in the HTTPS broker.
-The Git worker runs as an unprivileged user in private Linux PID and network
-namespaces with a quota-limited temporary filesystem. After the worker exits,
-a fresh offline verifier reads a sealed object store. The fast lane and final
-evidence derive their paths using the same exact-commit Git diff. The preflight
-runner must provide non-interactive sudo and the Ubuntu native namespace tools.
-An unavailable launcher or incomplete transfer blocks final admission.
-
 The fast lane runs platform-owned structured-file validation or bounded Ruff
 format/lint against the target bytes plus the platform secret scan. It installs
 only the pinned platform toolchain; it does not install target dependencies,
-import target modules, run target tests, or start the target runtime. After
-Task 3 supplies a successful exact-head final admission, heavier untrusted
-profile execution occurs only in read-only, repository-unprivileged OCI
-containers.
+import target modules, run target tests, or start the target runtime. After a
+successful exact-head final admission, heavier untrusted profile execution
+occurs only in read-only, repository-unprivileged OCI containers.
 
 The Python supervisor stages a base-SHA-bound manifest containing the protected
 test policy and protected-file digests and mounts it read-only; the target
@@ -781,174 +560,18 @@ included, with no rule switched off. A plain `assert` in a test therefore stops
 the gate. An inline `# nosec` comment still silences a finding, Bandit skips a
 file that it cannot parse, and Python under any other name is not scanned.
 
-The validator compares all managed consumer controllers and the provider evaluator
-against the templates shipped by the exact platform commit. It rejects mutable
-actions, secret inheritance, pull-request-head execution in privileged jobs,
-context spoofing, status writers, and any sixth `checks:write` job.
-It also forbids every job-level reusable-workflow call in untrusted workflows:
-GitHub composes the caller and called job names into a check name, so an
-arbitrary pinned external workflow could otherwise synthesize a stable
-required context while still appearing as the GitHub Actions App.
-All unmanaged `push`, `pull_request`, `merge_group`, `workflow_dispatch`, and
-`workflow_call` jobs are treated as untrusted and therefore cannot receive
-secrets, a token reference, write/OIDC permission, environments, shared caches,
-or downloaded artifacts. The three exact managed final-subject, resume, and
-finalizer `workflow_dispatch` templates are the only exceptions: they execute
-metadata-only default-branch code, bind their caller/subject identities, and
-match the immutable platform templates byte-for-byte. Every other privileged
-event is rejected unless it is one of the exact managed templates. The
-organization required workflow itself is accepted only from `refs/heads/main`.
-
-That static validation runs after a feature-branch push. It cannot retract a
-secret already exposed by a malicious same-repository `push` workflow added in
-that push. Consumer rollout therefore additionally requires repository and
-organization policy that makes branch workflows secretless and unable to
+The gate checks a pull request only after its branch was pushed. It cannot
+retract a secret already exposed by a malicious same-repository `push` workflow
+added in that push. Consumer rollout therefore additionally requires repository
+and organization policy that makes branch workflows secretless and unable to
 obtain OIDC, environments, or write-capable tokens before default-branch
 validation. This is a hard no-cutover blocker, not a claim made by the
 validator.
 
-For privileged controllers, the live pull-request API and an exact structured
-run name bind the PR head/base; the run path, default-branch head/ref, actor,
-triggering actor, workflow ID, run ID, and attempt independently bind the
-controller source. Publishers validate both halves, repository and head
-repository, GitHub Actions App ID `15368`, and the current PR. The deterministic
-publisher also treats `referenced_workflows[].path` (authored selector),
-`.ref` (canonical branch/tag ref), and `.sha` (resolved source) as separate
-fields: it requires the reusable workflow's authored selector to be the
-literal locked `@<SHA>`, the resolved SHA to match, and no branch/tag ref.
-It never constructs a workflow path from `refs/heads/*`. Publishers paginate
-complete histories and refuse to write if a newer same-workflow/PR/head
-run—including a startup failure with no check—exists. They repeat that
-freshness check before and after the write.
-
-All five managed `pull_request_target` controller templates are filtered to base branch
-`main`. Their preflight, provider evaluator, promoter, and publishers also
-require the live pull request base ref to be exactly `main`, the base and head
-repository identities to match the target repository, and the workflow source
-to be exactly `refs/heads/main`. A PR targeting a release or feature branch
-cannot invoke a privileged controller from that branch's altered workflow.
-
-The check publishers and AI review promoter also read the exact
-[main branch reference](https://docs.github.com/en/rest/git/refs#get-a-reference)
-with their existing read access. The PR base and the live commit must both
-match the protected workflow SHA. Publishers repeat the read after listing
-prior checks, immediately before writing. If a later freshness check fails,
-they attempt cancellation and verify the result. The promoter rechecks the
-run and branch after adding the label and checks ownership before rollback. These reads
-cannot make publication atomic or guarantee that the branch stays current
-until merge. Keep the merge-time checks and rollout blockers in place.
-
-The label invalidator is now implemented as a consumer template and an
-installed platform canary workflow. The canary checks out the immutable
-workflow revision and compares the checkout commit with the trusted event
-SHA. A reopened PR can still name an older base in its payload. The PR head
-is used only to identify the labels to invalidate. On every new commit,
-reopen, or conversion to draft the controller removes both
-`ci-final` and `ai-review-ready`; retries only labels still present on an
-exact-head/lifecycle readback; and fails if absence cannot be proved.
-The first two hosted delete canaries failed closed with HTTP 403 while the job
-received `issues: write` and `pull-requests: read`. GitHub documents the PR-label
-endpoint as accepting Pull requests write, so all label-mutating controller
-roles now request `pull-requests: write` and no Issues permission. Repository
-Issues remains disabled; broader workflow-token and PR-approval settings remain
-disabled. `invalidation_controller_verified` still defaults to false until the
-repaired workflow is on the protected default branch and a hosted labeled
-lifecycle canary proves event delivery, both deletions, and final absence
-readback.
-`ready_for_review` must never re-finalize automatically. Existing checks remain
-attached to an old SHA after a new commit and cannot satisfy the new head, but
-same-SHA lifecycle reuse still requires external enforcement.
-
-The REST adapter now enumerates every matching workflow run ID and every
-attempt, including zero-job `startup_failure` rows, and rechecks the complete
-inventory before and after label writes. Page counts must agree, attempts
-must be contiguous, and the selected success must agree with the run detail.
-The first attempt must corroborate the original dispatch creation time in
-the workflow list. Intermediate attempt details may retain that time or
-report a separate retry creation time strictly after the prior completion
-and no later than their own update. Every attempt must match the dispatch
-workflow path, branch and controller commit. Order dispatches by original
-creation time and retries within each dispatch by attempt number. Every
-other matching dispatch must have finished strictly before the selected
-dispatch began.
-Overlaps and timestamp ties require a fresh dispatch after outstanding work
-finishes. A newer attempt of the selected run blocks even if it created no
-jobs. This remains a hard no-cutover blocker until hosted API fixtures prove
-the inventory is complete.
-
-For a read-only diagnostic, use `status --repo OWNER/REPO --pr NUMBER
---head FULL_HEAD_SHA --json` with the same trusted run identities in the
-controller environment. After source and job checks, status inspects the
-inventory without acquiring the mutation lease. Missing, inconsistent and
-superseded evidence returns a specific blocker. A matching inventory still
-returns `latest-run-inventory-unverified` while the trust gate is disabled.
-Use `finalize` for a new attempt. A repeated live finalize refuses to overwrite
-saved state. Use `resume` with the exact head for an existing attempt. When
-inventory trust is withdrawn, resume goes directly to refusal and rollback
-of applied labels without waiting for a diagnostic read.
-
-The new `final-subject-v1.yml` calls the reusable final workflow by immutable
-platform SHA for all five supported profiles and then terminates. The narrowly
-scoped `resume-finalizer-v1.yml` receives only the completed successful subject
-workflow, revalidates its exact run ID, attempt, bot identity, immutable platform
-SHA, current PR head, and protected base, and dispatches `finalize-python-v1.yml`.
-Duplicate completion delivery reuses one rigorously validated existing controller;
-manual resume reruns are rejected before dispatch.
-Final gate discovery uses the three reusable workflow display names
-and accepts only GitHub's optional caller-name prefix. Both subject and
-controller run source SHAs must equal the captured PR base SHA; a default-branch
-advance therefore blocks instead of changing trusted code mid-identity. The
-controller uses GitHub Actions concurrency keyed by repository, PR, and head
-with `cancel-in-progress: false`; a missing hosted-coordinator proof still
-blocks locally. The post-completion handoff creates a new immutable dispatch
-only after revalidating the same successful subject attempt. The dispatcher
-compares that attempt with the current run and reads the PR again before
-dispatch or reuse and after finding a new controller. The controller list
-is scoped to the protected base commit. Admit new dispatches only below
-100 runs on that base. To reconcile concurrent admissions, follow additional
-pages for existing controllers. Missing rows, duplicate IDs, changing counts
-and totals of 1,000 or more block the handoff.
-A retry or PR change detected
-after dispatch blocks the handoff but does not cancel the controller.
-Revalidate independently before publishing. The broad GitHub rerun
-endpoint remains forbidden because it cannot target an exact attempt safely.
-Only the source-bound merge gate may re-run the failed jobs of its newest run.
-Its quality lanes stay bound to the exact head and base. Its review jobs
+The broad GitHub rerun endpoint is forbidden because it cannot target an exact
+attempt safely. Only the merge gate may re-run the failed jobs of its newest
+run. Its quality lanes stay bound to the exact head and base. Its review jobs
 reject a superseded attempt and read all evidence again.
-
-`ci-final` starts deterministic final evidence; it does not directly start AI
-review. After the exact-head Security and Coverage publishers both write and
-read back successful, same-run, platform-owned checks, the metadata-only
-`promote-ai-review` job revalidates the PR, current protected workflow source,
-immutable platform source, current Actions run, complete workflow history, and
-both checks. It then adds `ai-review-ready`, reads the label back, repeats the
-current-head/run validation and checks the [issue event history](https://docs.github.com/en/rest/issues/events#list-issue-events).
-Before writing the label and again during readback, the promoter checks
-the newest attempt and repeats the publishers' complete open PR inventory.
-A shared head or an incomplete inventory stops promotion. If the label
-was written, the promoter checks ownership before attempting rollback.
-These observations do not cover a later change in PR membership. Recheck
-the PR, revision and lifecycle independently at merge.
-Success and rollback both require exactly one new ready-label transition by
-the GitHub Actions bot compared with the pre-write history. Interrupted
-verification enters rollback. If the event is missing or another writer has
-replaced the label, promotion fails and cleanup stops for reconciliation.
-Inspect the label and events before retrying. Events identify the bot. Multiple
-workflows can share that identity. GitHub removes a label by name and a concurrent edit
-after the last read can still race deletion. Require a single coordinated
-writer before relying on this path.
-The label can notify provider Apps, but GitHub suppresses ordinary
-workflow-triggering events created with `GITHUB_TOKEN`. Consequently the three
-current `pull_request_target:labeled` evaluator workflows do **not** start from
-this promoter and the AI contexts cannot publish. This is a hard cutover
-blocker. Conversely, a label added by a maintainer or another bot does start
-those workflows but carries no proof that the promoter or deterministic gates
-succeeded, so it can spend reviews prematurely. `ai-review-ready` is provider
-notification only, never orchestration authority. The no-PAT repair must either
-run exact-head evaluator/publisher jobs downstream in the same trusted final
-workflow, or use a supported `workflow_dispatch`/`repository_dispatch` path
-with promoter-bound run identity and fresh exact-head Security/Coverage
-readback. No synthetic provider pass is permitted.
 
 ## Protected branch and scheduled diagnostics
 
@@ -966,6 +589,19 @@ It makes no claim about changed lines. The binding step checks both checkouts,
 the precise caller bytes and the platform lock. It rejects branch creation,
 deletion, forced updates and non-ancestor bases. This checks consistency only.
 An independent authority must verify the assigned profile and supported pin.
+
+The platform lock is `.github/ci-platform.lock.json`:
+
+```json
+{
+  "sha": "<same-full-platform-sha>",
+  "contract_version": 1
+}
+```
+
+It must be a UTF-8 JSON object of at most 4,096 bytes with exactly two unique
+keys, integer `contract_version` equal to 1 and a full lowercase commit `sha`
+string. Do not substitute a branch or tag.
 
 Deterministic and security jobs run independently after binding. The isolated
 runtime requires both and uploads one short-lived artifact. A fresh job
@@ -1062,84 +698,7 @@ This matters when several schedules share one file.
 This is a point-in-time observation. Repeat it after a change or an unfinished
 run. Never use it to authorize a merge, deployment or platform rollout.
 
-## Heavy final evidence
-
-`reusable-final.yml` runs from an immutable full platform SHA with read-only
-target permissions. It includes:
-
-- Semgrep, Bandit medium/high findings, `pip-audit`, Ruff, formatting, mypy,
-  warning-as-error pytest, and hashed evidence;
-- repository-native `tools/sync_ci_environment.py --ci` when available;
-- coverage defaults 50% global, 95% diff, and 95% critical patch;
-- `coverage.critical_patch.target` and path-group floors from
-  `quality_debt.yml`;
-- fail-closed handling when a changed existing Python file is absent from
-  coverage JSON;
-- rejection of every changed line reported in coverage JSON as excluded, so
-  inline `# pragma: no cover` cannot turn executable patch lines into a zero
-  denominator; genuine comments and docstrings remain non-statements;
-- critical-ML docstring ratchet, mandatory data-quality fixture, column
-  signature audit, rebuild smoke test, path-group coverage, diff-cover, and the
-  repository-native coverage ratchet.
-
-The inactive reusable workflow stages pytest separately from application
-dependencies. Keep the nine pins in `requirements-pytest-linux.lock` aligned
-with the development lock, including the Linux x86-64 coverage wheels for
-Python 3.11 through 3.13. Rechecking the staged digest after hooks detects
-file changes, but a shared runner account cannot guarantee isolation during
-execution. Do not rely on this diagnostic for admission.
-
-Only the consumer coverage uploader has `id-token: write`. It checks out no
-code, downloads same-run evidence, verifies every component and digest, and
-then submits only `coverage.xml` through Codecov OIDC. A `pull_request_target`
-run has a base-branch ref. The upload therefore supplies the event PR number
-and the same preflight head SHA used for artifact selection and verification.
-The pinned action runs CLI v11.2.8 with search, file fixes, plugins and
-telemetry disabled. Before adoption or any uploader upgrade, confirm the
-processed report on the exact PR head and check the comparison base separately.
-
-### Offline template comparison
-
-In a trusted platform clone with both commits already present, run
-`python scripts/template_upgrade.py PREVIOUS CANDIDATE --propose` with two
-distinct full commit IDs. Capture stdout as bytes without shell transcoding.
-The proposal records SHA-256 digests before and after placeholder substitution
-for every file in both template trees. The tool reads the committed blobs
-without switching checkouts or executing either version.
-
-For an independent comparison, supply those exact bytes on stdin to
-`python scripts/template_upgrade.py PREVIOUS CANDIDATE --check SHA256`.
-Use a digest from an independently reviewed copy outside candidate control.
-A digest supplied alongside an untrusted proposal establishes no authority.
-Both sets must match. Reverse the two IDs to rehearse returning to the earlier
-template set. No files are installed and no release is authorized. This
-comparison does not validate project-specific policies or change the
-single-revision lock enforced by the consumer validator. The protected
-release manifest and its approval process are still outstanding.
-
-To check a proposed one-commit consumer update, append
-`--consumer CLONE BASE HEAD` to the comparison command. Use a trusted local
-clone with complete objects. Obtain the full consumer base commit independently
-from the protected branch and the head commit from the proposed change. Read
-both again before acting on the result. For example, in the trusted platform
-checkout, with the reviewed manifest available outside the consumer tree, run
-
-```sh
-python scripts/template_upgrade.py "$PREVIOUS" "$CANDIDATE" --check "$DIGEST" \
-  --consumer "$CLONE" "$BASE" "$HEAD" < "$MANIFEST"
-```
-
-The check reads committed Git objects without checking out or running consumer
-code. The head must have exactly the supplied base as its sole parent. Each
-lock must select its corresponding revision. Managed workflows, the provider
-evaluator and CodeRabbit configuration must match the rendered bytes at both
-ends. The two project policy files and every unrelated path must stay unchanged.
-Check the policies separately against both readers. For rollback, reverse the
-platform IDs and supply a new forward commit on the current consumer base.
-An offline match proves consistency only with the supplied inputs. It cannot
-establish that a base is current, grant release authority or replace CI.
-
-### Check the protected policy before upgrading
+## Checking the protected policy before upgrading
 
 The Python reader requires the JSON integer `1` for `version` in
 `.github/ci-platform-test-policy.json`. JSON Schema
@@ -1168,24 +727,8 @@ does not authorize installation or release.
 
 ## Consumer installation
 
-Copy `templates/consumer/.github` into a target repository. Replace every
-`__CI_PLATFORM_FULL_SHA__` token with the published platform commit SHA and
-create:
-
-```json
-{
-  "sha": "<same-full-platform-sha>",
-  "contract_version": 1
-}
-```
-
-at `.github/ci-platform.lock.json`. Both PR validation and the protected-branch
-preview require a UTF-8 JSON object of at most 4,096 bytes with exactly two
-unique keys, integer `contract_version` equal to 1 and a full lowercase
-commit `sha` string. Do not substitute a branch or tag.
-
-Every consumer also carries
-`.github/ci-platform-test-policy.json`, validated against the closed
+A consumer copies no workflow. The organization ruleset supplies the gate. Every
+consumer carries `.github/ci-platform-test-policy.json`, validated against the closed
 `contract/test-policy-v1.schema.json`. It contains only bounded test roots,
 allowlisted marker exclusions and registrations, protected support files, the
 optional `benchmark` plugin disablement, coverage module/path selectors, the
@@ -1278,34 +821,9 @@ dependency or an incompatible wheel must fail installation even if the audit
 succeeds. The older exact-pin format retains its existing checks. Neither
 format establishes hosted isolation or authorizes rollout.
 
-Set the numeric repository variable `CI_REQUIRED_WORKFLOW_ID` to the workflow
-ID of the organization ruleset `CI / required` workflow. The final preflight
-uses that immutable ID—not a name search—to verify the newest successful fast
-run and exact GitHub Actions job/check binding.
-
-CodeRabbit organization settings and `.coderabbit.yaml` must both disable
-automatic and incremental review, use the `ai-review-ready` label, disable
-draft review, and keep Autofix off. No `CODERABBIT_AUTOFIX_TOKEN` is permitted.
-CodeRabbit reviews are final-only; the $0.25/file usage add-on, recurring
-credit purchases, and automatic top-up are disabled, and rate-limit exhaustion
-waits fail closed without a provider PASS. Codex remains exact-head/final-only with purchased credits,
-automatic reload, and overage disabled; quota exhaustion likewise waits fail
-closed. DeepSource automatic AI recharge and every pooled-credit AI feature
-remain disabled. All three policies require hosted resolved-settings readback
-before their contexts can be required.
-
-The consumer template ships one exact root `.coderabbit.yaml`: assertive,
-label-only review; no draft or incremental review; closed bot exclusions; and
-Autofix plus every other write-capable finishing touch disabled. The
-[review policy](https://www.coderabbit.ai/integrations/schema.v2.json) disables
-automatic approvals, approvals on skipped reviews and author approval commands.
-Do not restore the legacy `request_changes_workflow: true` alias. Verify
-blocking findings through the required checks and unresolved review threads.
-A provider comment cannot substitute for independent approval. The integrity
-validator requires byte-equivalence to that template, preflight classifies any
-change as `critical-ml`, and protected-policy comparison prevents a PR from
-weakening it. CodeRabbit organization/global overrides have higher precedence,
-so hosted resolved-configuration readback remains mandatory before cutover.
+Codex reviews only the exact head. Purchased credits, automatic reload and
+overage stay disabled, and an exhausted quota waits fail closed. A hosted
+readback of these settings is required before the context can be required.
 
 ## Required GitHub configuration and rollout
 
@@ -1363,10 +881,9 @@ The steps:
    replace the five organization ruleset mappings.
 4. Promote the canary-only attestation into a protected supported-release
    manifest before the first consumer pin. Each allowed full SHA must carry
-   closed digests for its exact controller templates, evaluator, and
-   CodeRabbit policy. Keep old releases supported during the canaries in
-   step 11, then retire them deliberately; never accept arbitrary historical
-   SHAs.
+   closed digests for the files that a consumer copies from it. Keep old
+   releases supported during the canaries in step 11, then retire them
+   deliberately; never accept arbitrary historical SHAs.
 5. Require GitHub-authored actions only for the first release, and enforce
    full-length action SHAs.
 6. After every blocker in `x-first-release.required_before_release` is removed
@@ -1386,17 +903,15 @@ The steps:
    evidence must prevent merging. Keep activation blocked until the merge
    authority enforces these conditions. Then require the contexts in
    `x-first-release.required_contexts`, bound to their observed publishers
-   where supported. Require all six contexts in `contract/v1.json` only with
-   the release that adds the consumer finalization chain.
+   where supported.
    A named commit context alone cannot authorize a merge.
 8. Require the strict “branch must be up to date” ruleset setting. Until every
    required context is produced for a synthetic merge-group SHA, this is the
    only hosted rule preventing an unchanged PR head from reusing evidence that
    was bound internally to an older base SHA.
-9. Do **not** enable a merge-queue rule during the initial rollout. Only
-   `CI / required` currently binds the synthetic merge-group SHA; the five
-   final Security, Coverage, and AI contexts are intentionally bound to the PR
-   head. Requiring all six on a merge queue now would deadlock it.
+9. Do **not** enable a merge-queue rule during the initial rollout. The gate
+   cannot yet map a synthetic merge group to the reviews of its pull requests,
+   so it blocks every merge group.
 10. Keep paid Actions overage disabled. Budget exhaustion must stop merges.
 11. Canary one Python repository that is not a critical consumer for the first
     release. Canary one critical repository, one hobby repository, and one
@@ -1416,20 +931,6 @@ file and a changed-test case: the first must not fall back to an unprovisioned
 full suite, while the second must prove protected selection, repository
 dependency synchronization, `pip check`, real test collection, and zero
 skips.
-
-For a repository already using DeepSource, retain its existing local
-DeepSource wrapper as a required rollback gate until the central
-`Security / required` check has passed a hosted exact-head canary that includes
-all configured SCA contexts and provider identity readback. Only then remove
-the duplicate wrapper in the same ruleset cutover. A local test cannot prove
-hosted DeepSource delivery.
-
-Before a rollback, verify the earlier reader against the unchanged protected
-configuration. Compare the full set of dependency contexts and withhold each
-result in turn. Missing or failing results must block the earlier gate.
-If that reader cannot enforce the same checks, keep the current gate or
-restore and verify the required local wrapper before any version change.
-Do not move a dependency declaration just to accommodate an older reader.
 
 All five mapped merge-gate workflows retain the unfiltered `merge_group`
 trigger. Their pure policy binds the synthetic SHA and immutable profile/path
@@ -1635,8 +1136,8 @@ On Linux, run the same hermetic test harness with
   non-authoritative and it is not a supported consumer release.
 - Cutover is explicitly blocked. The current same-repository Actions design
   cannot invalidate older successful manual contexts when a newer same-SHA
-  attempt dies before any job starts. Label deletion also cannot erase old
-  same-SHA required checks after close-to-reopen or draft-to-ready transitions.
+  attempt dies before any job starts, or after close-to-reopen or draft-to-ready
+  transitions.
 - Isolated target containers still own their scratch evidence. Prove storage
   enforcement and cleanup on a hosted runner and independently observe test
   completion before relying on any runtime result for admission.
@@ -1656,19 +1157,10 @@ On Linux, run the same hermetic test harness with
   before this default-branch validator sees it. Organization/repository Actions
   policy and secret placement must make that first execution harmless; this
   has not been hosted-proven.
-- Hosted provider delivery, Codecov OIDC, ruleset source binding, merge queue,
-  public platform source identity, DeepSource exact-head delivery, and App
-  ownership require live canaries.
-- CodeRabbit native review/App/check evidence and Codex native review/App
-  evidence still need hosted canaries. Codex remains disabled, and no generic
-  bot comment, completion state, or synthetic envelope is a substitute for the
-  exact current native review result `PASS`.
-- Finalization now has local production-shaped source attestation, complete
-  GraphQL review-thread/nested-comment pagination, complete same-head attempt
-  inventory, exact-attempt dispatch/resume, an installed invalidation canary,
-  and non-cancelling GitHub-native concurrency. None is cutover authority until
-  live API/event/concurrency readbacks prove those semantics and all
-  hosted-verification flags are enabled from protected configuration.
+- Hosted provider delivery, ruleset source binding, merge queue, public platform
+  source identity and App ownership require live canaries. No generic bot
+  comment, completion state or synthetic envelope is a substitute for the live
+  Codex state of the exact head.
 - GitHub Code Quality still needs authenticated organization `No repositories`
   enforcement and billing-cessation receipts; the disabled UI alone is not
   completion evidence.
@@ -1678,23 +1170,13 @@ On Linux, run the same hermetic test harness with
   verification remain open.
 - The Python 3.12.13 Linux wheel lock only covers the platform tools. Target
   dependency isolation and hosted supply-chain verification remain open.
-- The active source-bound merge gate checks out the platform source separately.
-  The old required/reusable-final workflows are inactive legacy evidence, not
-  v1 candidates. Public publication is authorized only for a sanitized root
-  snapshot and non-authoritative hosted source-identity canaries; PAT fallback
-  is forbidden.
-- The validator currently authenticates only a consumer pin equal to the active
-  platform workflow SHA. That cannot support sequential fleet rollout: any
-  platform commit would break every older consumer. A protected bounded release
-  manifest with exact template digests is required before any consumer pin or
-  production rollout.
-- The promoter's `GITHUB_TOKEN` label mutation cannot trigger the three current
-  label-event evaluator workflows. Their CodeRabbit, Codex, and aggregate
-  contexts remain unreachable until the cadence is co-located in the trusted
-  final workflow or moved to a supported exact-head-revalidated dispatch
-  event. Labels written by other actors are not trusted promoter provenance and
-  must not become orchestration authority. A PAT is not an acceptable repair.
-- Initial rollout explicitly excludes merge queue; enabling it before all six
-  contexts bind the synthetic SHA is a fail-closed cutover blocker.
+- The merge gate checks out the platform source separately. Public publication is
+  authorized only for a sanitized root snapshot and non-authoritative hosted
+  source-identity canaries; PAT fallback is forbidden.
+- The gate accepts only a ruleset pinned to its own running commit. Staged fleet
+  upgrades still need a protected, bounded release manifest before any consumer
+  pin or production rollout.
+- Initial rollout explicitly excludes merge queue; enabling it before
+  `CI / required` binds the synthetic SHA to reviewed pull requests is a fail-closed cutover blocker.
 - GitHub billing and Actions availability must be repaired before any
   externally green result is treated as deterministic CI.

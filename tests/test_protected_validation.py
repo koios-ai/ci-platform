@@ -222,7 +222,7 @@ def test_invalid_event_stops_before_execution(sample: tuple[Path, dict[str, str]
         gate.bind({**values, key: value}, workspace / "platform", workspace / "target")
 
 
-@pytest.mark.parametrize("change", ["lock", "template", "ambiguous", "dirty", "unrelated"])
+@pytest.mark.parametrize("change", ["lock", "oversized", "template", "ambiguous", "dirty", "unrelated"])
 def test_protected_source_drift_blocks(sample: tuple[Path, dict[str, str]], tmp_path: Path, change: str) -> None:
     workspace, values = sample
     target = tmp_path / "target"
@@ -231,6 +231,8 @@ def test_protected_source_drift_blocks(sample: tuple[Path, dict[str, str]], tmp_
     if change == "template":
         with (target / gate.CALLER).open("ab") as stream:
             stream.write(b"# drift\n")
+    elif change == "oversized":
+        lock.write_text(lock.read_text(encoding="utf-8") + " " * gate.LOCK_LIMIT, encoding="utf-8")
     elif change == "ambiguous":
         lock.write_text('{"sha":"other",' + lock.read_text(encoding="utf-8")[1:], encoding="utf-8")
     elif change in ("lock", "dirty"):
