@@ -118,12 +118,44 @@ and reads back that it is gone.
 `x-pilot-ruleset-exception` permits one more organization ruleset, for a pilot
 in one consumer repository. It is the repository whose commitment also stands in
 `accepted_limits`, so its identity stays private. The ruleset names one exact
-audited platform commit and starts in evaluate mode, where it blocks nothing.
-Activating it needs a second explicit maintainer approval that looks at the
-evaluate results. The repository keeps its own CI and its required checks. The
-ruleset is removed on 31 March 2027, or earlier when the pilot stops. A longer
-pilot needs a new audited change. Pilot results close no blocker by themselves,
-and no other consumer is covered.
+audited platform commit. Pilot results close no blocker by themselves, and no
+other consumer is covered. The repository keeps its own CI and its required
+checks.
+
+The pilot needs two explicit maintainer approvals. Merging this exception is
+neither of them:
+
+1. Creating the ruleset, even in evaluate mode, where it blocks nothing.
+2. Making it active, after looking at the evaluate results.
+
+Changing the platform commit during the pilot returns the ruleset to evaluate
+mode and needs both approvals again.
+
+The gate cannot turn green in evaluate mode. GitHub returns only active rules
+to the review readers, and they stop when no active rule requires the platform
+workflow. `Koios CI / Codex evidence` therefore fails,
+`Koios CI / findings resolved` is skipped, and `CI / required` fails. That red
+result is expected and is not a finding about the pull request. The second
+approval looks at these results instead:
+
+- the seven jobs before the review: fast scope, fast deterministic, final
+  candidate admission, deterministic, security, isolated runtime evidence and
+  coverage;
+- that the Codex evidence job stops for exactly this reason;
+- Codex's own review of the same head on the pull request;
+- the repository's own CI on the same head.
+
+This follows from GitHub's documentation and the readers' code. The complete
+gate has not run in evaluate mode yet. In the canary, a small test workflow
+started from a ruleset in evaluate mode, and the complete gate passed only under
+an active rule. The first pull request after activation must therefore show a
+complete pass, or the ruleset returns to evaluate mode.
+
+The ruleset is removed on 31 March 2027, or earlier when the pilot stops. A
+longer pilot needs a new audited change. The maintainer who approves the
+ruleset also owns its removal, including after an interrupted pilot, and reads
+back that it is gone. No code enforces the end date or the removal: the
+validator checks only this contract and cannot see the live ruleset.
 
 `ruleset_activation_permitted` stays false. Neither exception is a cutover.
 
@@ -1268,7 +1300,22 @@ so hosted resolved-configuration readback remains mandatory before cutover.
 The following separates the approved public pre-release publication from the
 still-deferred production cutover. While
 `x-rollout-status.cutover_permitted` is false, only steps explicitly marked as
-pre-release canary work are authorized:
+pre-release canary work are authorized. The one addition is the pilot ruleset
+of `x-pilot-ruleset-exception`, with its own approvals. For that pilot:
+
+- step 3 applies: the five source workflows stay disabled, with a readback
+  before the ruleset leaves evaluate mode;
+- step 6 does not apply. The exception allows the one rule before the blockers
+  are closed, targets the repository directly instead of through `ci_profile`,
+  starts in evaluate mode and names no bypass actor;
+- step 7 applies in full before activation, except that `CI / required` comes
+  from the required workflow and is not added as a separate context. The second
+  approval names the evidence for each condition;
+- steps 8, 9 and 10 apply: strict up-to-date branches, no merge queue, and no
+  paid overage;
+- steps 4, 5 and 11 stay open. The pilot neither performs nor replaces them.
+
+The steps:
 
 1. **Pre-release canary work:** publish only a sanitized root snapshot to the
    approved public repository. Never push this staging repository's reachable
