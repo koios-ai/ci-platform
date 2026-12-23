@@ -20,7 +20,7 @@ jobs:
   fast-scope:
     name: Koios CI / fast scope
     if: github.repository != 'koios-ai/ci-platform'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
     timeout-minutes: 10
     permissions:
       contents: read
@@ -30,6 +30,7 @@ jobs:
       profile: ${{ steps.scope.outputs.profile }}
       native: ${{ steps.scope.outputs.native }}
       admitted: ${{ steps.scope.outputs.admitted }}
+      draft: ${{ steps.scope.outputs.draft }}
       blocker: ${{ steps.scope.outputs.blocker }}
       deterministic_status: ${{ steps.scope.outputs.deterministic_status }}
       security_status: ${{ steps.scope.outputs.security_status }}
@@ -133,7 +134,7 @@ jobs:
     name: Koios CI / final candidate admission
     needs: [fast-scope, fast-deterministic]
     if: github.repository != 'koios-ai/ci-platform' && needs.fast-scope.result == 'success' && needs.fast-deterministic.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions:
       contents: read
@@ -146,6 +147,10 @@ jobs:
         run: |
           if [[ '${{ needs.fast-scope.outputs.admitted }}' != 'true' ]]; then
             echo "Final candidate blocked: ${{ needs.fast-scope.outputs.blocker }}" >&2
+            exit 1
+          fi
+          if [[ '${{ needs.fast-scope.outputs.draft }}' != 'false' && '${{ github.run_attempt }}' == '1' ]]; then
+            echo "Draft: only the fast checks ran. Mark it ready, wait for the Codex review, then re-run the failed jobs." >&2
             exit 1
           fi
           echo "Exact-head final candidate admitted"
@@ -379,7 +384,7 @@ jobs:
     name: Koios CI / Codex evidence
     needs: [fast-scope, final-candidate, deterministic, security, runtime-evidence, coverage]
     if: github.repository != 'koios-ai/ci-platform' && needs.final-candidate.result == 'success' && needs.final-candidate.outputs.admitted == 'true' && needs.deterministic.result == 'success' && needs.security.result == 'success' && needs.runtime-evidence.result == 'success' && needs.coverage.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions:
       actions: read
@@ -410,7 +415,7 @@ jobs:
     name: Koios CI / findings resolved
     needs: [fast-scope, final-candidate, deterministic, security, runtime-evidence, coverage, codex-evidence]
     if: github.repository != 'koios-ai/ci-platform' && needs.final-candidate.result == 'success' && needs.final-candidate.outputs.admitted == 'true' && needs.deterministic.result == 'success' && needs.security.result == 'success' && needs.runtime-evidence.result == 'success' && needs.coverage.result == 'success' && needs.codex-evidence.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions:
       actions: read
@@ -451,7 +456,7 @@ jobs:
       - codex-evidence
       - findings-resolved
     if: github.repository != 'koios-ai/ci-platform' && always()
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions:
       contents: read

@@ -1013,6 +1013,26 @@ REVIEW_JOBS: dict[str, tuple[str, str, tuple[str, ...], tuple[str, ...]]] = {
 }
 
 
+# One CPU, no Docker and a 15-minute limit, for a third of the price. Only jobs
+# that never build, test or scan target code may use it.
+SMALL_RUNNER = "ubuntu-slim"
+SMALL_JOBS = {"fast-scope", "final-candidate", *REVIEW_JOBS, "merge"}
+ADMISSION_STEP = {
+    "name": "Enforce authoritative final-candidate admission",
+    "shell": "bash",
+    "run": """if [[ '${{ needs.fast-scope.outputs.admitted }}' != 'true' ]]; then
+  echo "Final candidate blocked: ${{ needs.fast-scope.outputs.blocker }}" >&2
+  exit 1
+fi
+if [[ '${{ needs.fast-scope.outputs.draft }}' != 'false' && '${{ github.run_attempt }}' == '1' ]]; then
+  echo "Draft: only the fast checks ran. Mark it ready, wait for the Codex review, then re-run the failed jobs." >&2
+  exit 1
+fi
+echo "Exact-head final candidate admitted"
+""",
+}
+
+
 def expected_review_job(job_id: str) -> dict[str, Any]:
     """Return the only accepted shape of a job that may hold the read-only token."""
     name, title, readers, reviews = REVIEW_JOBS[job_id]
@@ -1028,7 +1048,7 @@ def expected_review_job(job_id: str) -> dict[str, Any]:
                 *[f"needs.{lane}.result == 'success'" for lane in lanes],
             ]
         ),
-        "runs-on": "ubuntu-24.04",
+        "runs-on": SMALL_RUNNER,
         "timeout-minutes": 5,
         "permissions": dict.fromkeys(("actions", "contents", "pull-requests"), "read"),
         "steps": [
@@ -1160,6 +1180,18 @@ def _check_gate_toolchain_and_scope(jobs: dict[str, Any]) -> None:
     ]
     if len(policy_steps) != 1:
         raise ValueError("merge gate does not execute the authoritative policy model")
+
+
+def _check_admission(jobs: dict[str, Any]) -> None:
+    """Stop the first attempt of a draft with a failure, so that a re-run repeats it."""
+    if jobs["final-candidate"].get("steps") != [ADMISSION_STEP]:
+        raise ValueError("final-candidate admission differs from the closed one")
+    outputs = jobs["fast-scope"].get("outputs", {})
+    if any(outputs.get(name) != f"${{{{ steps.scope.outputs.{name} }}}}" for name in ("admitted", "blocker", "draft")):
+        raise ValueError("final-candidate admission does not read the authoritative scope")
+    for job_id, job in jobs.items():
+        if job.get("runs-on") != (SMALL_RUNNER if job_id in SMALL_JOBS else "ubuntu-24.04"):
+            raise ValueError(f"merge gate job {job_id} uses an unexpected runner")
 
 
 def _check_fast_lane(fast_job: dict[str, Any]) -> None:
@@ -1527,7 +1559,7 @@ def _check_legacy_workflows(root: Path) -> None:
 # The checks above explain what each job must do. This digest also stops a change
 # they do not foresee, such as a disabled step or another shell. Update it only
 # with a reviewed change to the gate jobs, which are the same in every profile.
-REVIEWED_GATE_JOBS_SHA256 = "f2b1bcc8cb30a89debdc74a2e66530b5198f82dfde196c35e206b1863444923f"
+REVIEWED_GATE_JOBS_SHA256 = "044d3c13baea9e3a59e822fdf9b8ab22e932e4e1e3d78e6aefc01104ff6a3e90"
 
 
 def _check_reviewed_jobs(workflow: dict[str, Any]) -> None:
@@ -1543,6 +1575,7 @@ def _validate_merge_gate(path: Path, profile: str) -> None:
     _check_gate_header(workflow, profile)
     jobs = _closed_gate_jobs(workflow)
     _check_gate_toolchain_and_scope(jobs)
+    _check_admission(jobs)
     _check_fast_lane(jobs["fast-deterministic"])
     _check_heavy_lanes(jobs)
     _check_profile_lanes(jobs)
