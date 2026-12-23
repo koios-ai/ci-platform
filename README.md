@@ -422,6 +422,15 @@ The 90-minute job limit leaves a nominal ten minutes for teardown, upload
 and runner overhead. Time before the first step, runner cancellation and
 daemon-side build cleanup still need independent hosted verification.
 
+When a Python run fails, the log names the failed step. For types it adds the
+file, line and error code, and for tests the file and the test. It shows at most
+20 lines, and only files that the exact head tracks and names that such a file
+defines. It never shows messages, output or the values of a parametrized test. To
+see those, run the test or Mypy locally. The full test run stops at its first
+failure, so more tests can fail than the log names. A skipped test also fails the
+run and is named as skipped. The details come from the pull request's own result
+files, so a hostile run can blame the wrong test, but the run stays red.
+
 Candidate code can still forge internally consistent output. The coverage job
 therefore stops unless the protected base of the one authorized repository
 accepts that limit, as described above. Release requires
