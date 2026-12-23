@@ -305,17 +305,10 @@ def _python_plan(
         return commands
     if lane == "security":
         bandit_config = platform_root / "contract" / "bandit-v1.ini"
+        # Bandit matches this text anywhere in a path, and without it Bandit skips
+        # folders such as .tox. The Git directory is the only path left out.
         commands.append(
-            _python_module(
-                platform_root,
-                "bandit",
-                "--ini",
-                str(bandit_config),
-                "-r",
-                ".",
-                "-x",
-                "tests,.venv,venv",
-            )
+            _python_module(platform_root, "bandit", "--ini", str(bandit_config), "-r", ".", "-x", "./.git/")
         )
         return commands
     if lane != "coverage":

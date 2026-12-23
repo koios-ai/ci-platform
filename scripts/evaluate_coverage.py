@@ -19,6 +19,8 @@ from typing import Any, NamedTuple
 
 import coverage
 import yaml
+from coverage.exceptions import NotPython
+from coverage.parser import PythonParser
 
 DEFAULT_CRITICAL_PATHS: tuple[str, ...] = (
     "src/features/",
@@ -324,7 +326,7 @@ def _patch_coverage(
         measurable = (lines & (executed | missing)) - failure_lines.get(path, set())
         diff_hit += len(measurable & executed)
         diff_total += len(measurable)
-        if any(_matches(path, marker) for marker in policy.critical_paths):
+        if _is_critical(path, policy.critical_paths):
             critical_hit += len(measurable & executed)
             critical_total += len(measurable)
     diff_coverage = 100.0 if diff_total == 0 else diff_hit * 100.0 / diff_total
@@ -422,14 +424,29 @@ def evaluate_report(
     }
 
 
+def _is_critical(path: str, markers: Sequence[str]) -> bool:
+    return any(_matches(path, marker) for marker in markers)
+
+
 def _measured_as(path: str, sources: Sequence[str], test_roots: Sequence[str]) -> str | None:
     if _under(path, [*sources, *(source + ".py" for source in sources)]):
         return "product"
     return "test" if _under(path, test_roots) else None
 
 
+def _hidden_python(path: str, blob: bytes) -> bool:
+    """Tell whether a changed file is a Python program that coverage does not recognize."""
+    suffix = pathlib.PurePosixPath(path).suffix.lower()
+    if suffix == ".pyw":
+        return True
+    if suffix:
+        return False
+    first = _source_git("cat-file", "blob", blob.decode("ascii")).split(b"\n", 1)[0]
+    return first.startswith(b"#!") and b"python" in first
+
+
 def _changed_entries(
-    base: str, head: str, sources: Sequence[str], test_roots: Sequence[str]
+    base: str, head: str, sources: Sequence[str], test_roots: Sequence[str], critical: Sequence[str]
 ) -> list[tuple[str, bytes | None, bytes]]:
     """List every Python file that the head adds or changes, as (path, old blob, new blob)."""
     ancestors = _source_git("merge-base", "--all", base, head).split()
@@ -449,18 +466,25 @@ def _changed_entries(
         names = fields[position + 1 : position + (3 if status[:1] == b"R" else 2)]
         position += 1 + len(names)
         path = names[-1].decode("utf-8")
-        if status == b"D" or not path.endswith(".py"):
+        if status == b"D":
+            continue
+        if not path.endswith(".py"):
+            # A submodule has no file content to read here.
+            if mode != b"160000" and _hidden_python(path, new):
+                raise ValueError(f"changed Python program needs a .py ending: {path}")
             continue
         if mode not in {b"100644", b"100755"} or "\\" in path:
             raise ValueError("changed Python paths require ordinary tracked files")
         # Text that only now becomes a Python file is new code in full. So is a file
-        # that moves into the product or the tests, because its old lines never met this floor.
+        # that moves into the product, the tests or a critical path, because its old lines
+        # never met that floor.
         origin = names[0].decode("utf-8")
         fresh = (
             status == b"A"
             or not origin.endswith(".py")
             or fields[position - len(names) - 1][1:4] != b"100"
             or _measured_as(origin, sources, test_roots) != _measured_as(path, sources, test_roots)
+            or (_is_critical(path, critical) and not _is_critical(origin, critical))
         )
         entries.append((path, None if fresh else old, new))
     return entries
@@ -488,14 +512,18 @@ def _check_line_numbering(source: bytes) -> None:
         raise ValueError("changed Python file needs UTF-8, ASCII or Latin-1 encoding")
 
 
-def _changed_lines(old: bytes, new: bytes, old_id: bytes, new_id: bytes) -> set[int]:
-    """Compare two exact blobs, then prove that all other lines are unchanged."""
+def _changed_lines(old: bytes, new: bytes, old_id: bytes, new_id: bytes) -> tuple[set[int], set[int]]:
+    """Compare two exact blobs, then prove that all other lines are unchanged.
+
+    Returns the new lines, and the lines after which something was only removed.
+    """
     before, after = _lines(old), _lines(new)
     # Blobs have no path here, and --text overrides any attribute of the target.
     command = ("diff", "--unified=0", "--text", "--no-ext-diff", "--no-textconv", "--no-color")
     diff = _source_git(*command, old_id.decode("ascii"), new_id.decode("ascii"))
     removed: set[int] = set()
     added: set[int] = set()
+    cuts: set[int] = set()
     for line in diff.split(b"\n"):
         if not line.startswith(b"@@"):
             continue
@@ -504,11 +532,28 @@ def _changed_lines(old: bytes, new: bytes, old_id: bytes, new_id: bytes) -> set[
             raise ValueError("changed line range is malformed")
         for target, start, count in ((removed, match[1], match[2]), (added, match[3], match[4])):
             target.update(range(int(start), int(start) + int(count or b"1")))
+        if match[4] == b"0":
+            cuts.add(int(match[3]))
     kept_before = [line for number, line in enumerate(before, 1) if number not in removed]
     kept_after = [line for number, line in enumerate(after, 1) if number not in added]
     if kept_before != kept_after:
         raise ValueError("changed lines do not reconcile with the exact files")
-    return added
+    return added, cuts
+
+
+def _statement_starts(source: bytes, lines: set[int], cuts: set[int]) -> set[int]:
+    """Find the first lines of the statements that a change touches on a later line.
+
+    Coverage counts a statement on its first line only.
+    """
+    encoding, _ = tokenize.detect_encoding(io.BytesIO(source).readline)
+    parser = PythonParser(text=source.decode(encoding))
+    try:
+        parser.parse_source()
+    except NotPython as error:
+        raise ValueError("changed Python file does not parse") from error
+    inside = {line for line in cuts if line and parser.first_line(line) == parser.first_line(line + 1)}
+    return set(parser.first_lines(lines | inside))
 
 
 def _blobs(identifiers: list[bytes]) -> dict[bytes, bytes]:
@@ -529,7 +574,11 @@ def _blobs(identifiers: list[bytes]) -> dict[bytes, bytes]:
 
 
 def changed_python_lines(
-    base_sha: str, head_sha: str, sources: Sequence[str] = (), test_roots: Sequence[str] = ()
+    base_sha: str,
+    head_sha: str,
+    sources: Sequence[str] = (),
+    test_roots: Sequence[str] = (),
+    critical: Sequence[str] = (),
 ) -> dict[str, set[int]]:
     """Map every added or changed Python file to its new line numbers.
 
@@ -538,7 +587,7 @@ def changed_python_lines(
     """
     if not re.fullmatch(r"[0-9a-f]{40}", base_sha) or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
         raise ValueError("base/head SHA is malformed")
-    entries = _changed_entries(base_sha, head_sha, sources, test_roots)
+    entries = _changed_entries(base_sha, head_sha, sources, test_roots, critical)
     blobs = _blobs(sorted({item for _, old, new in entries for item in (old, new) if item is not None}))
     changed: dict[str, set[int]] = {}
     for path, old, new in entries:
@@ -546,8 +595,12 @@ def changed_python_lines(
         _check_line_numbering(source)
         if old is None:
             lines = set(range(1, len(_lines(source)) + 1))
+        elif old == new:
+            lines = set()
         else:
-            lines = _changed_lines(blobs[old], source, old, new) if old != new else set()
+            lines, cuts = _changed_lines(blobs[old], source, old, new)
+            if _measured_as(path, sources, test_roots):
+                lines |= _statement_starts(source, lines, cuts)
         if changed.setdefault(path, lines) is not lines:
             raise ValueError("changed file inventory repeats a path")
     return changed
@@ -557,6 +610,7 @@ def _failure_lines(source: bytes) -> set[int]:
     """Find the lines that only report a failed check and hold no other logic."""
     failures: set[int] = set()
     others: set[int] = set()
+    lines = _lines(source)
     for node in ast.walk(ast.parse(source)):
         if not isinstance(node, ast.stmt):
             continue
@@ -566,6 +620,8 @@ def _failure_lines(source: bytes) -> set[int]:
             plain = all(isinstance(value, ast.Constant) and isinstance(value.value, str) for value in error.args)
             error = error.func if plain else None
         reports = isinstance(error, ast.Name) and error.id == "AssertionError"
+        # The line may start with other code, such as an except clause.
+        reports = reports and not lines[node.lineno - 1][: node.col_offset].strip()
         (failures if reports else others).add(node.lineno)
     return failures - others
 
@@ -621,7 +677,15 @@ def _check_source_inventory(report: Mapping[str, Any], head: str, sources: list[
     tests = _tracked_sources(head, test_roots) if test_roots else {}
     rows = report["files"]
     by_path = {name.replace("\\", "/"): entry for name, entry in rows.items()}
-    # The producer may leave out a test file that never ran. A changed one must be there.
+    # The producer may leave out a helper or a data file that never ran. Pytest imports every
+    # test file, so a missing one was not collected. A changed file must always be there.
+    uncollected = sorted(
+        path
+        for path, (_, size) in tests.items()
+        if size and path not in by_path and re.fullmatch(r"test_.*|.*_test", pathlib.PurePosixPath(path).stem)
+    )
+    if uncollected:
+        raise ValueError(f"test file was not collected: {uncollected[:20]!r}")
     if not files.keys() <= by_path.keys() <= files.keys() | tests.keys() or len(by_path) != len(rows):
         raise ValueError("coverage file inventory differs from protected sources")
     files.update({path: entry for path, entry in tests.items() if path in by_path})
@@ -820,13 +884,15 @@ def main() -> None:
     test_roots: list[str] = []
     if arguments.profile in {"python", "critical-ml"}:
         sources, test_roots = _protected_paths(arguments.base_sha, arguments.profile)
-    changed = changed_python_lines(arguments.base_sha, arguments.head_sha, sources, test_roots)
+    policy = load_policy_from_base(pathlib.Path.cwd(), arguments.base_sha)
+    changed = changed_python_lines(
+        arguments.base_sha, arguments.head_sha, sources, test_roots, tuple(policy.critical_paths)
+    )
     test_failure_lines = {
         path: _failure_lines(_source_git("cat-file", "blob", f"{arguments.head_sha}:{path}"))
         for path in changed
         if _measured_as(path, sources, test_roots) == "test"
     }
-    policy = load_policy_from_base(pathlib.Path.cwd(), arguments.base_sha)
     if arguments.profile == "baseline":
         summary = {
             "applicability": "not-applicable",
