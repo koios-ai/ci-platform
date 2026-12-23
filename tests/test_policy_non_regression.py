@@ -369,6 +369,21 @@ def test_every_gate_enforces_the_policy_floor_first(gate: Path, mutation: str) -
         validator._check_profile_lanes(jobs)
 
 
+def test_a_new_test_folder_is_allowed_but_named_in_a_warning(target: Target) -> None:
+    base = target.commit()
+    assert "::warning" not in target.compare(base, base).stdout
+    (target.root / "more_tests").mkdir()
+    target.write("more_tests/test_more.py", "# more\n")
+    target.write(
+        ".github/ci-platform-test-policy.json", json.dumps({**sample_policy(), "test_roots": ["more_tests", "tests"]})
+    )
+    result = target.compare(base, target.commit())
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "::warning file=.github/ci-platform-test-policy.json::New test folders, review them: more_tests"
+    ]
+
+
 @pytest.mark.parametrize("weaken", [False, True])
 def test_gate_command_compares_the_head_with_the_protected_base(target: Target, tmp_path: Path, weaken: bool) -> None:
     """Run the exact command of the generated Python gate against a real checkout."""

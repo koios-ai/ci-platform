@@ -583,6 +583,25 @@ def test_validator_accepts_only_read_only_workflows(
         load_validator().validate_workflow(fixture)
 
 
+@pytest.mark.parametrize(
+    "repeated",
+    [
+        "permissions: {contents: read}\npermissions: {contents: write}",
+        "permissions: {contents: read}\non: pull_request_target",
+        'permissions: {contents: read}\n"on": pull_request_target',
+        "permissions: {contents: write, contents: read}",
+    ],
+)
+def test_validator_rejects_a_repeated_workflow_key(tmp_path: Path, repeated: str) -> None:
+    """Catches a harmless second value hiding the first one from the checks."""
+    fixture = copy_contract_fixture(tmp_path)
+    jobs = "jobs: {extra: {runs-on: ubuntu-24.04, steps: [{run: echo extra}]}}"
+    raw = f"name: Extra\non: workflow_dispatch\n{repeated}\n{jobs}\n"
+    (fixture / ".github/workflows/extra.yml").write_text(raw, encoding="utf-8")
+    with pytest.raises(ValueError, match=r"repeats a key|non-string top-level key"):
+        load_validator().validate_workflow(fixture)
+
+
 @pytest.mark.parametrize("events", ["pull_request", ["merge_group"], ["push"]])
 def test_validator_rejects_compact_duplicate_source_trigger_syntax(
     tmp_path: Path,
