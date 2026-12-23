@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
 import json
 import os
+import socket
 import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -355,6 +358,89 @@ def test_basetemp_cleanup_accepts_the_links_that_pytest_leaves(tmp_path: Path) -
         module.remove_pytest_basetemp_path(basetemp)
     assert not basetemp.exists()
     assert (outside / "kept.txt").read_text(encoding="utf-8") == "kept"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the gate runs tests on Linux only")
+def test_basetemp_cleanup_removes_what_ordinary_tests_leave(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    module = load_module(POLICY_SCRIPT, "test_policy_basetemp_leftovers")
+    basetemp = module.pytest_basetemp_path(tmp_path / "leftovers.xml", "full")
+    basetemp.mkdir()
+    # A socket path has a short length limit, so bind it by its relative name.
+    monkeypatch.chdir(basetemp)
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind("socket")
+    os.mkfifo("pipe")
+    Path(*["deep"] * 40).mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+
+    module.remove_pytest_basetemp_path(basetemp)
+
+    assert not basetemp.exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the gate runs tests on Linux only")
+def test_basetemp_cleanup_is_not_redirected_by_a_folder_swapped_for_a_link(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Catches a clean-up that deletes files outside the basetemp after a swap."""
+    module = load_module(POLICY_SCRIPT, "test_policy_basetemp_swap")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "kept.txt").write_text("kept", encoding="utf-8")
+    basetemp = module.pytest_basetemp_path(tmp_path / "swap.xml", "full")
+    folder = basetemp / "folder"
+    folder.mkdir(parents=True)
+    swapped: list[str] = []
+
+    def swap_first(original: Any) -> Any:
+        # Runs in the gap between looking at the folder and opening it.
+        def opened(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if not swapped and Path(os.fspath(path)).name == "folder":
+                swapped.append("swapped")
+                folder.rename(tmp_path / "moved")
+                folder.symlink_to(outside, target_is_directory=True)
+            return original(path, *args, **kwargs)
+
+        return opened
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(module.os, "open", swap_first(os.open))
+            patch.setattr(module.os, "listdir", swap_first(os.listdir))
+            with contextlib.suppress(OSError):
+                module.remove_pytest_basetemp_path(basetemp)
+        assert swapped
+        assert (outside / "kept.txt").read_text(encoding="utf-8") == "kept"
+    finally:
+        module.remove_pytest_basetemp_path(basetemp)
+    assert (outside / "kept.txt").exists()
+
+
+def test_leftover_basetemp_blocks_the_next_run_but_not_a_finished_one(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    module = load_module(POLICY_SCRIPT, "test_policy_basetemp_locked")
+    junit = tmp_path / "locked.xml"
+    basetemp = module.pytest_basetemp_path(junit, "full")
+    basetemp.mkdir()
+
+    locked = Mock(side_effect=PermissionError(13, "Permission denied"), avoids_symlink_attacks=True)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.shutil, "rmtree", locked)
+        module.discard_pytest_basetemp(junit, "full")
+        with pytest.raises(PermissionError):
+            module.remove_pytest_basetemp_path(basetemp)
+    assert "not removed completely: PermissionError" in capsys.readouterr().err
+
+    module.discard_pytest_basetemp(junit, "full")
+    assert not basetemp.exists()
 
 
 def test_isolated_pytest_config_is_bounded_collision_safe_and_rejects_reparse_points(

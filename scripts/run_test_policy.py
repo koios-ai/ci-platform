@@ -15,10 +15,10 @@ from test_policy import (
     CRITICAL_CATEGORIES,
     build_critical_command,
     build_pytest_command,
+    discard_pytest_basetemp,
     load_policy_from_base,
     load_policy_from_protected_manifest,
     pytest_subprocess_environment,
-    remove_pytest_basetemp,
     validate_profile_policy,
 )
 
@@ -190,7 +190,7 @@ def run_policy(
                 env=runtime_environment,
             )
         finally:
-            remove_pytest_basetemp(junit_path, "full")
+            discard_pytest_basetemp(junit_path, "full")
         full_counts = _junit_counts(junit_path)
         if profile == "critical-ml":
             critical_junit = evidence_dir / ".ci-platform-critical-pytest-junit.xml"
@@ -214,7 +214,7 @@ def run_policy(
                     capture_output=True,
                 )
             finally:
-                remove_pytest_basetemp(critical_junit, "critical")
+                discard_pytest_basetemp(critical_junit, "critical")
             collected_nodeids, collected_by_file = _critical_collection(
                 collection.stdout,
                 selected,
@@ -236,7 +236,7 @@ def run_policy(
                     env=_pytest_environment(),
                 )
             finally:
-                remove_pytest_basetemp(critical_junit, "critical")
+                discard_pytest_basetemp(critical_junit, "critical")
             critical_counts = _junit_counts(critical_junit)
             if critical_counts["tests"] != len(collected_nodeids):
                 raise ValueError(

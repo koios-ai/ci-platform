@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -55,8 +56,6 @@ REGISTERED_MARKER_ALLOWLIST = MARKER_EXCLUSION_ALLOWLIST | {
 }
 DISABLED_PLUGIN_ALLOWLIST = {"benchmark"}
 PYTEST_BASETEMP_NAME = re.compile(r"^ci-platform-pytest-(?:critical|fast|full)-[0-9a-f]{24}$")
-PYTEST_BASETEMP_MAX_ENTRIES = 100_000
-PYTEST_BASETEMP_MAX_DEPTH = 32
 PYTEST_CONFIG_DIRECTORY_NAME = re.compile(r"^\.ci-platform-pytest-config-[0-9a-f]{24}$")
 PYTEST_CONFIG_LIMIT = 64 * 1024
 CONFTEST_SCAN_MAX_ENTRIES = 100_000
@@ -179,7 +178,7 @@ def _validated_pytest_basetemp(path: pathlib.Path) -> pathlib.Path:
 
 
 def remove_pytest_basetemp_path(path: pathlib.Path) -> None:
-    """Delete one exact platform basetemp without traversing links or reparse points."""
+    """Delete one exact platform basetemp. A link in it is removed, never followed."""
     basetemp = _validated_pytest_basetemp(path)
     try:
         metadata = basetemp.lstat()
@@ -189,39 +188,28 @@ def remove_pytest_basetemp_path(path: pathlib.Path) -> None:
         raise ValueError(f"pytest basetemp is not a regular directory: {basetemp}")
     if basetemp.resolve(strict=True) != basetemp:
         raise ValueError("pytest basetemp resolution changed")
-
-    pending: list[tuple[pathlib.Path, bool, int]] = [(basetemp, False, 0)]
-    entries = 0
-    while pending:
-        current, visited, depth = pending.pop()
-        if depth > PYTEST_BASETEMP_MAX_DEPTH:
-            raise ValueError("pytest basetemp exceeds the cleanup depth limit")
-        current_metadata = current.lstat()
-        if current.is_symlink():
-            # pytest links the newest folder of each test. This removes the link, never its target.
-            current.unlink()
-            continue
-        if _is_reparse_point(current_metadata):
-            raise ValueError(f"pytest basetemp contains a reparse point: {current}")
-        if stat.S_ISDIR(current_metadata.st_mode):
-            if visited:
-                current.rmdir()
-                continue
-            pending.append((current, True, depth))
-            children = list(current.iterdir())
-            entries += len(children)
-            if entries > PYTEST_BASETEMP_MAX_ENTRIES:
-                raise ValueError("pytest basetemp exceeds the cleanup entry limit")
-            pending.extend((child, False, depth + 1) for child in children)
-        elif stat.S_ISREG(current_metadata.st_mode):
-            current.unlink()
-        else:
-            raise ValueError(f"pytest basetemp contains an unsupported filesystem object: {current}")
+    # Works on open folders, so a process left by a test cannot redirect it with a link.
+    if sys.platform == "linux" and not shutil.rmtree.avoids_symlink_attacks:
+        raise ValueError("pytest basetemp cannot be removed safely on this system")
+    shutil.rmtree(basetemp)
 
 
-def remove_pytest_basetemp(junit_path: pathlib.Path, purpose: str) -> None:
-    """Remove only the fixed temporary root created for one isolated pytest phase."""
-    remove_pytest_basetemp_path(pytest_basetemp_path(junit_path, purpose))
+def discard_pytest_basetemp_path(path: pathlib.Path) -> None:
+    """Clean up after a run without changing its result.
+
+    Tests may leave folders that cannot be removed, such as locked ones. That
+    says nothing about the tests, and the container is discarded anyway. The
+    next run still refuses to start in a folder that it cannot empty.
+    """
+    try:
+        remove_pytest_basetemp_path(path)
+    except (OSError, RecursionError, ValueError) as error:
+        print(f"pytest basetemp was not removed completely: {type(error).__name__}", file=sys.stderr)
+
+
+def discard_pytest_basetemp(junit_path: pathlib.Path, purpose: str) -> None:
+    """Clean up the fixed temporary root created for one isolated pytest phase."""
+    discard_pytest_basetemp_path(pytest_basetemp_path(junit_path, purpose))
 
 
 def _immutable_pytest_ini_bytes() -> bytes:

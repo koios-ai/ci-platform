@@ -32,6 +32,7 @@ if _POLICY_SPEC is None or _POLICY_SPEC.loader is None:
     raise RuntimeError("isolated pytest could not load the central test policy")
 _POLICY_MODULE = importlib.util.module_from_spec(_POLICY_SPEC)
 _POLICY_SPEC.loader.exec_module(_POLICY_MODULE)
+discard_pytest_basetemp_path = _POLICY_MODULE.discard_pytest_basetemp_path
 remove_pytest_basetemp_path = _POLICY_MODULE.remove_pytest_basetemp_path
 pytest_config_path = _POLICY_MODULE.pytest_config_path
 remove_pytest_config = _POLICY_MODULE.remove_pytest_config
@@ -131,7 +132,7 @@ def main() -> int:
         try:
             return pytest.main(arguments, plugins=[_ProtectedMarkerRegistry(args.registered_marker)])
         finally:
-            remove_pytest_basetemp_path(basetemp)
+            discard_pytest_basetemp_path(basetemp)
     finally:
         if args.protected_config is None:
             remove_pytest_config(basetemp, target_root, required=True)
