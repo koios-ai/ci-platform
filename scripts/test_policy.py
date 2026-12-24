@@ -55,7 +55,7 @@ REGISTERED_MARKER_ALLOWLIST = MARKER_EXCLUSION_ALLOWLIST | {
     "unit",
 }
 DISABLED_PLUGIN_ALLOWLIST = {"benchmark"}
-PYTEST_BASETEMP_NAME = re.compile(r"^ci-platform-pytest-(?:critical|fast|full)-[0-9a-f]{24}$")
+PYTEST_BASETEMP_NAME = re.compile(r"^ci-platform-pytest-(?:collect|critical|fast|full)-[0-9a-f]{24}$")
 PYTEST_CONFIG_DIRECTORY_NAME = re.compile(r"^\.ci-platform-pytest-config-[0-9a-f]{24}$")
 PYTEST_CONFIG_LIMIT = 64 * 1024
 CONFTEST_SCAN_MAX_ENTRIES = 100_000
@@ -133,7 +133,7 @@ def pytest_runtime_argument_path(path: pathlib.Path, target_root: pathlib.Path) 
 
 def pytest_basetemp_path(junit_path: pathlib.Path, purpose: str) -> pathlib.Path:
     """Return a per-target temporary root so nested pytest runs never share global state."""
-    if purpose not in {"critical", "full"}:
+    if purpose not in {"collect", "critical", "full"}:
         raise ValueError(f"unsupported pytest basetemp purpose: {purpose}")
     identity = f"{junit_path.resolve()}\0{purpose}".encode()
     digest = hashlib.sha256(identity).hexdigest()[:24]
@@ -682,7 +682,8 @@ def build_critical_command(
     """Build an unfiltered command for the protected critical-test manifest."""
     command = [
         *_pytest_prefix(
-            basetemp=pytest_basetemp_path(junit_path, "critical"),
+            # Its own folder, so what the collection leaves cannot stop the critical run.
+            basetemp=pytest_basetemp_path(junit_path, "collect" if collect_only else "critical"),
             trusted_site=trusted_site,
             target_root=target_root,
             target_site=target_site,

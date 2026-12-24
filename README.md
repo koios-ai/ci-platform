@@ -47,7 +47,8 @@ pending, stale, rate-limited or ambiguous Codex review blocks the merge, and
 nothing else can stand in for it. The label-driven workflows and consumer
 templates that used the withdrawn services are removed. Their blockers stay
 open, as described below. A later release that needs a second reviewer or a
-dispatch path must design it anew.
+dispatch path must design it anew. Such a dispatch path must be immutable and
+proven on GitHub before use.
 
 Affected-test selection is excluded as well. The Python profile depends on
 the full isolated suite instead, so only the other profiles still stop at
@@ -310,17 +311,21 @@ blockers for the supported release and the ruleset readback:
   resolved conversations and up-to-date branches in the repository's own rules.
   They narrow that window but do not close it.
 
-The boundary is read again after the evidence. The accepted signals are:
+Boundary and evidence are read twice, with the evidence last. The accepted
+signals are:
 
 | Reader | Accepted on the exact head | Blocks, among others |
 |---|---|---|
-| Codex | The state in its one summary comment names the full head, is completed and has no findings, and it left no review there | A summary for another commit, a running or failed review |
+| Codex | The state in its one summary comment names the full head, is completed and has no findings, it left no review there, and the pull request never changed its target branch | A summary for another commit, a running or failed review |
 | Threads | No unresolved review thread | Incomplete pagination |
 
 People with write access can edit Codex's comment. The reader compares the
 REST and GraphQL copies and blocks when anyone else ever edited it. Codex
 keeps one summary per pull request, so continue in a new pull request after
 such an edit.
+
+A pull request keeps one target branch. If a stacked one moves to `main`, by
+hand or because GitHub moved it, continue in a new pull request.
 
 To finish a draft, mark it ready and wait for the Codex review. Then use
 GitHub's "Re-run failed jobs" on the newest gate run. GitHub keeps the results
@@ -420,6 +425,15 @@ execution. A late return fails the step and prevents artifact upload.
 The 90-minute job limit leaves a nominal ten minutes for teardown, upload
 and runner overhead. Time before the first step, runner cancellation and
 daemon-side build cleanup still need independent hosted verification.
+
+When a Python run fails, the log names the failed step. For types it adds the
+file, line and error code, and for tests the file and the test. It shows at most
+20 lines, and only files that the exact head tracks and names that such a file
+defines. It never shows messages, output or the values of a parametrized test. To
+see those, run the test or Mypy locally. The full test run stops at its first
+failure, so more tests can fail than the log names. A skipped test also fails the
+run and is named as skipped. The details come from the pull request's own result
+files, so a hostile run can blame the wrong test, but the run stays red.
 
 Candidate code can still forge internally consistent output. The coverage job
 therefore stops unless the protected base of the one authorized repository
@@ -567,8 +581,18 @@ Bandit scans every `.py` and `.pyw` file outside the Git directory, tests
 included. One rule has an exception: a plain `assert` is allowed inside the test
 folders that the protected base names in `test_roots`. A folder that a pull
 request adds there counts only after the merge, and the policy comparison shows
-a warning that names it. Every other rule applies to tests as well. An inline `# nosec` comment still silences a finding, Bandit skips a file
-that it cannot parse, and Python under any other name is not scanned.
+a warning that names it. Every other rule applies to tests as well. Bandit skips
+a file that it cannot parse, and Python under any other name is not scanned.
+
+An inline comment can still silence a finding, but only in the form
+`# nosec B603 # fixed command, no input`: existing rule numbers, separated by a
+comma and a space, then a second `#` and a reason of at least two words. Any
+other `# nosec` comment fails the security lane, because Bandit reads a bare or
+misspelled one as "ignore every rule here". The lane shows a warning at each new
+exception, and at an existing one when its comment, its statement or its file
+name changes. It compares with the protected base. The reason is there for the
+reviewer: no check can tell whether it is true, and the warning does not block.
+A change elsewhere that makes an excepted call unsafe is not reported.
 
 The gate checks a pull request only after its branch was pushed. It cannot
 retract a secret already exposed by a malicious same-repository `push` workflow
@@ -780,7 +804,8 @@ Patch coverage measures every changed Python file in the protected
 `coverage_sources` and `test_roots`. The tests must reach the same floor as the
 product, but count separately. Code in a test folder is held only to the test
 floor, even when the product imports it, so well-covered tests can hide untested
-product code there. Review must keep product code out of the test folders. Tests
+product code there. Review must keep product code out of the test folders. When a
+pull request adds a test folder, the gate shows a warning that says so. Tests
 do not count towards the global and path-group floors. In a test, a line that
 only raises `AssertionError`, bare or with a plain text message, is left out,
 because it normally runs only when a check fails. A test that the policy excludes
@@ -791,7 +816,7 @@ Coverage counts a statement on its first line, so a change on any later line of
 the statement counts there too. A changed Python file anywhere else, such as a
 script or a migration, stops the verification until the protected base lists its
 folder. So does a changed `.pyw` file, and a changed file whose name has no
-ending and whose first line names a `python` interpreter. Python under any other
+ending and whose first line names `python`, `pypy` or `uv` as its interpreter. Python under any other
 ending, such as `run.cgi` or `tool-1.0`, is not recognized. A file that moves
 into the sources, the tests or a critical path from elsewhere counts as new in
 full. An unchanged file that moves within one of them keeps its state: no line
@@ -892,7 +917,8 @@ The steps:
 4. Promote the canary-only attestation into a protected supported-release
    manifest before the first consumer pin, which is the platform commit that a
    ruleset requires. Each allowed full SHA must carry
-   closed digests for the files that a consumer copies from it. Keep old
+   closed digests for its merge-gate workflows and for the files that a consumer
+   copies from it. Keep old
    releases supported during the canaries in step 11, then retire them
    deliberately; never accept arbitrary historical SHAs.
 5. Require GitHub-authored actions only for the first release, and enforce

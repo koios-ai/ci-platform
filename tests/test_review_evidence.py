@@ -110,6 +110,7 @@ class GitHub:
         self.rules = [{"type": "pull_request"}, self.rule]
         self.reviews: list[dict[str, Any]] = []
         self.comments = [comment(codex_body())]
+        self.events: list[dict[str, Any]] = [{"event": "ready_for_review"}]
         self.threads: list[dict[str, Any]] = [{"id": "T1", "isResolved": True}]
         self.edits: dict[int, dict[str, Any]] = {}
         self.on_pull: Callable[[int], None] = lambda count: None
@@ -168,6 +169,8 @@ class GitHub:
             return self.reviews
         if path.startswith("/issues/7/comments?"):
             return self.comments
+        if path.startswith("/issues/7/events?"):
+            return self.events
         raise AssertionError(f"unexpected request {path}")
 
 
@@ -227,6 +230,51 @@ def test_pull_request_moving_during_collection_blocks(github: GitHub, name: str)
     github.on_pull = move
     with pytest.raises(reader.EvidenceError, match="moved"):
         evaluate(name)
+
+
+@pytest.mark.parametrize("arrives", [1, 2])
+@pytest.mark.parametrize("kind", ["thread", "review", "summary", "target"])
+def test_evidence_that_arrives_during_collection_blocks(github: GitHub, kind: str, arrives: int) -> None:
+    """The evidence is read again after the last boundary check."""
+
+    def arrive(count: int) -> None:
+        if count != arrives:
+            return
+        if kind == "thread":
+            github.threads.append({"id": "T2", "isResolved": False})
+        elif kind == "review":
+            github.reviews.append({"user": {"id": CODEX}, "commit_id": HEAD})
+        elif kind == "summary":
+            github.comments[0]["body"] = codex_body(status="in_progress")
+        else:
+            github.events.append({"event": "base_ref_changed"})
+
+    github.on_pull = arrive
+    with pytest.raises(reader.EvidenceError):
+        evaluate("threads" if kind == "thread" else "codex")
+
+
+@pytest.mark.parametrize("position", [0, 150])
+@pytest.mark.parametrize(
+    ("name", "accepted"),
+    [
+        ("head_ref_force_pushed", True),
+        ("auto_rebase_enabled", True),
+        ("base_ref_changed", False),
+        ("base_ref_force_pushed", False),
+        ("automatic_base_change_succeeded", False),
+        ("automatic_base_change_failed", False),
+        ("", False),
+        (None, False),
+    ],
+)
+def test_a_pull_request_keeps_one_target_branch(github: GitHub, position: int, name: Any, accepted: bool) -> None:
+    github.events = [{"event": "labeled"}] * position + [{"event": name}]
+    if accepted:
+        evaluate("codex")
+        return
+    with pytest.raises(reader.EvidenceError):
+        evaluate("codex")
 
 
 @pytest.mark.parametrize("name", reader.READERS)

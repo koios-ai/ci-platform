@@ -38,6 +38,8 @@ CODEX_APP_SLUG = "chatgpt-codex-connector"
 
 CODEX_SUMMARY = "<!-- codex-pull-request-review-summary -->"
 CODEX_STATE = re.compile(r"<!-- codex-review-state:v1 (\{[^\r\n]*\}) -->")
+# GitHub names every change of a target branch this way, by hand or automatic.
+TARGET_CHANGE = re.compile(r"base_ref|base_change")
 CODEX_FIELDS = {"commit_sha", "has_any_findings", "has_unresolved_findings", "status"}
 
 COMMENT_QUERY = """
@@ -357,6 +359,16 @@ def select_summary(comments: list[Mapping[str, Any]]) -> Mapping[str, Any]:
     return matches[0]
 
 
+def check_target(events: list[Mapping[str, Any]]) -> None:
+    """Require one target branch for the whole life of the pull request."""
+    for event in events:
+        name = event.get("event")
+        if not isinstance(name, str) or not name:
+            raise EvidenceError("pull request history is malformed")
+        if TARGET_CHANGE.search(name):
+            raise EvidenceError("the target branch of this pull request was changed, open a new pull request")
+
+
 def check_authorship(comment: Mapping[str, Any], pages: list[Mapping[str, Any]]) -> None:
     """Writers can edit a bot comment, and a later bot edit can keep their text. Trust only Codex's own."""
     for node in pages:
@@ -511,15 +523,17 @@ class Reader:
         comment = select_summary(self.pages(f"{root}/issues/{subject.number}/comments"))
         check_codex_summary(comment["body"], subject.head_sha)
         check_authorship(comment, self.comment_history(comment["node_id"]))
+        check_target(self.pages(f"{root}/issues/{subject.number}/events"))
 
     def run(self, subject: Subject, reader: str) -> None:
-        self.check_boundary(subject)
-        if reader == "threads":
-            self.check_threads(subject)
-        else:
-            self.check_codex(subject)
-        # The pull request can move while evidence is collected.
-        self.check_boundary(subject)
+        # The pull request can move while evidence is collected, and new findings can
+        # arrive while the boundary is read. So both run twice, with the evidence last.
+        for _ in range(2):
+            self.check_boundary(subject)
+            if reader == "threads":
+                self.check_threads(subject)
+            else:
+                self.check_codex(subject)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -359,7 +359,7 @@ def validate_publication_boundary(root: Path) -> None:
         "arbitrary_historical_sha_permitted": False,
         "public_prerelease_manifest": PUBLIC_PRERELEASE_MANIFEST,
         "public_prerelease_support": "hosted-canaries-only",
-        "required_resolution": "protected-supported-release-manifest-with-closed-template-digests",
+        "required_resolution": "protected-supported-release-manifest-with-closed-workflow-and-consumer-file-digests",
     }
     rollout = contract.get("x-rollout-status") if isinstance(contract, dict) else None
     if (
@@ -451,6 +451,8 @@ class _UniqueKeyLoader(yaml.SafeLoader):
     """Reject a repeated key, because the parser would silently keep only the last value."""
 
     def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        if any(key.tag == "tag:yaml.org,2002:merge" for key, _ in node.value):
+            raise ValueError(f"workflow uses a merge key (<<), write its keys out{node.start_mark}")
         keys = [self.construct_object(key, deep=True) for key, _ in node.value]
         if any(key in keys[:index] for index, key in enumerate(keys)):
             raise ValueError(f"workflow repeats a key{node.start_mark}")
