@@ -17,7 +17,6 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -39,10 +38,8 @@ CODEX_APP_SLUG = "chatgpt-codex-connector"
 
 CODEX_SUMMARY = "<!-- codex-pull-request-review-summary -->"
 CODEX_STATE = re.compile(r"<!-- codex-review-state:v1 (\{[^\r\n]*\}) -->")
-TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
-# Codex writes its summary seconds after a review starts. The margin keeps a
-# review that started just before a new target branch from counting for it.
-TARGET_MARGIN = timedelta(minutes=2)
+# GitHub names every change of a target branch this way, by hand or automatic.
+TARGET_CHANGE = re.compile(r"base_ref|base_change")
 CODEX_FIELDS = {"commit_sha", "has_any_findings", "has_unresolved_findings", "status"}
 
 COMMENT_QUERY = """
@@ -362,28 +359,14 @@ def select_summary(comments: list[Mapping[str, Any]]) -> Mapping[str, Any]:
     return matches[0]
 
 
-def _time(value: Any, name: str) -> datetime:
-    if not isinstance(value, str) or not TIMESTAMP.fullmatch(value):
-        raise EvidenceError(f"{name} has a malformed time")
-    try:
-        return datetime.fromisoformat(value)
-    except ValueError as error:
-        raise EvidenceError(f"{name} has a malformed time") from error
-
-
-def check_target(comment: Mapping[str, Any], events: list[Mapping[str, Any]]) -> None:
-    """Accept only a summary first written after the last change of the target branch.
-
-    Codex keeps one summary per pull request, so its creation time is the first review's.
-    """
-    written = _time(comment.get("created_at"), "codex summary")
+def check_target(events: list[Mapping[str, Any]]) -> None:
+    """Require one target branch for the whole life of the pull request."""
     for event in events:
         name = event.get("event")
         if not isinstance(name, str) or not name:
             raise EvidenceError("pull request history is malformed")
-        # base_ref_changed, automatic_base_change_succeeded and any later relative.
-        if "base" in name and written < _time(event.get("created_at"), "pull request history") + TARGET_MARGIN:
-            raise EvidenceError("the target branch changed after the codex review began, use a new pull request")
+        if TARGET_CHANGE.search(name):
+            raise EvidenceError("the target branch of this pull request was changed, open a new pull request")
 
 
 def check_authorship(comment: Mapping[str, Any], pages: list[Mapping[str, Any]]) -> None:
@@ -540,7 +523,7 @@ class Reader:
         comment = select_summary(self.pages(f"{root}/issues/{subject.number}/comments"))
         check_codex_summary(comment["body"], subject.head_sha)
         check_authorship(comment, self.comment_history(comment["node_id"]))
-        check_target(comment, self.pages(f"{root}/issues/{subject.number}/events"))
+        check_target(self.pages(f"{root}/issues/{subject.number}/events"))
 
     def run(self, subject: Subject, reader: str) -> None:
         # The pull request can move while evidence is collected, and new findings can

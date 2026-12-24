@@ -316,7 +316,7 @@ signals are:
 
 | Reader | Accepted on the exact head | Blocks, among others |
 |---|---|---|
-| Codex | The state in its one summary comment names the full head, is completed and has no findings, it left no review there, and its summary was first written at least two minutes after the last change of the target branch | A summary for another commit, a running or failed review |
+| Codex | The state in its one summary comment names the full head, is completed and has no findings, it left no review there, and the pull request never changed its target branch | A summary for another commit, a running or failed review |
 | Threads | No unresolved review thread | Incomplete pagination |
 
 People with write access can edit Codex's comment. The reader compares the
@@ -324,9 +324,8 @@ REST and GraphQL copies and blocks when anyone else ever edited it. Codex
 keeps one summary per pull request, so continue in a new pull request after
 such an edit.
 
-If a stacked pull request moves to `main`, by hand or because GitHub moved it,
-do that while it is still a draft and Codex has not reviewed it. Wait two
-minutes before you mark it ready. Otherwise continue in a new pull request.
+A pull request keeps one target branch. If a stacked one moves to `main`, by
+hand or because GitHub moved it, continue in a new pull request.
 
 To finish a draft, mark it ready and wait for the Codex review. Then use
 GitHub's "Re-run failed jobs" on the newest gate run. GitHub keeps the results
