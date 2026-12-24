@@ -88,6 +88,28 @@ The split decides which release needs a blocker. It closes none of them:
   shows that the service is gone, and applies in full if the service returns;
 - the validator requires every open blocker to belong to exactly one release.
 
+`x-approval-delegation` says who may give the explicit maintainer approval that
+the exceptions below ask for. The maintainer has delegated four decisions to the
+coordinator of the project that owns this platform:
+
+- creating an excepted ruleset, or changing its platform commit;
+- making it active after the evaluate results;
+- admitting one consumer repository, through its own reviewed change here, which
+  may raise a maximum by exactly that repository;
+- each round in the private canary repository.
+
+The coordinator decides in writing, for one action at a time, and names the
+action, the repository and the exact commit. Every other condition stays: an
+independent review of that commit, passed required checks, the agreement of the
+repository's owner and a known way back. Evaluate mode and activation remain two
+separate decisions. The author of a change does not decide on it. Whoever
+approves a ruleset or a round owns its removal and the readback.
+
+Additional cost, credentials and sign-in prompts, release, cutover and the merge
+freeze stay with the maintainer. So does any other widening of an exception or an
+accepted limit. No blocker closes without its hosted proof. The validator only
+keeps this list closed. It cannot see who decided.
+
 `x-canary-ruleset-exception` permits one organization ruleset, created with
 explicit maintainer approval, that targets only the private diagnostic canary
 repository. Evaluate mode can read back the profile assignment, but it blocks

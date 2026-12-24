@@ -94,6 +94,40 @@ def validate_first_release_scope(contract: dict[str, Any]) -> None:
     }
     if contract.get("x-first-release") != expected_scope:
         raise ValueError("first release scope changed without an audited release blocker decision")
+    expected_delegation = {
+        "approval": "counts-as-the-explicit-maintainer-approval",
+        "delegate": "coordinator-of-the-project-that-owns-this-platform",
+        "decisions": [
+            "creating-an-excepted-ruleset-or-changing-its-platform-commit",
+            "activation-after-evaluate-results",
+            "admission-of-one-consumer-repository-through-its-own-reviewed-change",
+            "private-canary-round",
+        ],
+        "each_decision": [
+            "in-writing",
+            "by-the-coordinator-itself",
+            "names-the-action-the-repository-and-the-exact-commit",
+            "covers-one-action-once",
+        ],
+        "conditions": [
+            "independent-review-of-the-exact-commit",
+            "required-checks-passed",
+            "repository-owner-agreement",
+            "known-way-back",
+            "evaluate-and-activation-decided-separately",
+            "not-decided-by-the-author-of-the-change",
+        ],
+        "delegate_owns_the_removal": True,
+        "not_delegated": [
+            "additional-cost",
+            "credentials-and-sign-in-prompts",
+            "release-cutover-or-ending-the-merge-freeze",
+            "any-other-widening-of-an-exception-or-accepted-limit",
+            "closing-blockers-without-hosted-proof",
+        ],
+    }
+    if contract.get("x-approval-delegation") != expected_delegation:
+        raise ValueError("approval delegation is wider than the four delegated decisions")
     expected_exception = {
         "target": "private-diagnostic-canary-repository-only",
         "maximum_rulesets": 1,

@@ -55,6 +55,7 @@ CONTRACT_SECTIONS = {
     "$id",
     "description",
     "title",
+    "x-approval-delegation",
     "x-canary-ruleset-exception",
     "x-codex-policy",
     "x-consumer-test-policy",
