@@ -103,11 +103,23 @@ def validate_first_release_scope(contract: dict[str, Any]) -> None:
             "admission-of-one-consumer-repository-through-its-own-reviewed-change",
             "private-canary-round",
         ],
+        "ruleset_targets": [
+            "private-diagnostic-canary-repository",
+            "pilot-repository",
+            "repository-admitted-under-this-delegation",
+        ],
+        "admission_limits": [
+            "raises-only-the-number-of-repositories-by-exactly-one",
+            "sets-no-permitted-flag",
+            "leaves-every-accepted-limit-and-its-maximum-consumers-unchanged",
+            "no-critical-consumer",
+        ],
         "each_decision": [
             "in-writing",
             "by-the-coordinator-itself",
             "names-the-action-the-repository-and-the-exact-commit",
             "covers-one-action-once",
+            "reported-to-the-maintainer-afterwards",
         ],
         "conditions": [
             "independent-review-of-the-exact-commit",
@@ -117,17 +129,27 @@ def validate_first_release_scope(contract: dict[str, Any]) -> None:
             "evaluate-and-activation-decided-separately",
             "not-decided-by-the-author-of-the-change",
         ],
-        "delegate_owns_the_removal": True,
+        "no_new_decision_needed": [
+            "returning-a-ruleset-to-evaluate-mode",
+            "removing-a-ruleset",
+        ],
+        "removal_and_readback": "owned-by-the-delegate",
+        "withdrawal": "by-a-message-from-the-maintainer-at-any-time",
         "not_delegated": [
+            "changing-this-delegation",
             "additional-cost",
             "credentials-and-sign-in-prompts",
+            "changes-to-live-operation-of-a-consumer",
+            "admission-of-a-critical-consumer",
             "release-cutover-or-ending-the-merge-freeze",
-            "any-other-widening-of-an-exception-or-accepted-limit",
+            "setting-a-permitted-flag",
+            "accepted-limits-in-the-contract-or-in-a-repository-policy",
+            "any-other-widening-of-an-exception",
             "closing-blockers-without-hosted-proof",
         ],
     }
     if contract.get("x-approval-delegation") != expected_delegation:
-        raise ValueError("approval delegation is wider than the four delegated decisions")
+        raise ValueError("approval delegation differs from the four delegated decisions and their limits")
     expected_exception = {
         "target": "private-diagnostic-canary-repository-only",
         "maximum_rulesets": 1,

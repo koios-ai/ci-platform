@@ -89,26 +89,42 @@ The split decides which release needs a blocker. It closes none of them:
 - the validator requires every open blocker to belong to exactly one release.
 
 `x-approval-delegation` says who may give the explicit maintainer approval that
-the exceptions below ask for. The maintainer has delegated four decisions to the
-coordinator of the project that owns this platform:
+the ruleset exceptions below ask for. The maintainer has delegated four
+decisions to the coordinator of the project that owns this platform:
 
-- creating an excepted ruleset, or changing its platform commit;
+- creating an excepted ruleset, or changing its platform commit, only for the
+  private canary repository, the pilot repository or a repository admitted under
+  this delegation;
 - making it active after the evaluate results;
-- admitting one consumer repository, through its own reviewed change here, which
-  may raise a maximum by exactly that repository;
+- admitting one consumer repository, through its own reviewed change here. That
+  change raises only the number of repositories, by exactly one. It sets no
+  `*_permitted` flag and leaves every accepted limit and its
+  `maximum_consumers` as they are;
 - each round in the private canary repository.
 
-The coordinator decides in writing, for one action at a time, and names the
-action, the repository and the exact commit. Every other condition stays: an
-independent review of that commit, passed required checks, the agreement of the
-repository's owner and a known way back. Evaluate mode and activation remain two
-separate decisions. The author of a change does not decide on it. Whoever
-approves a ruleset or a round owns its removal and the readback.
+The coordinator decides in writing, for one action at a time, names the action,
+the repository and the exact commit, and reports the decision to the maintainer
+afterwards. Every other condition stays: an independent review of that commit,
+passed required checks, the agreement of the repository's owner and a known way
+back. Evaluate mode and activation remain two separate decisions. The author of
+a change does not decide on it. Whoever approves a ruleset or a round owns its
+removal and the readback. Returning a ruleset to evaluate mode or removing it
+needs no new decision. Making it active again does.
 
-Additional cost, credentials and sign-in prompts, release, cutover and the merge
-freeze stay with the maintainer. So does any other widening of an exception or an
-accepted limit. No blocker closes without its hosted proof. The validator only
-keeps this list closed. It cannot see who decided.
+These stay with the maintainer:
+
+- changing this delegation, which the maintainer can also withdraw at any time
+  with a message;
+- additional cost, credentials and sign-in prompts;
+- changes to the live operation of a consumer, and admitting a critical
+  consumer;
+- release, cutover, the merge freeze and every `*_permitted` flag;
+- every accepted limit: its entry and its `maximum_consumers` in the contract,
+  and the `accepted_limits` entry in a repository's own policy;
+- any other widening of an exception.
+
+No blocker closes without its hosted proof. The validator only keeps this list
+closed. It cannot see who decided.
 
 `x-canary-ruleset-exception` permits one organization ruleset, created with
 explicit maintainer approval, that targets only the private diagnostic canary

@@ -12,5 +12,5 @@
   "history_publication": "sanitized-root-snapshot-only",
   "attestation_scope": "all-publication-files-except-this-manifest",
   "artifact_count": 112,
-  "artifact_tree_sha256": "80da324be82a2c10f4b64c1195cb1be90c5088b5fdcc87e8efb7a24c629878d9"
+  "artifact_tree_sha256": "abbdc22f4338cdfce0e0bfd4dd3c1674cd1e052d578dde196a66625cbc0123c7"
 }
