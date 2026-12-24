@@ -480,6 +480,10 @@ failure, so more tests can fail than the log names. A skipped test also fails th
 run and is named as skipped. The details come from the pull request's own result
 files, so a hostile run can blame the wrong test, but the run stays red.
 
+When the changed lines miss their coverage floor, the coverage job names the
+changed lines that never ran: at most 20 files with 20 places each. The report
+comes from the pull request's own run, so the same limit applies.
+
 Candidate code can still forge internally consistent output. The coverage job
 therefore stops unless the protected base of the one authorized repository
 accepts that limit, as described above. Release requires

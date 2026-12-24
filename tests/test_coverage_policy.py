@@ -1035,3 +1035,39 @@ def test_every_test_file_must_have_been_collected(tmp_path: Path, monkeypatch: p
         with pytest.raises(ValueError, match="missing from the coverage report"):
             module._check_source_inventory(report, commit_files({**files, name: b"A = 1\n"}), ["app"], ["checks"])
         Path(name).unlink()
+
+
+def missed_floor(files: dict[str, tuple[set[int], set[int]]], critical: tuple[str, ...] = ()) -> str:
+    """Return the message for changed files given as (executed, missing) lines."""
+    rows = {
+        path: {"executed_lines": sorted(ran), "missing_lines": sorted(missed), "excluded_lines": []}
+        for path, (ran, missed) in files.items()
+    }
+    module = load_module()
+    policy = module._coverage_policy(None)._replace(critical_paths=critical)
+    changed = {path: ran | missed for path, (ran, missed) in files.items()}
+    with pytest.raises(ValueError) as error:
+        module._patch_coverage(rows, changed, policy, {})
+    return str(error.value)
+
+
+def test_a_missed_floor_names_the_changed_lines_that_never_ran() -> None:
+    message = missed_floor({"src/b.py": ({1}, {3, 4, 5, 9}), "src/a.py": ({1}, {2}), "src/ran.py": ({1, 2}, set())})
+    assert message.endswith("is below floor 95.00. Changed lines that never ran: src/a.py:2; src/b.py:3-5,9")
+
+
+def test_a_missed_critical_floor_names_only_critical_lines() -> None:
+    ran = set(range(1, 400))
+    message = missed_floor({"src/schema.py": ({1}, {2}), "src/other.py": (ran, {400})}, critical=("schema",))
+    assert message.startswith("critical patch coverage 50.00")
+    assert message.endswith("never ran: src/schema.py:2")
+
+
+def test_the_named_lines_stay_short_and_cannot_steer_the_log() -> None:
+    message = missed_floor({"src/a\n::stop-commands::x\u202e.py": ({1}, {2})})
+    assert message.endswith("never ran: src/a???stop-commands??x?.py:2")
+    message = missed_floor({f"src/f{number:02}.py": (set(), set(range(1, 101, 2))) for number in range(30)})
+    assert message.endswith(
+        "src/f19.py:" + ",".join(str(n) for n in range(1, 41, 2)) + " and 30 more places; 10 more files"
+    )
+    assert "\n" not in message
