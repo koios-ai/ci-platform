@@ -17,6 +17,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,10 @@ CODEX_APP_SLUG = "chatgpt-codex-connector"
 
 CODEX_SUMMARY = "<!-- codex-pull-request-review-summary -->"
 CODEX_STATE = re.compile(r"<!-- codex-review-state:v1 (\{[^\r\n]*\}) -->")
+TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+# Codex writes its summary seconds after a review starts. The margin keeps a
+# review that started just before a new target branch from counting for it.
+TARGET_MARGIN = timedelta(minutes=2)
 CODEX_FIELDS = {"commit_sha", "has_any_findings", "has_unresolved_findings", "status"}
 
 COMMENT_QUERY = """
@@ -357,6 +362,30 @@ def select_summary(comments: list[Mapping[str, Any]]) -> Mapping[str, Any]:
     return matches[0]
 
 
+def _time(value: Any, name: str) -> datetime:
+    if not isinstance(value, str) or not TIMESTAMP.fullmatch(value):
+        raise EvidenceError(f"{name} has a malformed time")
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError as error:
+        raise EvidenceError(f"{name} has a malformed time") from error
+
+
+def check_target(comment: Mapping[str, Any], events: list[Mapping[str, Any]]) -> None:
+    """Accept only a summary first written after the last change of the target branch.
+
+    Codex keeps one summary per pull request, so its creation time is the first review's.
+    """
+    written = _time(comment.get("created_at"), "codex summary")
+    for event in events:
+        name = event.get("event")
+        if not isinstance(name, str) or not name:
+            raise EvidenceError("pull request history is malformed")
+        # base_ref_changed, automatic_base_change_succeeded and any later relative.
+        if "base" in name and written < _time(event.get("created_at"), "pull request history") + TARGET_MARGIN:
+            raise EvidenceError("the target branch changed after the codex review began, use a new pull request")
+
+
 def check_authorship(comment: Mapping[str, Any], pages: list[Mapping[str, Any]]) -> None:
     """Writers can edit a bot comment, and a later bot edit can keep their text. Trust only Codex's own."""
     for node in pages:
@@ -511,15 +540,17 @@ class Reader:
         comment = select_summary(self.pages(f"{root}/issues/{subject.number}/comments"))
         check_codex_summary(comment["body"], subject.head_sha)
         check_authorship(comment, self.comment_history(comment["node_id"]))
+        check_target(comment, self.pages(f"{root}/issues/{subject.number}/events"))
 
     def run(self, subject: Subject, reader: str) -> None:
-        self.check_boundary(subject)
-        if reader == "threads":
-            self.check_threads(subject)
-        else:
-            self.check_codex(subject)
-        # The pull request can move while evidence is collected.
-        self.check_boundary(subject)
+        # The pull request can move while evidence is collected, and new findings can
+        # arrive while the boundary is read. So both run twice, with the evidence last.
+        for _ in range(2):
+            self.check_boundary(subject)
+            if reader == "threads":
+                self.check_threads(subject)
+            else:
+                self.check_codex(subject)
 
 
 def main(argv: list[str] | None = None) -> int:

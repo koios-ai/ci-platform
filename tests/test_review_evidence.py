@@ -71,6 +71,7 @@ def comment(body: str) -> dict[str, Any]:
         "body": body,
         "user": {"id": CODEX, "login": "chatgpt-codex-connector[bot]", "type": "Bot"},
         "performed_via_github_app": {"id": 1144995, "slug": "chatgpt-codex-connector"},
+        "created_at": "2026-12-01T10:00:00Z",
     }
 
 
@@ -110,6 +111,7 @@ class GitHub:
         self.rules = [{"type": "pull_request"}, self.rule]
         self.reviews: list[dict[str, Any]] = []
         self.comments = [comment(codex_body())]
+        self.events: list[dict[str, Any]] = [{"event": "ready_for_review", "created_at": "2026-12-01T09:59:50Z"}]
         self.threads: list[dict[str, Any]] = [{"id": "T1", "isResolved": True}]
         self.edits: dict[int, dict[str, Any]] = {}
         self.on_pull: Callable[[int], None] = lambda count: None
@@ -168,6 +170,8 @@ class GitHub:
             return self.reviews
         if path.startswith("/issues/7/comments?"):
             return self.comments
+        if path.startswith("/issues/7/events?"):
+            return self.events
         raise AssertionError(f"unexpected request {path}")
 
 
@@ -227,6 +231,64 @@ def test_pull_request_moving_during_collection_blocks(github: GitHub, name: str)
     github.on_pull = move
     with pytest.raises(reader.EvidenceError, match="moved"):
         evaluate(name)
+
+
+@pytest.mark.parametrize("arrives", [1, 2])
+@pytest.mark.parametrize("kind", ["thread", "review", "summary", "target"])
+def test_evidence_that_arrives_during_collection_blocks(github: GitHub, kind: str, arrives: int) -> None:
+    """The evidence is read again after the last boundary check."""
+
+    def arrive(count: int) -> None:
+        if count != arrives:
+            return
+        if kind == "thread":
+            github.threads.append({"id": "T2", "isResolved": False})
+        elif kind == "review":
+            github.reviews.append({"user": {"id": CODEX}, "commit_id": HEAD})
+        elif kind == "summary":
+            github.comments[0]["body"] = codex_body(status="in_progress")
+        else:
+            github.events.append({"event": "base_ref_changed", "created_at": "2026-12-01T10:06:00Z"})
+
+    github.on_pull = arrive
+    with pytest.raises(reader.EvidenceError):
+        evaluate("threads" if kind == "thread" else "codex")
+
+
+@pytest.mark.parametrize(
+    ("name", "time", "accepted"),
+    [
+        ("base_ref_changed", "2026-11-30T10:00:00Z", True),
+        ("base_ref_changed", "2026-12-01T09:58:00Z", True),
+        ("base_ref_changed", "2026-12-01T09:58:01Z", False),
+        ("base_ref_changed", "2026-12-01T10:00:00Z", False),
+        ("base_ref_changed", "2026-12-02T10:00:00Z", False),
+        ("automatic_base_change_succeeded", "2026-12-02T10:00:00Z", False),
+        ("head_ref_force_pushed", "2026-12-02T10:00:00Z", True),
+        ("base_ref_changed", None, False),
+        ("base_ref_changed", "2026-12-01", False),
+        ("base_ref_changed", "2026-13-01T10:00:00Z", False),
+        ("base_ref_changed", "2026-12-01T10:00:00+14:00", False),
+        (None, "2026-11-30T10:00:00Z", False),
+    ],
+)
+def test_a_review_counts_only_for_the_branch_it_was_made_for(
+    github: GitHub, name: Any, time: Any, accepted: bool
+) -> None:
+    """The summary must be first written after the last change of the target branch."""
+    github.events.insert(0, {"event": name, "created_at": time})
+    if accepted:
+        evaluate("codex")
+        return
+    with pytest.raises(reader.EvidenceError):
+        evaluate("codex")
+
+
+@pytest.mark.parametrize("created", [None, "", "yesterday", "2026-12-01T25:00:00Z"])
+def test_a_summary_without_a_valid_time_blocks(github: GitHub, created: Any) -> None:
+    github.comments[0]["created_at"] = created
+    with pytest.raises(reader.EvidenceError, match="malformed time"):
+        evaluate("codex")
 
 
 @pytest.mark.parametrize("name", reader.READERS)
