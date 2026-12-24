@@ -1,7 +1,9 @@
-"""Keep the first release scope and the two ruleset exceptions closed."""
+"""Keep the first release scope, the ruleset exceptions and the admitted repositories closed."""
 
 from __future__ import annotations
 
+import json
+import re
 from typing import Any
 
 FIRST_RELEASE_BLOCKERS = (
@@ -54,14 +56,33 @@ LATER_RELEASE_BLOCKERS = {
 }
 # One consumer. The commitment hides which repository it is. See completion_acceptance.py.
 AUTHORIZED_COMMITMENT = "b83bd10ebe647480d9c6cfc972f29e4f695d7cdcc684df31541ce07575db2b5e"
+# Repositories admitted besides the pilot, one reviewed change each. An admission accepts no limit.
+ADMITTED_COMMITMENTS: tuple[str, ...] = ()
+# Repositories for which the maintainer accepted in-process test completion.
+LIMIT_COMMITMENTS: tuple[str, ...] = (AUTHORIZED_COMMITMENT,)
+
+
+def _same(actual: object, expected: object) -> bool:
+    """Compare JSON values without treating 1, 1.0 and true as equal."""
+    return json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True)
+
+
+def _require_closed_commitments() -> None:
+    """Every repository appears once, and a limit is accepted only for the pilot or an admitted one."""
+    known = (AUTHORIZED_COMMITMENT, *ADMITTED_COMMITMENTS)
+    if len(set(known)) != len(known) or not all(re.fullmatch(r"[0-9a-f]{64}", item) for item in known):
+        raise ValueError("admitted consumers are repeated or malformed")
+    if len(set(LIMIT_COMMITMENTS)) != len(LIMIT_COMMITMENTS) or not set(LIMIT_COMMITMENTS) <= set(known):
+        raise ValueError("a limit is accepted for a repository that is neither the pilot nor admitted")
 
 
 def validate_first_release_scope(contract: dict[str, Any]) -> None:
-    """Keep the narrower first release and the two ruleset exceptions closed.
+    """Keep the narrower first release, the ruleset exceptions and the admissions closed.
 
     Splitting the blockers decides which release needs each one. It never
     closes a blocker, so every open blocker must still belong to exactly one.
     """
+    _require_closed_commitments()
     expected_scope = {
         "disposition": "NOT READY",
         "cutover_permitted": False,
@@ -84,7 +105,7 @@ def validate_first_release_scope(contract: dict[str, Any]) -> None:
                 "profiles": ["python"],
                 "maximum_consumers": 1,
                 "authorization": "sha256-commitment-to-repository-id-and-private-nonce",
-                "authorized_commitments": [AUTHORIZED_COMMITMENT],
+                "authorized_commitments": list(LIMIT_COMMITMENTS),
                 "closes_blockers": [],
             }
         ],
@@ -92,7 +113,7 @@ def validate_first_release_scope(contract: dict[str, Any]) -> None:
         "required_before_release": list(FIRST_RELEASE_BLOCKERS),
         "deferred_to_later_releases": {group: list(ids) for group, ids in LATER_RELEASE_BLOCKERS.items()},
     }
-    if contract.get("x-first-release") != expected_scope:
+    if not _same(contract.get("x-first-release"), expected_scope):
         raise ValueError("first release scope changed without an audited release blocker decision")
     expected_delegation = {
         "approval": "counts-as-the-explicit-maintainer-approval",
@@ -148,7 +169,7 @@ def validate_first_release_scope(contract: dict[str, Any]) -> None:
             "closing-blockers-without-hosted-proof",
         ],
     }
-    if contract.get("x-approval-delegation") != expected_delegation:
+    if not _same(contract.get("x-approval-delegation"), expected_delegation):
         raise ValueError("approval delegation differs from the four delegated decisions and their limits")
     expected_exception = {
         "target": "private-diagnostic-canary-repository-only",
@@ -160,7 +181,7 @@ def validate_first_release_scope(contract: dict[str, Any]) -> None:
         "cutover_evidence": False,
         "removal": "after-the-canary-round",
     }
-    if contract.get("x-canary-ruleset-exception") != expected_exception:
+    if not _same(contract.get("x-canary-ruleset-exception"), expected_exception):
         raise ValueError("canary ruleset exception is wider than the approved private canary")
     expected_pilot = {
         "target": "the-one-repository-of-the-authorized-commitment",
@@ -177,8 +198,30 @@ def validate_first_release_scope(contract: dict[str, Any]) -> None:
         "ends_on": "2027-03-31",
         "removal": "at-the-end-date-or-when-the-pilot-stops-whichever-is-first",
     }
-    if contract.get("x-pilot-ruleset-exception") != expected_pilot:
+    if not _same(contract.get("x-pilot-ruleset-exception"), expected_pilot):
         raise ValueError("pilot ruleset exception is wider than the approved pilot")
+    expected_admissions = {
+        "target": "the-repositories-of-the-authorized-commitments",
+        "admission": "one-repository-per-reviewed-change-under-x-approval-delegation",
+        "maximum_repositories": len(ADMITTED_COMMITMENTS),
+        "authorization": "sha256-commitment-to-repository-id-and-private-nonce",
+        "authorized_commitments": list(ADMITTED_COMMITMENTS),
+        "profiles": ["python"],
+        "critical_consumers": "excluded",
+        "accepted_limits": "decided-separately-by-the-maintainer",
+        "maximum_rulesets_per_repository": 1,
+        "platform_revision": "one-exact-audited-commit",
+        "enforcement_order": ["evaluate", "active"],
+        "creation": "explicit-maintainer-approval-per-repository",
+        "activation": "second-explicit-maintainer-approval-after-evaluate-results",
+        "native_ci": "retained",
+        "closes_blockers": [],
+        "cutover_evidence": False,
+        "ends_on": "2027-03-31",
+        "removal": "at-the-end-date-or-when-the-use-stops-whichever-is-first",
+    }
+    if not _same(contract.get("x-admitted-consumers"), expected_admissions):
+        raise ValueError("admitted consumers differ from the admissions reviewed one by one")
     rollout = contract.get("x-rollout-status")
     merge_gate = contract.get("x-merge-gate-v1")
     requirements = rollout.get("blocking_requirements") if isinstance(rollout, dict) else None
