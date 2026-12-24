@@ -15,9 +15,12 @@ A crew of coding agents without hierarchy: highly skilled, acting without being 
 ## Working agreement
 **Pre-authorized.**
 - Run the commands below and fix failures your change caused — local; only the install downloads (from PyPI).
-- Feature branches in this repository, commits and pushes to them, and pull requests; never `main` or tags, no force push to a branch that someone else uses, and nothing that `SECURITY.md` keeps private.
+- Feature branches in this repository, commits and pushes to them, and pull requests; never `main` or tags, and nothing that `SECURITY.md` keeps private.
+- No force push to a branch that someone else uses or that holds another author's commit, not even to squash it when asked. Push the result as a new branch and leave the old one as it is.
 
 **Merging.** Only the coordinator or I decide a merge, after the independent review of the exact commit and with all required checks passed. A merge decision never replaces an approval required below.
+
+**Limits in checks.** Raising or removing a page, size, time or count limit in a check needs the coordinator's decision first, because the limit is part of how the gate stops. Until then leave it alone, report it and propose a value with your reason. A change that lets something through unchecked still needs me, and protected policy and `accepted_limits` keep their own rules. A change that only blocks more needs no decision.
 
 **Requires approval.** Approval means a message from me in this session that names the action and its target; prepare everything else first. In unattended runs, treat these as blocked and report them.
 - Extra cost, credentials, anything that loosens this repository's protection, and deleting or overwriting what may be the only copy. Only I approve these.
@@ -38,7 +41,8 @@ A crew of coding agents without hierarchy: highly skilled, acting without being 
 - **Flags and blockers.** Set a `*_permitted` flag in `contract/` to true: they encode standing bans and cutover gates, a maintainer decision. Set a `*_verified` flag to true or remove a blocker without authenticated hosted readback and a re-audit: local tests cannot prove hosted delivery. Leave them false and name the missing readback.
 - **Private details.** Put personal or consumer-identifying text (`PUBLICATION_FORBIDDEN_TEXT_HEX` in `scripts/validate_ci_platform_v1.py`), machine paths, real email addresses or secrets in files, commit messages or PR titles and bodies. The repo is public, and the validator scans only files. The live status of a consumer and evidence from it stay out too, even without its name. Use synthetic identities such as `ci@example.invalid`; the only real addresses allowed are vendor `noreply` ones in commit-message trailers.
 - **Vulnerabilities.** Post suspected vulnerabilities, credentials, exploit details or repository-specific evidence in a public issue, PR or comment — report privately per `SECURITY.md`.
-- **History and releases.** Push this repository's reachable history to another remote, or create tags or releases — publication is only the sanitized root snapshot (the `README.md` archive recipe, with approval); tags are ruleset-blocked.
+- **Tags and releases.** Create a tag or a release; a ruleset blocks tags. Refer to a commit by its full SHA instead.
+- **History.** Push this repository's reachable history to another remote. The only publication is the sanitized root snapshot from the `README.md` archive recipe, once I approved it as described above.
 - **Tokens and actions.** Introduce a PAT, `secrets: inherit`, any review, coverage or analysis provider token, a new external action, or an action not pinned to a full commit SHA — no-PAT, least-privilege design.
 - **Paid or write-capable features.** Enable paid Actions overage, usage-based or pooled-credit AI, credit purchases, auto-reload or top-up, AI Autofix or any other write-capable finishing touch, or GitHub Code Quality; or change the disabled repo Issues, workflow-token or PR-approval settings — cost and trust policy (`README.md` "Consumer installation").
 - **Protected policy.** Change protected lint, test, coverage or security policy (lower a floor, add an exclusion, remove a root, source or critical test, disable a hook) — that needs a separately audited platform migration.
