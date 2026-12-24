@@ -18,6 +18,9 @@ the single required check `CI / required`.
 > feature-branch Actions secret/token boundary.
 > Two more need hosted proof that a clean Codex review counts only for the exact
 > head, and a bounded supported-release manifest for staged fleet upgrades.
+>
+> A repository other than the canary and the pilot gets no ruleset until its own
+> admission change under `x-approval-delegation` is merged.
 
 ## Platform contract
 
