@@ -22,6 +22,7 @@ MAX_RESULT_BYTES = 10_000_000
 MAX_SOURCE_BYTES = 2_000_000
 MAX_LINES = 20
 MAX_PATH = 200
+MAX_CLASSES = 20
 DEFINITION = re.compile(r"[A-Za-z0-9_]{1,100}")
 ERROR_CODE = re.compile(r"[a-z-]{1,40}")
 # The full run comes first. The critical run starts only after it has passed.
@@ -94,39 +95,68 @@ def _test_file(address: str, modules: dict[str, list[str]]) -> tuple[str | None,
     return found[0] if len(found) == 1 else (None, [])
 
 
-def _definitions(path: pathlib.Path) -> set[str]:
-    """List what a file defines. Only such names are shown, so a run cannot spell out other text."""
+def _nested(node: ast.stmt) -> Iterator[list[ast.stmt]]:
+    """List the blocks of a statement such as if, try, with or match."""
+    for field in ("body", "orelse", "finalbody"):
+        yield getattr(node, field, [])
+    for part in (*getattr(node, "handlers", []), *getattr(node, "cases", [])):
+        yield part.body
+
+
+def _definitions(path: pathlib.Path) -> dict[str, list[str]]:
+    """List what a file defines, and for a class its possible bases in the same file.
+
+    Only such names are shown, so a run cannot spell out other text.
+    """
     try:
         with path.open("rb") as stream:
             source = stream.read(MAX_SOURCE_BYTES + 1)
         if len(source) > MAX_SOURCE_BYTES:
-            return set()
-        # A parser warning may include source text. Keep the report limited to names.
+            return {}
+        # The parser gets the bytes, so it applies the encoding that the file declares.
+        # Its warnings may include source text. Keep the report limited to names.
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            tree = ast.parse(source.decode("utf-8-sig"))
-    except (OSError, ValueError, SyntaxError, RecursionError):
-        return set()
+            tree = ast.parse(source)
+    except (OSError, ValueError, SyntaxError, RecursionError, MemoryError):
+        return {}
     # Keep methods with their class. A union of names could attribute a method
     # to another class in the same file or show it as a module-level function.
-    found: set[str] = set()
+    found: dict[str, list[str]] = {}
     scopes: list[tuple[str, list[ast.stmt]]] = [("", tree.body)]
     while scopes:
         prefix, body = scopes.pop()
         for node in body:
             if not isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                scopes.extend((prefix, block) for block in _nested(node))
                 continue
             if not DEFINITION.fullmatch(node.name):
                 continue
-            qualified = prefix + node.name
-            found.add(qualified)
+            bases = found.setdefault(prefix + node.name, [])
             if isinstance(node, ast.ClassDef):
-                scopes.append((qualified + ".", node.body))
+                names = [base.id for base in node.bases if isinstance(base, ast.Name)]
+                bases.extend(scope + name for name in names for scope in dict.fromkeys((prefix, "")))
+                scopes.append((prefix + node.name + ".", node.body))
     return found
 
 
+def _is_defined(qualified: str, defined: dict[str, list[str]]) -> bool:
+    """Accept a name that the file defines, also when a class inherits it within the file."""
+    owner, _, name = qualified.rpartition(".")
+    classes = [owner]
+    # A class may name itself or a very long chain, so the search visits only a few.
+    for position in range(MAX_CLASSES):
+        if qualified in defined:
+            return True
+        if position == len(classes):
+            return False
+        qualified = f"{classes[position]}.{name}"
+        classes.extend(base for base in defined.get(classes[position], []) if base not in classes)
+    return False
+
+
 def _failed_tests(result: ET.Element, target: pathlib.Path, modules: dict[str, list[str]]) -> Iterator[str]:
-    defined: dict[str, set[str]] = {}
+    defined: dict[str, dict[str, list[str]]] = {}
     for case in result.iter("testcase"):
         outcome = next((text for tag, text in OUTCOMES.items() if case.find(tag) is not None), None)
         if outcome is None:
@@ -141,7 +171,7 @@ def _failed_tests(result: ET.Element, target: pathlib.Path, modules: dict[str, l
         if path not in defined:
             defined[path] = _definitions(target / path)
         qualified = ".".join(names)
-        shown = f" {qualified}" if qualified in defined[path] else ""
+        shown = f" {qualified[:MAX_PATH]}" if _is_defined(qualified, defined[path]) else ""
         yield f"{_clean_path(path)}{shown}: {outcome}"
 
 

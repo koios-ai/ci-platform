@@ -125,8 +125,32 @@ def test_an_invented_test_name_is_not_shown(
         (b'example = "def test_total(): pass"\n', ""),
         (b"def test_total(): pass\n" + b" " * 2_000_001, ""),
         (b"async def test_total(): pass\n", " test_total"),
+        (b"\xef\xbb\xbfdef test_total(): pass\n", " test_total"),
+        (b"# coding: latin-1\nname = '\xe9'\ndef test_total(): pass\n", " test_total"),
+        (b"# coding: utf-7\n#+AAo-def test_other(): pass\n", ""),
+        (b"# coding: utf-7\n# +AAo-def test_total(): pass\n", " test_total"),
+        (b"# coding: unknown\ndef test_total(): pass\n", ""),
+        (b"def test_total(): pass\nx = " + b"-" * 200_000 + b"1\n", ""),
+        (b"if True:\n    def test_total(): pass\n", " test_total"),
+        (b"try:\n    import x\nexcept ImportError:\n    def test_total(): pass\n", " test_total"),
+        (b"def outer():\n    def test_total(): pass\n", ""),
     ],
-    ids=["comment", "docstring", "string", "incomplete-read", "async"],
+    ids=[
+        "comment",
+        "docstring",
+        "string",
+        "incomplete-read",
+        "async",
+        "byte-order-mark",
+        "declared-encoding",
+        "other-name-in-utf-7",
+        "same-name-in-utf-7",
+        "unknown-encoding",
+        "extreme-nesting",
+        "if",
+        "try",
+        "inner-function",
+    ],
 )
 def test_definition_evidence(target: Path, capsys: pytest.CaptureFixture[str], source: bytes, suffix: str) -> None:
     (target / "tests/test_orders.py").write_bytes(source)
@@ -144,6 +168,34 @@ def test_method_names_stay_with_their_declaring_class(target: Path, capsys: pyte
     assert shown(target, capsys, "tests")[1:3] == [
         "  tests/test_orders.py: failed",
         "  tests/test_orders.py TestTax.test_total: failed",
+    ]
+
+
+def test_an_inherited_method_is_named(target: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (target / "tests/test_orders.py").write_text(
+        "class Base:\n    def test_total(self): ...\nclass Middle(Base): ...\n"
+        "class TestTax(other.Mixin, Middle): ...\nclass TestLoop(TestLoop): ...\n",
+        encoding="utf-8",
+    )
+    classes = ("TestTax", "TestLoop", "Missing")
+    write_tests(target, *(case("test_total", f"tests.test_orders.{name}") for name in classes))
+    assert shown(target, capsys, "tests")[1:3] == [
+        "  tests/test_orders.py TestTax.test_total: failed",
+        "  tests/test_orders.py: failed (2 cases)",
+    ]
+
+
+def test_long_names_and_long_class_chains_stay_bounded(target: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    names = [letter * 90 for letter in "ABC"]
+    nested = "".join(f"{'    ' * depth}class {name}:\n" for depth, name in enumerate(names))
+    chain = "".join(f"class C{number}(C{number - 1}): ...\n" for number in range(1, 50))
+    source = f"{nested}            def test_total(self): ...\nclass C0:\n    def test_total(self): ...\n{chain}"
+    (target / "tests/test_orders.py").write_text(source, encoding="utf-8")
+    write_tests(target, *(case("test_total", f"tests.test_orders.{name}") for name in (".".join(names), "C5", "C49")))
+    assert shown(target, capsys, "tests")[1:4] == [
+        f"  tests/test_orders.py {'.'.join(names)[:200]}: failed",
+        "  tests/test_orders.py C5.test_total: failed",
+        "  tests/test_orders.py: failed",
     ]
 
 
