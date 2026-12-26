@@ -14,6 +14,7 @@ import re
 import secrets
 import stat
 import subprocess
+import sys
 import warnings
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator
@@ -22,7 +23,10 @@ MAX_RESULT_BYTES = 10_000_000
 MAX_SOURCE_BYTES = 2_000_000
 MAX_LINES = 20
 MAX_PATH = 200
+MAX_ADDRESS = 1_000
 MAX_CLASSES = 20
+# The pull request decides how much there is to read, so the reading gets its own process.
+MAX_SECONDS = 60
 DEFINITION = re.compile(r"[A-Za-z0-9_]{1,100}")
 ERROR_CODE = re.compile(r"[a-z-]{1,40}")
 # The full run comes first. The critical run starts only after it has passed.
@@ -86,6 +90,8 @@ def _type_errors(result: ET.Element, tracked: set[str]) -> Iterator[str]:
 
 def _test_file(address: str, modules: dict[str, list[str]]) -> tuple[str | None, list[str]]:
     """Find the one tracked file behind a dotted JUnit address and the names after it."""
+    if len(address) > MAX_ADDRESS:
+        return None, []
     parts = address.split(".")
     found = [
         (path, parts[length:])
@@ -104,7 +110,7 @@ def _nested(node: ast.stmt) -> Iterator[list[ast.stmt]]:
 
 
 def _definitions(path: pathlib.Path) -> dict[str, list[str]]:
-    """List what a file defines, and for a class its possible bases in the same file.
+    """List what a file defines, and for a class the first names it inherits from.
 
     Only such names are shown, so a run cannot spell out other text.
     """
@@ -130,28 +136,34 @@ def _definitions(path: pathlib.Path) -> dict[str, list[str]]:
             if not isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
                 scopes.extend((prefix, block) for block in _nested(node))
                 continue
-            if not DEFINITION.fullmatch(node.name):
+            if not DEFINITION.fullmatch(node.name) or len(prefix) > MAX_ADDRESS:
                 continue
             bases = found.setdefault(prefix + node.name, [])
             if isinstance(node, ast.ClassDef):
-                names = [base.id for base in node.bases if isinstance(base, ast.Name)]
-                bases.extend(scope + name for name in names for scope in dict.fromkeys((prefix, "")))
+                bases.extend(base.id for base in node.bases[:MAX_CLASSES] if isinstance(base, ast.Name))
                 scopes.append((prefix + node.name + ".", node.body))
     return found
 
 
 def _is_defined(qualified: str, defined: dict[str, list[str]]) -> bool:
     """Accept a name that the file defines, also when a class inherits it within the file."""
+    if qualified in defined:
+        return True
     owner, _, name = qualified.rpartition(".")
     classes = [owner]
     # A class may name itself or a very long chain, so the search visits only a few.
     for position in range(MAX_CLASSES):
-        if qualified in defined:
-            return True
         if position == len(classes):
             return False
-        qualified = f"{classes[position]}.{name}"
-        classes.extend(base for base in defined.get(classes[position], []) if base not in classes)
+        current = classes[position]
+        if f"{current}.{name}" in defined:
+            return True
+        scope = current.rpartition(".")[0]
+        for base in defined.get(current, [])[:MAX_CLASSES]:
+            # A base stands next to the class or at the top of the file.
+            for candidate in dict.fromkeys((f"{scope}.{base}" if scope else base, base)):
+                if len(classes) < MAX_CLASSES and candidate not in classes:
+                    classes.append(candidate)
     return False
 
 
@@ -201,6 +213,13 @@ def _details(step: str, output: pathlib.Path, target: pathlib.Path) -> list[str]
     return [*shown, f"{len(shown)} of {len(lines)} shown"]
 
 
+def _read_details(step: str, output: pathlib.Path, target: pathlib.Path) -> list[str]:
+    """Collect the details in a process of their own, so that no input can hold up the original error."""
+    command = [sys.executable, "-I", "-B", __file__, step, str(output), str(target)]
+    result = subprocess.run(command, check=True, capture_output=True, timeout=MAX_SECONDS)
+    return result.stdout.decode("ascii").splitlines()
+
+
 def report(step: str, error: Exception, output: pathlib.Path, target: pathlib.Path) -> None:
     """Print what failed. Never raise, so the original error always stays the result."""
     try:
@@ -210,7 +229,7 @@ def report(step: str, error: Exception, output: pathlib.Path, target: pathlib.Pa
         returncode = error.returncode if isinstance(error, subprocess.CalledProcessError) else 0
         if step in {"types", "tests"} and 1 <= returncode <= 5:
             try:
-                lines.extend(f"  {line}" for line in _details(step, output, target))
+                lines.extend(f"  {line}" for line in _read_details(step, output, target))
             except Exception:
                 lines.append("  no details available")
         # No line can start a workflow command. This is a second barrier.
@@ -218,3 +237,7 @@ def report(step: str, error: Exception, output: pathlib.Path, target: pathlib.Pa
         print("\n".join([f"::stop-commands::{token}", *lines, f"::{token}::"]), flush=True)
     except Exception:
         return
+
+
+if __name__ == "__main__":
+    print("\n".join(_details(sys.argv[1], pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]))))

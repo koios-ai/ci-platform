@@ -199,6 +199,31 @@ def test_long_names_and_long_class_chains_stay_bounded(target: Path, capsys: pyt
     ]
 
 
+def test_work_does_not_grow_with_what_the_pull_request_supplies(
+    target: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A class with very many bases, very many failures and a very long name.
+    bases = ", ".join(f"B{number}" for number in range(60_000))
+    source = f"class Base:\n    def test_total(self): ...\nclass TestMany(Base, {bases}): ...\n"
+    (target / "tests/test_orders.py").write_text(source, encoding="utf-8")
+    many = [case("test_total", "tests.test_orders.TestMany"), case("test_other", "tests.test_orders.TestMany")] * 2_000
+    write_tests(target, *many, case("x", "a." * 2_000_000))
+    assert shown(target, capsys, "tests")[1:] == [
+        "  tests/test_orders.py TestMany.test_total: failed (2000 cases)",
+        "  tests/test_orders.py: failed (2000 cases)",
+        "  unknown test file: failed",
+        "  3 of 3 shown",
+    ]
+
+
+def test_a_slow_report_is_given_up(target: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    write_tests(target, case("test_import", "tests.test_orders"))
+    details = load_module("failure_details")
+    details.MAX_SECONDS = 0
+    details.report("tests", subprocess.CalledProcessError(1, "docker"), target.parent / "output", target)
+    assert capsys.readouterr().out.splitlines()[1:-1] == ["Gate step failed: tests", "  no details available"]
+
+
 def test_a_failure_only_in_the_critical_run_is_named(target: Path, capsys: pytest.CaptureFixture[str]) -> None:
     write_tests(target, '<testcase classname="tests.test_orders" name="test_import"/>')
     write_tests(target, case("test_import", "tests.test_orders"), name=".ci-platform-critical-pytest-junit.xml")
@@ -322,7 +347,7 @@ def test_the_original_error_stays_the_result(
     assert "Gate step failed: types" in capsys.readouterr().out
 
     # Not even a broken report may replace the error.
-    monkeypatch.setattr(details, "_details", lambda *_: 1 / 0)
+    monkeypatch.setattr(details, "_read_details", lambda *_: 1 / 0)
     monkeypatch.setattr(details.secrets, "token_hex", lambda _: 1 / 0)
     with pytest.raises(subprocess.CalledProcessError):
         runtime._run_python_plan(plan, target.parent, target, deadline_ns=deadline)
