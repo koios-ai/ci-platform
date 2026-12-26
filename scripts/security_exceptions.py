@@ -22,7 +22,7 @@ from bandit.core import config, extension_loader, manager
 MARKER = re.compile(r"#\s*nosec", re.IGNORECASE)
 STRICT = re.compile(r"# nosec (B[0-9]{3}(?:, B[0-9]{3})*) # (.+)")
 WORD = re.compile(r"[^\W\d_]{2,}")
-FORM = "Write '# nosec B603 # reason' with existing rule numbers and a reason of at least two words."
+FORM = "Write '# nosec B603 # fixed command, no input' with existing rule numbers and a reason of at least two words."
 # GitHub shows at most ten annotations of one kind for a step.
 MAX_ANNOTATIONS = 10
 MAX_PATH = 200

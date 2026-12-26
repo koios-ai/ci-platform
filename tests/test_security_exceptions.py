@@ -58,6 +58,13 @@ def test_a_strict_exception_means_the_same_to_bandit(comment: str, rules: set[st
     assert manager._parse_nosec_comment(comment) == rules
 
 
+def test_annotation_example_is_accepted() -> None:
+    checker = load()
+    example = checker.FORM.split("'")[1]
+    assert checker.allowed_rules(example) == ["B603"]
+    assert manager._parse_nosec_comment(example) == {"B603"}
+
+
 @pytest.mark.parametrize(
     "comment",
     [
@@ -148,7 +155,7 @@ def test_every_scanned_file_is_checked(tmp_path: Path, name: str) -> None:
     assert result.returncode == 1, result.stderr
     assert "::error::Security exceptions in the wrong form: 1." in result.stdout
     shown = name.replace(" ", "?").replace(";", "?").replace("ü", "?")
-    assert f"::error file={shown},line=1::Write '# nosec B603 # reason'" in result.stdout
+    assert f"::error file={shown},line=1::Write '# nosec B603 # fixed command, no input'" in result.stdout
 
 
 @pytest.mark.parametrize(

@@ -367,6 +367,8 @@ def check_target(events: list[Mapping[str, Any]]) -> None:
             raise EvidenceError("pull request history is malformed")
         if name in {"base_ref_changed", "automatic_base_change_succeeded"}:
             raise EvidenceError("the target branch of this pull request was changed, open a new pull request")
+        if name in {"automatic_base_change_failed", "base_ref_force_pushed"}:
+            raise EvidenceError(f"cannot verify the target branch history ({name}), open a new pull request")
         if TARGET_CHANGE.search(name):
             raise EvidenceError("cannot verify the target branch history, open a new pull request")
 

@@ -316,7 +316,7 @@ signals are:
 
 | Reader | Accepted on the exact head | Blocks, among others |
 |---|---|---|
-| Codex | The state in its one summary comment names the full head, is completed and has no findings, it left no review there, and the pull request never changed its target branch | A summary for another commit, a running or failed review |
+| Codex | The state in its one summary comment names the full head, is completed and has no findings, it left no review there, and the target branch history is verified and unchanged | A summary for another commit, a running or failed review, or unverifiable target history |
 | Threads | No unresolved review thread | Incomplete pagination |
 
 People with write access can edit Codex's comment. The reader compares the

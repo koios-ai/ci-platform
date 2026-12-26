@@ -107,11 +107,22 @@ def _definitions(path: pathlib.Path) -> set[str]:
             tree = ast.parse(source.decode("utf-8-sig"))
     except (OSError, ValueError, SyntaxError, RecursionError):
         return set()
-    return {
-        node.name
-        for node in ast.walk(tree)
-        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and DEFINITION.fullmatch(node.name)
-    }
+    # Keep methods with their class. A union of names could attribute a method
+    # to another class in the same file or show it as a module-level function.
+    found: set[str] = set()
+    scopes: list[tuple[str, list[ast.stmt]]] = [("", tree.body)]
+    while scopes:
+        prefix, body = scopes.pop()
+        for node in body:
+            if not isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if not DEFINITION.fullmatch(node.name):
+                continue
+            qualified = prefix + node.name
+            found.add(qualified)
+            if isinstance(node, ast.ClassDef):
+                scopes.append((qualified + ".", node.body))
+    return found
 
 
 def _failed_tests(result: ET.Element, target: pathlib.Path, modules: dict[str, list[str]]) -> Iterator[str]:
@@ -129,7 +140,8 @@ def _failed_tests(result: ET.Element, target: pathlib.Path, modules: dict[str, l
             continue
         if path not in defined:
             defined[path] = _definitions(target / path)
-        shown = f" {'.'.join(names)}" if names and defined[path].issuperset(names) else ""
+        qualified = ".".join(names)
+        shown = f" {qualified}" if qualified in defined[path] else ""
         yield f"{_clean_path(path)}{shown}: {outcome}"
 
 

@@ -282,8 +282,8 @@ def test_a_pull_request_keeps_one_target_branch(github: GitHub, position: int, n
     [
         ("base_ref_changed", "target branch of this pull request was changed"),
         ("automatic_base_change_succeeded", "target branch of this pull request was changed"),
-        ("automatic_base_change_failed", "cannot verify the target branch history"),
-        ("base_ref_force_pushed", "cannot verify the target branch history"),
+        ("automatic_base_change_failed", r"cannot verify the target branch history \(automatic_base_change_failed\)"),
+        ("base_ref_force_pushed", r"cannot verify the target branch history \(base_ref_force_pushed\)"),
     ],
 )
 def test_target_history_diagnostic(event: str, message: str) -> None:

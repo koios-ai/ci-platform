@@ -100,6 +100,8 @@ def test_failed_tests_are_named_without_their_values(target: Path, capsys: pytes
     [
         ("c2VjcmV0", "tests.test_orders", "  tests/test_orders.py: failed"),
         ("test_import", "tests.test_orders.Invented", "  tests/test_orders.py: failed"),
+        ("test_import", "tests.test_orders.TestTotals", "  tests/test_orders.py: failed"),
+        ("test_rounding", "tests.test_orders", "  tests/test_orders.py: failed"),
         ("test_", "tests.test_orders", "  tests/test_orders.py: failed"),
         ("test_import\n::error::x", "tests.test_orders", "  tests/test_orders.py: failed"),
         ("test_same", "tests.a.b", "  unknown test file: failed"),
@@ -119,16 +121,30 @@ def test_an_invented_test_name_is_not_shown(
     ("source", "suffix"),
     [
         (b"# def test_total(): pass\n", ""),
+        (b'"""def test_total(): pass"""\n', ""),
         (b'example = "def test_total(): pass"\n', ""),
         (b"def test_total(): pass\n" + b" " * 2_000_001, ""),
         (b"async def test_total(): pass\n", " test_total"),
     ],
-    ids=["comment", "string", "incomplete-read", "async"],
+    ids=["comment", "docstring", "string", "incomplete-read", "async"],
 )
 def test_definition_evidence(target: Path, capsys: pytest.CaptureFixture[str], source: bytes, suffix: str) -> None:
     (target / "tests/test_orders.py").write_bytes(source)
     write_tests(target, case("test_total[case01]", "tests.test_orders"))
     assert shown(target, capsys, "tests")[1] == f"  tests/test_orders.py{suffix}: failed"
+
+
+def test_method_names_stay_with_their_declaring_class(target: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (target / "tests/test_orders.py").write_text(
+        "class TestTax:\n    async def test_total(self): ...\nclass TestShipping: ...\n", encoding="utf-8"
+    )
+    write_tests(
+        target, case("test_total", "tests.test_orders.TestShipping"), case("test_total", "tests.test_orders.TestTax")
+    )
+    assert shown(target, capsys, "tests")[1:3] == [
+        "  tests/test_orders.py: failed",
+        "  tests/test_orders.py TestTax.test_total: failed",
+    ]
 
 
 def test_a_failure_only_in_the_critical_run_is_named(target: Path, capsys: pytest.CaptureFixture[str]) -> None:
