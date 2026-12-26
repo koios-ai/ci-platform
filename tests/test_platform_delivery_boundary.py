@@ -361,6 +361,16 @@ def test_first_release_scope_classifies_every_open_blocker_once() -> None:
         ("x-first-release", "withdrawn_services", ["codecov"]),
         ("x-first-release", "excluded", ["critical-consumers", "dependabot"]),
         ("x-first-release", "excluded", ["critical-consumers", "dependabot", "merge-queue"]),
+        ("x-approval-delegation", "delegate", "anyone"),
+        ("x-approval-delegation", "decisions", ["release"]),
+        ("x-approval-delegation", "each_decision", []),
+        ("x-approval-delegation", "conditions", ["required-checks-passed"]),
+        ("x-approval-delegation", "not_delegated", []),
+        ("x-approval-delegation", "ruleset_targets", ["organization"]),
+        ("x-approval-delegation", "admission_limits", []),
+        ("x-approval-delegation", "no_new_decision_needed", ["activating-a-ruleset"]),
+        ("x-approval-delegation", "removal_and_readback", 1),
+        ("x-approval-delegation", "withdrawal", "never"),
         ("x-canary-ruleset-exception", "target", "organization"),
         ("x-canary-ruleset-exception", "maximum_rulesets", 2),
         ("x-canary-ruleset-exception", "creation", "automatic"),
@@ -384,7 +394,7 @@ def test_first_release_scope_and_ruleset_exceptions_cannot_widen(section: str, f
     contract = json.loads((ROOT / "contract/v1.json").read_text(encoding="utf-8"))
     contract[section][field] = value
 
-    with pytest.raises(ValueError, match=r"first release scope|(canary|pilot) ruleset exception"):
+    with pytest.raises(ValueError, match=r"first release scope|approval delegation|(canary|pilot) ruleset exception"):
         load_validator().validate_first_release_scope(contract)
 
 
