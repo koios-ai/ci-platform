@@ -478,7 +478,13 @@ defines. It never shows messages, output or the values of a parametrized test. T
 see those, run the test or Mypy locally. The full test run stops at its first
 failure, so more tests can fail than the log names. A skipped test also fails the
 run and is named as skipped. The details come from the pull request's own result
-files, so a hostile run can blame the wrong test, but the run stays red.
+files, so a hostile run can blame the wrong test, but the run stays red. They are
+read in a process of their own that ends after 60 seconds. Without its answer the
+log names only the step.
+
+When the changed lines miss their coverage floor, the coverage job names the
+changed lines that never ran: at most 20 files with 20 places each. The report
+comes from the pull request's own run, so the same limit applies.
 
 Candidate code can still forge internally consistent output. The coverage job
 therefore stops unless the protected base of the one authorized repository

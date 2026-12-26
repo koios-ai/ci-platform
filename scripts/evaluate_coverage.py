@@ -22,6 +22,9 @@ import yaml
 from coverage.exceptions import NotPython
 from coverage.parser import PythonParser
 
+# At most this many files, and places in each file, are named for a missed floor.
+MAX_SHOWN = 20
+UNSHOWN = re.compile(r"[^A-Za-z0-9_./-]")
 DEFAULT_CRITICAL_PATHS: tuple[str, ...] = (
     "src/features/",
     "src/inference/",
@@ -309,6 +312,24 @@ def _combined_percentage(files: Mapping[str, Mapping[str, Any]]) -> float:
     return 100.0 * sum(item["covered_lines"] + item["covered_branches"] for item in summaries) / total
 
 
+def _untested(missed: Mapping[str, set[int]]) -> str:
+    """Name changed lines that never ran. A path is cleaned, so it cannot add a line to the log."""
+    shown = []
+    for path, lines in sorted(missed.items())[:MAX_SHOWN]:
+        ranges: list[list[int]] = []
+        for line in sorted(lines):
+            if ranges and line == ranges[-1][1] + 1:
+                ranges[-1][1] = line
+            else:
+                ranges.append([line, line])
+        numbers = [str(first) if first == last else f"{first}-{last}" for first, last in ranges]
+        more = f" and {len(numbers) - MAX_SHOWN} more places" if len(numbers) > MAX_SHOWN else ""
+        shown.append(f"{UNSHOWN.sub('?', path)[:200]}:{','.join(numbers[:MAX_SHOWN])}{more}")
+    if len(missed) > MAX_SHOWN:
+        shown.append(f"{len(missed) - MAX_SHOWN} more files")
+    return "; ".join(shown)
+
+
 def _patch_coverage(
     files: Mapping[str, Mapping[str, Any]],
     changed: Mapping[str, set[int]],
@@ -317,6 +338,8 @@ def _patch_coverage(
 ) -> tuple[float, float]:
     """Hold the changed lines, and separately the critical ones, to their floors."""
     diff_hit = diff_total = critical_hit = critical_total = 0
+    missed: dict[str, set[int]] = {}
+    critical_missed: dict[str, set[int]] = {}
     for path, lines in changed.items():
         executed, missing, excluded = _entry_lines(files[path], path)
         excluded_changed = sorted(lines & excluded)
@@ -326,16 +349,24 @@ def _patch_coverage(
         measurable = (lines & (executed | missing)) - failure_lines.get(path, set())
         diff_hit += len(measurable & executed)
         diff_total += len(measurable)
+        if measurable - executed:
+            missed[path] = measurable - executed
         if _is_critical(path, policy.critical_paths):
             critical_hit += len(measurable & executed)
             critical_total += len(measurable)
+            if path in missed:
+                critical_missed[path] = missed[path]
     diff_coverage = 100.0 if diff_total == 0 else diff_hit * 100.0 / diff_total
     critical_coverage = 100.0 if critical_total == 0 else critical_hit * 100.0 / critical_total
     if diff_coverage + 1e-9 < policy.diff_floor:
-        raise ValueError(f"diff coverage {diff_coverage:.2f} is below floor {policy.diff_floor:.2f}")
+        raise ValueError(
+            f"diff coverage {diff_coverage:.2f} is below floor {policy.diff_floor:.2f}. "
+            f"Changed lines that never ran: {_untested(missed)}"
+        )
     if critical_coverage + 1e-9 < policy.critical_patch_floor:
         raise ValueError(
-            f"critical patch coverage {critical_coverage:.2f} is below floor {policy.critical_patch_floor:.2f}"
+            f"critical patch coverage {critical_coverage:.2f} is below floor {policy.critical_patch_floor:.2f}. "
+            f"Changed lines that never ran: {_untested(critical_missed)}"
         )
     return diff_coverage, critical_coverage
 
