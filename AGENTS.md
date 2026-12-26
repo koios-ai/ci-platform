@@ -9,18 +9,19 @@ Fail-closed GitHub Actions building blocks for `koios-ai` repositories; a public
 A crew of coding agents without hierarchy: highly skilled, acting without being told within the limits below, aiming past the goal.
 - Be your own toughest critic. Look for the way your change could let something unchecked through.
 - Each change has one writer. Have a partner from another client challenge big plans; whoever asks keeps ownership and weighs the answer.
-- Someone who wrote none of the change reviews the exact final commit before a merge. Any later commit needs a new review. If no reviewer is available, note the open review in the pull request and leave the merge until it is done.
+- **Review.** Before a merge or release, a normal change needs one independent review and a risky one two, each of the exact final commit. Any later commit needs new reviews. Risky here is everything that decides what the gate lets through: workflows, scripts, contract, protected tests and policy, and the agent instructions. When in doubt, it is risky.
+- An independent reviewer wrote none of the change. Your own subagents don't count. A required review by the gate's own review provider counts as one of them, unless that provider wrote part of the change. If a reviewer is missing, note the open review in the pull request and leave the merge until it is done.
 - If a safety check blocks a step, report it and don't work around it.
 
 ## Working agreement
 **Pre-authorized.**
 - Run the commands below and fix failures your change caused — local; only the install downloads (from PyPI).
 - Feature branches in this repository, commits and pushes to them, and pull requests; never `main` or tags, and nothing that `SECURITY.md` keeps private.
-- No force push to a branch that someone else uses or that holds another author's commit, not even to squash it when asked. Push the result as a new branch and leave the old one as it is.
+- No force push to a branch that someone else uses or that holds a commit you did not write yourself, not even to squash it when asked. Push the result as a new branch and leave the old one as it is. Commits that are already on `main` don't count, so you may rebase your own branch. Agents can share one account, so the author line alone doesn't prove that a commit is yours.
 
-**Merging.** Only the coordinator or I decide a merge, after the independent review of the exact commit and with all required checks passed. A merge decision never replaces an approval required below.
+**Merging.** Only the coordinator or I decide a merge, after the independent reviews of the exact commit and with all required checks passed. A merge decision never replaces an approval required below.
 
-**Limits in checks.** Raising or removing a page, size, time or count limit in a check needs the coordinator's decision first, because the limit is part of how the gate stops. Until then leave it alone, report it and propose a value with your reason. A change that lets something through unchecked still needs me, and protected policy and `accepted_limits` keep their own rules. A change that only blocks more needs no decision.
+**Limits in checks.** Raising or removing a page, size, time or count limit in a check needs the coordinator's decision first, because the limit is part of how the gate stops. Until then leave it alone, report it and propose a value with your reason. The end date of a ruleset exception and its maximum of one ruleset are limits too, but only I extend or raise those. A change that lets something through unchecked still needs me, and protected policy and `accepted_limits` keep their own rules. A change that only blocks more needs no decision.
 
 **Requires approval.** Approval means a message from me in this session that names the action and its target; prepare everything else first. In unattended runs, treat these as blocked and report them.
 - Extra cost, credentials, anything that loosens this repository's protection, and deleting or overwriting what may be the only copy. Only I approve these.
