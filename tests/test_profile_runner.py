@@ -61,6 +61,7 @@ def write_security_platform(platform: Path) -> None:
     (platform / "scripts" / "secret_scan.py").write_text("", encoding="utf-8")
     (platform / "scripts" / "run_module_isolated.py").write_text("", encoding="utf-8")
     (platform / "scripts" / "validate_node_test_policy.py").write_text("", encoding="utf-8")
+    (platform / "scripts" / "security_exceptions.py").write_text("", encoding="utf-8")
     (platform / "contract" / "ruff-v1.toml").write_text(
         (ROOT / "contract" / "ruff-v1.toml").read_text(encoding="utf-8"),
         encoding="utf-8",
@@ -492,7 +493,17 @@ def test_pr_owned_bandit_config_cannot_hide_host_security_findings(tmp_path: Pat
         "def execute(user_input: str) -> object:\n    return eval(user_input)\n",
         encoding="utf-8",
     )
-    (target / ".bandit").write_text("[bandit]\nskips = B307\n", encoding="utf-8")
+    # Bandit reads some of these by itself and the others only when it is told to.
+    ini = "[bandit]\nskips = B307\nexclude = bad.py,./src\n"
+    (target / "src").mkdir()
+    (target / "src" / "bad.py").write_bytes((target / "bad.py").read_bytes())
+    for name in (".bandit", "setup.cfg", "tox.ini", "bandit.ini", "src/.bandit"):
+        (target / name).write_text(ini, encoding="utf-8")
+    for name in ("bandit.yaml", "bandit.yml", ".bandit.yml"):
+        (target / name).write_text('skips: ["B307"]\nexclude_dirs: ["src"]\n', encoding="utf-8")
+    (target / "pyproject.toml").write_text(
+        '[tool.bandit]\nskips = ["B307"]\nexclude_dirs = ["src"]\n', encoding="utf-8"
+    )
     base = commit_base(target, "tests")
     commands = module.plan("python", target, lane="security", platform_root=ROOT, base_sha=base)
     bandit = next(command for command in commands if "bandit" in command)
@@ -500,7 +511,7 @@ def test_pr_owned_bandit_config_cannot_hide_host_security_findings(tmp_path: Pat
     result = module.subprocess.run(bandit, cwd=target, check=False, capture_output=True, text=True)
 
     assert result.returncode != 0
-    assert "B307" in result.stdout + result.stderr
+    assert result.stdout.count("Issue: [B307") == 2
     assert "--ini" in bandit
     assert str(ROOT / "contract" / "bandit-v1.ini") in bandit
 

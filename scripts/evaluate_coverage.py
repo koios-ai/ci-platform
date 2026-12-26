@@ -442,7 +442,7 @@ def _hidden_python(path: str, blob: bytes) -> bool:
     if suffix:
         return False
     first = _source_git("cat-file", "blob", blob.decode("ascii")).split(b"\n", 1)[0]
-    return first.startswith(b"#!") and b"python" in first
+    return re.match(rb"#!.*(?:python|pypy|\buv\b)", first) is not None
 
 
 def _changed_entries(

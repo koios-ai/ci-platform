@@ -583,6 +583,14 @@ def test_validator_accepts_only_read_only_workflows(
         load_validator().validate_workflow(fixture)
 
 
+def test_validator_names_a_yaml_merge_key(tmp_path: Path) -> None:
+    fixture = copy_contract_fixture(tmp_path)
+    raw = "name: Extra\non: workflow_dispatch\npermissions: &read {contents: read}\njobs: {extra: {<<: *read}}\n"
+    (fixture / ".github/workflows/extra.yml").write_text(raw, encoding="utf-8")
+    with pytest.raises(ValueError, match=r"merge key \(<<\)"):
+        load_validator().validate_workflow(fixture)
+
+
 @pytest.mark.parametrize(
     "repeated",
     [

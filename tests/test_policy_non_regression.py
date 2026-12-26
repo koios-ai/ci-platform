@@ -380,7 +380,8 @@ def test_a_new_test_folder_is_allowed_but_named_in_a_warning(target: Target) -> 
     result = target.compare(base, target.commit())
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == [
-        "::warning file=.github/ci-platform-test-policy.json::New test folders, review them: more_tests"
+        "::warning file=.github/ci-platform-test-policy.json::New test folders: more_tests. "
+        "They must hold no product code, because their files count only towards the test coverage floor."
     ]
 
 

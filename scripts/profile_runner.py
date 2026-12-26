@@ -323,6 +323,11 @@ def _python_plan(
         # leaves out by mistake can only hide an assert, because the first scan applies
         # every other rule to all files outside the Git directory.
         test_roots = [f"./{path}/" for path in _protected_test_roots(root, base_sha)]
+        exceptions = platform_root / "scripts" / "security_exceptions.py"
+        if not exceptions.is_file():
+            raise ValueError("immutable platform exception check is missing")
+        assert base_sha is not None
+        commands.append([sys.executable, "-I", "-B", str(exceptions), "--base-sha", base_sha])
         commands.append(_python_module(platform_root, *scan, "-x", "./.git/", "-s", "B101"))
         commands.append(_python_module(platform_root, *scan, "-x", ",".join(["./.git/", *test_roots]), "-t", "B101"))
         return commands

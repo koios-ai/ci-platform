@@ -38,6 +38,7 @@ POWERSHELL_RUNTIME_IMAGE = (
     "mcr.microsoft.com/powershell:7.5-ubuntu-24.04@"
     "sha256:042240d57ec9e47e511033b92625a8d95875ee5860af3015992c248b58a8be81"
 )
+PYTHON_STEPS = ("image build", "dependency audit", "dependency install", "types", "tests")
 NODE_MANAGERS = {"npm": "10.9.2", "pnpm": "10.4.1", "yarn": "4.7.0"}
 NODE_LOCKS = {"package-lock.json": "npm", "pnpm-lock.yaml": "pnpm", "yarn.lock": "yarn"}
 NODE_REGISTRY_TAG = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{0,63}$")
@@ -429,6 +430,8 @@ def python_runtime_plan(
         raise ValueError("Python runtime plan inputs are invalid")
     target_site = _prepare_writable(storage / "target-site" / "data")
     runtime_output = _prepare_writable(storage / "runtime-output" / "data")
+    # Only the type check writes here, and only a failed run is read. It is no evidence.
+    type_output = _prepare_writable(storage / "runtime-output" / "types")
     manifests = _stage_python_manifests(target, evidence.parent / "python-manifests")
     hashed = _has_wheel_hashes((manifests / "requirements.txt").read_text(encoding="utf-8"))
     try:
@@ -505,7 +508,7 @@ def python_runtime_plan(
     typing = container_command(
         image=PYTHON_RUNTIME_IMAGE,
         target=target,
-        evidence=None,
+        evidence=type_output,
         dependencies=target_site,
         network="none",
         arguments=[
@@ -523,6 +526,12 @@ def python_runtime_plan(
             "/opt/ci-platform/scripts/mypy_target_site.py",
             "--cache-dir",
             "/tmp/mypy-cache",
+            "--output",
+            "json",
+            "--junit-xml",
+            "/workspace/runtime-output/mypy.xml",
+            "--junit-format",
+            "per_file",
             ".",
         ],
         dependencies_destination="/workspace/target-site",
@@ -576,6 +585,16 @@ def _verifier_module() -> ModuleType:
     spec = importlib.util.spec_from_file_location("_ci_runtime_verifier", path)
     if spec is None or spec.loader is None:
         raise ValueError("runtime verifier is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _failure_details_module() -> ModuleType:
+    path = pathlib.Path(__file__).with_name("failure_details.py")
+    spec = importlib.util.spec_from_file_location("_ci_failure_details", path)
+    if spec is None or spec.loader is None:
+        raise ValueError("failure details are unavailable")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -1492,6 +1511,19 @@ def _remaining_seconds(deadline_ns: int) -> int:
     return min(3600, remaining)
 
 
+def _run_python_plan(
+    plan: Sequence[Sequence[str]], storage: pathlib.Path, target: pathlib.Path, *, deadline_ns: int
+) -> None:
+    """Run each step on its own, so that a failed one can be named before the storage goes."""
+    details = _failure_details_module()
+    for step, command in zip(PYTHON_STEPS, plan, strict=True):
+        try:
+            _run_plan([command], storage, deadline_ns=deadline_ns)
+        except Exception as error:
+            details.report(step, error, storage / "runtime-output", target)
+            raise
+
+
 def _run_plan(plan: Sequence[Sequence[str]], storage: pathlib.Path, *, deadline_ns: int) -> None:
     for index, command in enumerate(plan):
         if list(command[:2]) == ["docker", "build"]:
@@ -1643,7 +1675,7 @@ def execute(
                 base_sha=base_sha,
                 head_sha=head_sha,
             )
-            _run_plan(plan, storage, deadline_ns=deadline_ns)
+            _run_python_plan(plan, storage, target, deadline_ns=deadline_ns)
             _extract_payload(storage / "runtime-output" / "data", scratch, verifier.python_payload(profile), verifier)
         policy_digest = verifier.verify_python_evidence(scratch, root=target, profile=profile, base_sha=base_sha)
         _promote(

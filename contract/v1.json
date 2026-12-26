@@ -47,7 +47,7 @@
     "arbitrary_historical_sha_permitted": false,
     "public_prerelease_manifest": "contract/public-prerelease-v1.json",
     "public_prerelease_support": "hosted-canaries-only",
-    "required_resolution": "protected-supported-release-manifest-with-closed-template-digests"
+    "required_resolution": "protected-supported-release-manifest-with-closed-workflow-and-consumer-file-digests"
   },
   "x-required-contexts": [
     "CI / required"
@@ -338,7 +338,7 @@
       },
       {
         "id": "github-token-ai-cadence-dispatch",
-        "requirement": "The label-driven evaluator, finalizer and dispatch topology is removed from the platform. An authenticated hosted readback must prove that no consumer still runs a pull_request_target:labeled evaluator trigger or requires a context from that topology. Any new dispatch topology must be immutable and host-verified before use. Labels, including those written by GITHUB_TOKEN, must never be treated as orchestration authority."
+        "requirement": "The label-driven evaluator, finalizer and dispatch topology is removed from the platform. An authenticated hosted readback must list the repositories it covers and prove that no consumer still runs a pull_request_target:labeled evaluator trigger or requires a context from that topology. Any new dispatch topology must be immutable and host-verified before use. Labels, including those written by GITHUB_TOKEN, must never be treated as orchestration authority."
       }
     ]
   },

@@ -40,7 +40,7 @@ def _junit_counts(path: pathlib.Path, *, require_nonzero: bool = True) -> dict[s
     raw = path.read_bytes()
     if len(raw) > MAX_JUNIT_BYTES or b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
         raise ValueError("pytest JUnit evidence contains unsafe XML")
-    root = ET.fromstring(raw)  # nosec B314
+    root = ET.fromstring(raw)  # nosec B314 # bounded report, no document type
     suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
     if not suites:
         if root.tag != "testsuites":
@@ -214,7 +214,7 @@ def run_policy(
                     capture_output=True,
                 )
             finally:
-                discard_pytest_basetemp(critical_junit, "critical")
+                discard_pytest_basetemp(critical_junit, "collect")
             collected_nodeids, collected_by_file = _critical_collection(
                 collection.stdout,
                 selected,

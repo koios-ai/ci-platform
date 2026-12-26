@@ -199,6 +199,11 @@ def test_python_runtime_plan_separates_networked_build_from_networkless_tests(tm
     assert typing[typing.index("--python-executable") + 1] == "/opt/ci-platform/scripts/mypy_target_site.py"
     assert "/opt/ci-platform/contract/mypy-v1.ini" in typing
     assert "--cache-dir\0/tmp/mypy-cache" in "\0".join(typing)
+    # The type check writes its own result, which the test container cannot reach.
+    types = f"src={tmp_path / 'runtime-output' / 'types'},dst=/workspace/runtime-output"
+    assert types in "\0".join(typing) and str(tmp_path / "runtime-output" / "types") not in "\0".join(test)
+    assert "--junit-xml\0/workspace/runtime-output/mypy.xml\0--junit-format\0per_file" in "\0".join(typing)
+    assert len(plan) == len(module.PYTHON_STEPS)
     assert f"src={target.resolve()},dst=/workspace/target,readonly" in "\0".join(typing)
     assert str(tmp_path / "target-site" / "data") in "\0".join(dependency)
     assert str(tmp_path / "runtime-output" / "data") in "\0".join(test)
