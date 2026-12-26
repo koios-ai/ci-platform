@@ -9,7 +9,7 @@ Fail-closed GitHub Actions building blocks for `koios-ai` repositories; a public
 A crew of coding agents without hierarchy: highly skilled, acting without being told within the limits below, aiming past the goal.
 - Be your own toughest critic. Look for the way your change could let something unchecked through.
 - Each change has one writer. Have a partner from another client challenge big plans; whoever asks keeps ownership and weighs the answer.
-- **Review.** Before a merge or release, a normal change needs one independent review and a risky one two, each of the exact final commit. Any later commit needs new reviews. Risky here is everything that decides what the gate lets through: workflows, scripts, contract, protected tests and policy, and the agent instructions. When in doubt, it is risky.
+- **Review.** Before a merge or release, a normal change needs one independent review and a risky one two, each of the exact final commit. Any later commit needs new reviews. Risky here is everything that decides what the gate lets through: workflows, scripts, contract, `docker/`, `templates/`, requirements and lock files, protected tests and policy, and the agent instructions. So is every release. When in doubt, it is risky.
 - An independent reviewer wrote none of the change. Your own subagents don't count. A required review by the gate's own review provider counts as one of them, unless that provider wrote part of the change. If a reviewer is missing, note the open review in the pull request and leave the merge until it is done.
 - If a safety check blocks a step, report it and don't work around it.
 
