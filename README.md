@@ -18,6 +18,9 @@ the single required check `CI / required`.
 > feature-branch Actions secret/token boundary.
 > Two more need hosted proof that a clean Codex review counts only for the exact
 > head, and a bounded supported-release manifest for staged fleet upgrades.
+>
+> A repository other than the canary and the pilot gets no ruleset until its own
+> admission change under `x-approval-delegation` is merged.
 
 ## Platform contract
 
@@ -99,7 +102,9 @@ decisions to the coordinator of the project that owns this platform:
 - admitting one consumer repository, through its own reviewed change here. That
   change raises only the number of repositories, by exactly one. It sets no
   `*_permitted` flag and leaves every accepted limit and its
-  `maximum_consumers` as they are;
+  `maximum_consumers` as they are. In the full `python` gate, the coverage lane
+  of that repository keeps stopping until the maintainer also approves the
+  accepted limit for it;
 - each round in the private canary repository.
 
 The coordinator decides in writing, for one action at a time, names the action,
