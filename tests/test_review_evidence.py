@@ -277,6 +277,20 @@ def test_a_pull_request_keeps_one_target_branch(github: GitHub, position: int, n
         evaluate("codex")
 
 
+@pytest.mark.parametrize(
+    ("event", "message"),
+    [
+        ("base_ref_changed", "target branch of this pull request was changed"),
+        ("automatic_base_change_succeeded", "target branch of this pull request was changed"),
+        ("automatic_base_change_failed", "cannot verify the target branch history"),
+        ("base_ref_force_pushed", "cannot verify the target branch history"),
+    ],
+)
+def test_target_history_diagnostic(event: str, message: str) -> None:
+    with pytest.raises(reader.EvidenceError, match=message):
+        reader.check_target([{"event": event}])
+
+
 @pytest.mark.parametrize("name", reader.READERS)
 @pytest.mark.parametrize("conclusion", ["success", "failure", "startup_failure", None])
 def test_rerunning_an_older_run_cannot_hide_a_newer_one(github: GitHub, name: str, conclusion: str | None) -> None:

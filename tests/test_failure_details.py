@@ -115,6 +115,22 @@ def test_an_invented_test_name_is_not_shown(
     assert shown(target, capsys, "tests") == ["Gate step failed: tests", line, "  1 of 1 shown"]
 
 
+@pytest.mark.parametrize(
+    ("source", "suffix"),
+    [
+        (b"# def test_total(): pass\n", ""),
+        (b'example = "def test_total(): pass"\n', ""),
+        (b"def test_total(): pass\n" + b" " * 2_000_001, ""),
+        (b"async def test_total(): pass\n", " test_total"),
+    ],
+    ids=["comment", "string", "incomplete-read", "async"],
+)
+def test_definition_evidence(target: Path, capsys: pytest.CaptureFixture[str], source: bytes, suffix: str) -> None:
+    (target / "tests/test_orders.py").write_bytes(source)
+    write_tests(target, case("test_total[case01]", "tests.test_orders"))
+    assert shown(target, capsys, "tests")[1] == f"  tests/test_orders.py{suffix}: failed"
+
+
 def test_a_failure_only_in_the_critical_run_is_named(target: Path, capsys: pytest.CaptureFixture[str]) -> None:
     write_tests(target, '<testcase classname="tests.test_orders" name="test_import"/>')
     write_tests(target, case("test_import", "tests.test_orders"), name=".ci-platform-critical-pytest-junit.xml")

@@ -325,7 +325,9 @@ keeps one summary per pull request, so continue in a new pull request after
 such an edit.
 
 A pull request keeps one target branch. If a stacked one moves to `main`, by
-hand or because GitHub moved it, continue in a new pull request.
+hand or because GitHub moved it, continue in a new pull request. A failed
+automatic retarget or a force push to the base also requires a new pull
+request because the reader cannot verify the target history.
 
 To finish a draft, mark it ready and wait for the Codex review. Then use
 GitHub's "Re-run failed jobs" on the newest gate run. GitHub keeps the results

@@ -365,8 +365,10 @@ def check_target(events: list[Mapping[str, Any]]) -> None:
         name = event.get("event")
         if not isinstance(name, str) or not name:
             raise EvidenceError("pull request history is malformed")
-        if TARGET_CHANGE.search(name):
+        if name in {"base_ref_changed", "automatic_base_change_succeeded"}:
             raise EvidenceError("the target branch of this pull request was changed, open a new pull request")
+        if TARGET_CHANGE.search(name):
+            raise EvidenceError("cannot verify the target branch history, open a new pull request")
 
 
 def check_authorship(comment: Mapping[str, Any], pages: list[Mapping[str, Any]]) -> None:

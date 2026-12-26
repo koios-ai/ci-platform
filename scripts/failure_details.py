@@ -6,6 +6,7 @@ tracked files are shown, cleaned and shortened, and never a message, value or ou
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import pathlib
@@ -13,6 +14,7 @@ import re
 import secrets
 import stat
 import subprocess
+import warnings
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator
 
@@ -20,7 +22,7 @@ MAX_RESULT_BYTES = 10_000_000
 MAX_SOURCE_BYTES = 2_000_000
 MAX_LINES = 20
 MAX_PATH = 200
-DEFINITION = re.compile(r"(?<![A-Za-z0-9_])(?:def|class)[ \t]+([A-Za-z0-9_]{1,100})(?![A-Za-z0-9_])")
+DEFINITION = re.compile(r"[A-Za-z0-9_]{1,100}")
 ERROR_CODE = re.compile(r"[a-z-]{1,40}")
 # The full run comes first. The critical run starts only after it has passed.
 TEST_RESULTS = ("pytest-junit.xml", ".ci-platform-critical-pytest-junit.xml")
@@ -94,9 +96,22 @@ def _test_file(address: str, modules: dict[str, list[str]]) -> tuple[str | None,
 
 def _definitions(path: pathlib.Path) -> set[str]:
     """List what a file defines. Only such names are shown, so a run cannot spell out other text."""
-    with path.open("rb") as stream:
-        source = stream.read(MAX_SOURCE_BYTES).decode("utf-8", errors="replace")
-    return set(DEFINITION.findall(source))
+    try:
+        with path.open("rb") as stream:
+            source = stream.read(MAX_SOURCE_BYTES + 1)
+        if len(source) > MAX_SOURCE_BYTES:
+            return set()
+        # A parser warning may include source text. Keep the report limited to names.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(source.decode("utf-8-sig"))
+    except (OSError, ValueError, SyntaxError, RecursionError):
+        return set()
+    return {
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and DEFINITION.fullmatch(node.name)
+    }
 
 
 def _failed_tests(result: ET.Element, target: pathlib.Path, modules: dict[str, list[str]]) -> Iterator[str]:
