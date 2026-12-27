@@ -387,6 +387,26 @@ def test_first_release_scope_classifies_every_open_blocker_once() -> None:
         ("x-pilot-ruleset-exception", "closes_blockers", ["same-head-latest-attempt-enforcement"]),
         ("x-pilot-ruleset-exception", "cutover_evidence", True),
         ("x-pilot-ruleset-exception", "ends_on", "2099-12-31"),
+        # JSON's true and 1.0 equal 1 in Python, but they are not the reviewed value.
+        ("x-canary-ruleset-exception", "maximum_rulesets", True),
+        ("x-pilot-ruleset-exception", "maximum_rulesets", 1.0),
+        ("x-pilot-ruleset-exception", "cutover_evidence", 0),
+        ("x-admitted-consumers", "target", "organization"),
+        ("x-admitted-consumers", "maximum_repositories", 9),
+        ("x-admitted-consumers", "maximum_repositories", False),
+        ("x-admitted-consumers", "authorized_commitments", ["0" * 64]),
+        ("x-admitted-consumers", "profiles", ["python", "critical-ml"]),
+        ("x-admitted-consumers", "critical_consumers", "permitted"),
+        ("x-admitted-consumers", "accepted_limits", ["in-process-test-completion"]),
+        ("x-admitted-consumers", "maximum_rulesets_per_repository", 2),
+        ("x-admitted-consumers", "platform_revision", "main"),
+        ("x-admitted-consumers", "enforcement_order", ["active"]),
+        ("x-admitted-consumers", "creation", "automatic"),
+        ("x-admitted-consumers", "activation", "automatic"),
+        ("x-admitted-consumers", "native_ci", "removed"),
+        ("x-admitted-consumers", "closes_blockers", ["same-head-latest-attempt-enforcement"]),
+        ("x-admitted-consumers", "cutover_evidence", True),
+        ("x-admitted-consumers", "ends_on", "2099-12-31"),
     ],
 )
 def test_first_release_scope_and_ruleset_exceptions_cannot_widen(section: str, field: str, value: object) -> None:
@@ -394,8 +414,42 @@ def test_first_release_scope_and_ruleset_exceptions_cannot_widen(section: str, f
     contract = json.loads((ROOT / "contract/v1.json").read_text(encoding="utf-8"))
     contract[section][field] = value
 
-    with pytest.raises(ValueError, match=r"first release scope|approval delegation|(canary|pilot) ruleset exception"):
+    with pytest.raises(
+        ValueError, match=r"first release scope|approval delegation|(canary|pilot) ruleset exception|admitted consumers"
+    ):
         load_validator().validate_first_release_scope(contract)
+
+
+@pytest.mark.parametrize(
+    ("admitted", "limits", "message"),
+    [
+        (["1" * 64], ["pilot", "1" * 64], None),
+        (["1" * 64], ["pilot"], None),
+        ([], ["pilot", "1" * 64], "neither the pilot nor admitted"),
+        (["1" * 64], ["pilot", "2" * 64], "neither the pilot nor admitted"),
+        (["1" * 64], ["pilot", "pilot"], "neither the pilot nor admitted"),
+        (["1" * 64, "1" * 64], ["pilot"], "repeated or malformed"),
+        (["pilot"], ["pilot"], "repeated or malformed"),
+        (["1" * 63], ["pilot"], "repeated or malformed"),
+    ],
+)
+def test_an_admission_and_an_accepted_limit_stay_separate(
+    monkeypatch: pytest.MonkeyPatch, admitted: list[str], limits: list[str], message: str | None
+) -> None:
+    """Catches a limit accepted for a repository that nobody admitted, and a repository counted twice."""
+    scope = sys.modules[load_validator().validate_first_release_scope.__module__]
+    pilot = scope.AUTHORIZED_COMMITMENT
+    admitted, limits = ([pilot if item == "pilot" else item for item in values] for values in (admitted, limits))
+    monkeypatch.setattr(scope, "ADMITTED_COMMITMENTS", tuple(admitted))
+    monkeypatch.setattr(scope, "LIMIT_COMMITMENTS", tuple(limits))
+    contract = json.loads((ROOT / "contract/v1.json").read_text(encoding="utf-8"))
+    contract["x-admitted-consumers"].update(maximum_repositories=len(admitted), authorized_commitments=admitted)
+    contract["x-first-release"]["accepted_limits"][0]["authorized_commitments"] = limits
+    if message is None:
+        scope.validate_first_release_scope(contract)
+    else:
+        with pytest.raises(ValueError, match=message):
+            scope.validate_first_release_scope(contract)
 
 
 @pytest.mark.parametrize("mutation", ["defer", "drop", "unclassified", "duplicate"])

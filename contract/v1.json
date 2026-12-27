@@ -523,5 +523,30 @@
     "cutover_evidence": false,
     "ends_on": "2027-03-31",
     "removal": "at-the-end-date-or-when-the-pilot-stops-whichever-is-first"
+  },
+  "x-admitted-consumers": {
+    "target": "the-repositories-of-the-authorized-commitments",
+    "admission": "one-repository-per-reviewed-change-under-x-approval-delegation",
+    "maximum_repositories": 0,
+    "authorization": "sha256-commitment-to-repository-id-and-private-nonce",
+    "authorized_commitments": [],
+    "profiles": [
+      "python"
+    ],
+    "critical_consumers": "excluded",
+    "accepted_limits": "decided-separately-by-the-maintainer",
+    "maximum_rulesets_per_repository": 1,
+    "platform_revision": "one-exact-audited-commit",
+    "enforcement_order": [
+      "evaluate",
+      "active"
+    ],
+    "creation": "explicit-maintainer-approval-per-repository",
+    "activation": "second-explicit-maintainer-approval-after-evaluate-results",
+    "native_ci": "retained",
+    "closes_blockers": [],
+    "cutover_evidence": false,
+    "ends_on": "2027-03-31",
+    "removal": "at-the-end-date-or-when-the-use-stops-whichever-is-first"
   }
 }

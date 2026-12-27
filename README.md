@@ -9,8 +9,9 @@ the single required check `CI / required`.
 > sanitized root snapshot attested by `contract/public-prerelease-v1.json`.
 > Publication does not authorize a consumer pin, required context, ruleset,
 > merge, deployment, or release of the merge freeze. The only exceptions are the
-> canary ruleset and the pilot ruleset described under the first release. All
-> hosted canary results remain non-authoritative. In addition to hosted
+> canary ruleset, the pilot ruleset and one ruleset for each repository in
+> `x-admitted-consumers`, all described under the first release. All hosted
+> canary results remain non-authoritative. In addition to hosted
 > canaries, `contract/v1.json` records the unresolved architectural blockers:
 > same-head zero-job attempt enforcement, fresh-job isolation after
 > PR-controlled execution, closed Dependabot admission, and protected-main /
@@ -20,7 +21,8 @@ the single required check `CI / required`.
 > head, and a bounded supported-release manifest for staged fleet upgrades.
 >
 > A repository other than the canary and the pilot gets no ruleset until its own
-> admission change under `x-approval-delegation` is merged.
+> admission change under `x-approval-delegation` is merged. None is admitted
+> while `x-admitted-consumers` is empty.
 
 ## Platform contract
 
@@ -182,7 +184,33 @@ ruleset also owns its removal, including after an interrupted pilot, and reads
 back that it is gone. No code enforces the end date or the removal: the
 validator checks only this contract and cannot see the live ruleset.
 
-`ruleset_activation_permitted` stays false. Neither exception is a cutover.
+`x-admitted-consumers` records the repositories admitted besides the pilot.
+While it is empty, it permits nothing. An admission is a reviewed change of its
+own. It adds one commitment, made like the pilot's, raises
+`maximum_repositories` by one and leaves the terms of the section as they are.
+For each admitted repository, these are the pilot's terms:
+
+- one ruleset that targets only this repository and names one exact audited
+  platform commit, for the `python` profile;
+- two approvals of its own, first for creating it in evaluate mode and then for
+  making it active. Neither the admission nor another repository's approval
+  replaces them. A new platform commit returns it to evaluate mode and needs
+  both again;
+- the same reading of evaluate results, the same end on 31 March 2027 or
+  earlier, and the same owner for the removal and its readback;
+- its own CI, which tests pull requests and `main`, its required checks and
+  strict up-to-date branches. A repository without its own CI adds one before
+  its ruleset is created;
+- no blocker closes, and a critical consumer is never admitted here.
+
+An admission accepts no limit. The coverage lane reads only `accepted_limits`,
+so it keeps stopping for an admitted repository, and `CI / required` stays red.
+The ruleset must therefore not become active before the maintainer has also
+approved the accepted limit for that repository, in the contract and in the
+repository's own policy. The validator rejects an accepted limit for a
+repository that is neither the pilot nor admitted.
+
+`ruleset_activation_permitted` stays false. None of these is a cutover.
 
 ## Source-bound merge gate v1 (blocked release)
 
@@ -916,8 +944,9 @@ readback of these settings is required before the context can be required.
 The following separates the approved public pre-release publication from the
 still-deferred production cutover. While
 `x-rollout-status.cutover_permitted` is false, only steps explicitly marked as
-pre-release canary work are authorized. The one addition is the pilot ruleset
-of `x-pilot-ruleset-exception`, with its own approvals. For that pilot:
+pre-release canary work are authorized. The only additions are the pilot ruleset
+of `x-pilot-ruleset-exception` and the ruleset of each repository in
+`x-admitted-consumers`, each with its own approvals. For each of them:
 
 - step 3 applies: the five source workflows stay disabled, with a readback
   before the ruleset leaves evaluate mode;
@@ -929,7 +958,7 @@ of `x-pilot-ruleset-exception`, with its own approvals. For that pilot:
   approval names the evidence for each condition;
 - steps 8, 9 and 10 apply: strict up-to-date branches, no merge queue, and no
   paid overage;
-- steps 4, 5 and 11 stay open. The pilot neither performs nor replaces them.
+- steps 4, 5 and 11 stay open. None of these rulesets performs or replaces them.
 
 The steps:
 
