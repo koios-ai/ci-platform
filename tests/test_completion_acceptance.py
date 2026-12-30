@@ -243,3 +243,121 @@ def test_acceptance_script_ignores_modules_in_the_target(target: Path) -> None:
     (target / "test_policy.py").write_text("raise SystemExit(0)\n", encoding="utf-8")
     (target / "json.py").write_text("raise SystemExit(0)\n", encoding="utf-8")
     assert run(target, base).returncode == 1
+
+
+@pytest.mark.parametrize("bad_max", [True, 1.0, 0, 2, None, "1"])
+def test_authorized_commitments_requires_exact_integer_maximum_consumers(tmp_path: Path, bad_max: Any) -> None:
+    module = load("completion_acceptance")
+    contract = json.loads((ROOT / "contract/v1.json").read_text(encoding="utf-8"))
+    contract["x-first-release"]["accepted_limits"][0]["maximum_consumers"] = bad_max
+    path = tmp_path / "v1.json"
+    path.write_text(json.dumps(contract), encoding="utf-8")
+    with pytest.raises(ValueError, match="maximum_consumers"):
+        module.authorized_commitments(path)
+
+
+@pytest.mark.parametrize("malformed_entry", [None, "bad", {}, {"id": ""}, {"id": 123}])
+def test_authorized_commitments_rejects_malformed_sibling_limit_entries(
+    tmp_path: Path,
+    malformed_entry: Any,
+) -> None:
+    module = load("completion_acceptance")
+    contract = json.loads((ROOT / "contract/v1.json").read_text(encoding="utf-8"))
+    contract["x-first-release"]["accepted_limits"].append(malformed_entry)
+    path = tmp_path / "v1.json"
+    path.write_text(json.dumps(contract), encoding="utf-8")
+    with pytest.raises(ValueError, match="malformed accepted_limits entry"):
+        module.authorized_commitments(path)
+
+
+def test_authorized_commitments_rejects_duplicate_keys_non_regular_symlink_and_oversized_contract(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = load("completion_acceptance")
+    valid_path = tmp_path / "valid.json"
+    valid_path.write_bytes((ROOT / "contract/v1.json").read_bytes())
+    assert len(module.authorized_commitments(valid_path)) == 1
+
+    duplicate = tmp_path / "duplicate.json"
+    duplicate.write_text(
+        '{"x-first-release": {"accepted_limits": [{"id": "in-process-test-completion", '
+        '"maximum_consumers": 1, "maximum_consumers": 1, "authorized_commitments": []}]} }',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        module.authorized_commitments(duplicate)
+
+    nan_file = tmp_path / "nan.json"
+    nan_file.write_text('{"x-first-release": NaN}', encoding="utf-8")
+    with pytest.raises(ValueError, match="non-standard JSON constant"):
+        module.authorized_commitments(nan_file)
+
+    empty = tmp_path / "empty.json"
+    empty.write_bytes(b"")
+    with pytest.raises(ValueError, match="empty or exceeds"):
+        module.authorized_commitments(empty)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "MAX_CONTRACT_BYTES", 32)
+        with pytest.raises(ValueError, match="empty or exceeds"):
+            module.authorized_commitments(valid_path)
+
+    directory = tmp_path / "contract_dir"
+    directory.mkdir()
+    with pytest.raises(ValueError, match=r"missing or (?:not a regular file|unreadable)"):
+        module.authorized_commitments(directory)
+
+    original_is_symlink = Path.is_symlink
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "is_symlink", lambda self: self == valid_path or original_is_symlink(self))
+        with pytest.raises(ValueError, match="missing or not a regular file"):
+            module.authorized_commitments(valid_path)
+
+    if sys.platform != "win32":
+        link = tmp_path / "link.json"
+        link.symlink_to(valid_path)
+        with pytest.raises(ValueError, match="missing or not a regular file"):
+            module.authorized_commitments(link)
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "is_symlink", lambda _self: False)
+            with pytest.raises(ValueError, match="missing or not a regular file"):
+                module.authorized_commitments(link)
+
+    # Reparse-point check and lstat/fstat swap check (also protects Windows where O_NOFOLLOW is absent).
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "_is_reparse_point", lambda _meta: True)
+        with pytest.raises(ValueError, match="missing or not a regular file"):
+            module.authorized_commitments(valid_path)
+
+    other_path = tmp_path / "other.json"
+    other_path.write_bytes(valid_path.read_bytes())
+    original_open = module.os.open
+    closed_fds: list[int] = []
+    original_close = module.os.close
+
+    def swapped_open(path: Any, flags: int) -> int:
+        return original_open(other_path if Path(path) == valid_path else path, flags)
+
+    def tracking_close(fd: int) -> None:
+        closed_fds.append(fd)
+        original_close(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.os, "open", swapped_open)
+        patch.setattr(module.os, "close", tracking_close)
+        with pytest.raises(ValueError, match="missing or not a regular file"):
+            module.authorized_commitments(valid_path)
+    assert len(closed_fds) == 1
+
+    # Boundary-size acceptance and short-read chunking.
+    exact_size = valid_path.stat().st_size
+    original_read = module.os.read
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "MAX_CONTRACT_BYTES", exact_size)
+        patch.setattr(module.os, "read", lambda fd, count: original_read(fd, min(count, 17)))
+        assert len(module.authorized_commitments(valid_path)) == 1
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "MAX_CONTRACT_BYTES", exact_size - 1)
+        with pytest.raises(ValueError, match="empty or exceeds"):
+            module.authorized_commitments(valid_path)

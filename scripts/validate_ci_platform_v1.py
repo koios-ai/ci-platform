@@ -6,6 +6,7 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import os
 import re
 import stat
 import subprocess
@@ -16,6 +17,7 @@ from typing import Any, cast
 
 import jsonschema
 import yaml
+from evaluate_coverage import load_policy, load_policy_bytes
 from first_release_scope import validate_first_release_scope
 from generate_merge_gate_profiles import (
     PROFILE_WORKFLOW_NAMES,
@@ -25,6 +27,7 @@ from generate_merge_gate_profiles import (
     generated_workflows,
 )
 from jsonschema import Draft202012Validator
+from policy_non_regression import validate_coverage_non_regression
 from run_quality_canaries import PRODUCTION_STATIC_POLICY
 from run_quality_canaries import run as run_quality_canaries
 from secret_scan import scan as scan_secrets
@@ -464,16 +467,20 @@ class _UniqueKeyLoader(yaml.SafeLoader):
         return super().construct_mapping(node, deep=deep)
 
 
-def load_yaml(path: Path) -> dict[str, Any]:
-    value = yaml.load(path.read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)
+def _load_yaml_bytes(raw: bytes, label: str, *, normalize_on: bool = False) -> dict[str, Any]:
+    value = yaml.load(raw.decode("utf-8"), Loader=_UniqueKeyLoader)
     if not isinstance(value, dict):
-        raise ValueError(f"workflow is not a mapping: {path}")
+        raise ValueError(f"{label} is not a mapping")
     mapping: dict[Any, Any] = value
-    if True in mapping and "on" not in mapping:
+    if normalize_on and True in mapping and "on" not in mapping:
         mapping["on"] = mapping.pop(True)
     if any(not isinstance(key, str) for key in mapping):
-        raise ValueError(f"workflow has a non-string top-level key: {path}")
+        raise ValueError(f"{label} has a non-string top-level key")
     return cast(dict[str, Any], mapping)
+
+
+def load_yaml(path: Path) -> dict[str, Any]:
+    return _load_yaml_bytes(path.read_bytes(), f"workflow: {path}", normalize_on=True)
 
 
 def source_job_is_suppressed(condition: Any) -> bool:
@@ -584,6 +591,72 @@ def validate_consumer_test_policy_template(root: Path) -> None:
     validate_test_policy(raw_policy)
     if "accepted_limits" in raw_policy:
         raise ValueError("consumer test policy template must not set accepted_limits")
+
+
+def _is_reparse_point(metadata: os.stat_result) -> bool:
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return bool(reparse_flag and (getattr(metadata, "st_file_attributes", 0) & reparse_flag))
+
+
+def validate_consumer_quality_debt_template(root: Path) -> None:
+    """Validate the consumer quality_debt.yml starter template against coverage defaults."""
+    max_template_bytes = 256 * 1024
+    template_path = root / "templates/consumer/quality_debt.yml"
+    if template_path.is_symlink():
+        raise ValueError("consumer quality_debt.yml template is missing or not a regular file")
+    try:
+        before = os.lstat(template_path)
+    except OSError as error:
+        raise ValueError("consumer quality_debt.yml template is missing or not a regular file") from error
+    if not stat.S_ISREG(before.st_mode) or _is_reparse_point(before):
+        raise ValueError("consumer quality_debt.yml template is missing or not a regular file")
+    if not hasattr(os, "O_NOFOLLOW") and before.st_ino == 0:
+        raise ValueError("consumer quality_debt.yml template cannot be verified as a non-symlink regular file")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        descriptor = os.open(template_path, flags)
+    except OSError as error:
+        raise ValueError("consumer quality_debt.yml template is missing or not a regular file") from error
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or not os.path.samestat(before, metadata):
+            raise ValueError("consumer quality_debt.yml template is missing or not a regular file")
+        if metadata.st_size <= 0 or metadata.st_size > max_template_bytes:
+            raise ValueError("consumer quality_debt.yml template is empty or exceeds the size limit")
+        chunks: list[bytes] = []
+        remaining = max_template_bytes + 1
+        while remaining > 0:
+            chunk = os.read(descriptor, min(remaining, 65_536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    except OSError as error:
+        raise ValueError("consumer quality_debt.yml template is missing or not a regular file") from error
+    finally:
+        os.close(descriptor)
+    if not raw or len(raw) > max_template_bytes:
+        raise ValueError("consumer quality_debt.yml template is empty or exceeds the size limit")
+    mapping = _load_yaml_bytes(raw, "consumer quality_debt.yml template")
+    if set(mapping) != {"coverage"}:
+        raise ValueError("consumer quality_debt.yml template must contain only the coverage section")
+    coverage_section = mapping["coverage"]
+    if not isinstance(coverage_section, dict):
+        raise ValueError("consumer quality_debt.yml template coverage section must be a mapping")
+    expected_keys = {"global_floor", "diff_floor", "critical_patch", "path_groups"}
+    if set(coverage_section) != expected_keys:
+        raise ValueError("consumer quality_debt.yml template coverage keys differ from the starter schema")
+    if coverage_section["path_groups"] != {}:
+        raise ValueError("consumer quality_debt.yml template must declare empty path_groups")
+    critical_section = coverage_section["critical_patch"]
+    if not isinstance(critical_section, dict) or set(critical_section) != {"target", "paths"}:
+        raise ValueError("consumer quality_debt.yml template critical_patch must set target and paths")
+    defaults = load_policy(None)
+    policy = load_policy_bytes(raw)
+    validate_coverage_non_regression(defaults, policy)
+    if policy != defaults:
+        raise ValueError("consumer quality_debt.yml template must match evaluate_coverage defaults exactly")
 
 
 def validate_common_security(root: Path) -> None:
@@ -1554,6 +1627,7 @@ def main() -> int:
         validate_profile_contract(args.root, as_of=as_of)
         validate_first_release_scope(json.loads((args.root / "contract/v1.json").read_text(encoding="utf-8")))
         validate_consumer_test_policy_template(args.root)
+        validate_consumer_quality_debt_template(args.root)
         validate_common_security(args.root)
         validate_quality_map(args.root)
         validate_publication_boundary(args.root)
