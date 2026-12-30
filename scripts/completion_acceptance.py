@@ -20,12 +20,70 @@ import json
 import os
 import pathlib
 import re
+import stat
 import sys
+from collections.abc import Mapping
+from typing import Any
 
 from test_policy import IN_PROCESS_COMPLETION_LIMIT, load_policy_from_base, validate_profile_policy
 
 CONTRACT = pathlib.Path(__file__).resolve().parents[1] / "contract" / "v1.json"
 MAXIMUM_CONSUMERS = 1
+MAX_CONTRACT_BYTES = 256 * 1024
+
+
+def _read_contract_json(contract: pathlib.Path) -> Mapping[str, Any]:
+    if contract.is_symlink():
+        raise ValueError("the platform contract is missing or not a regular file")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        descriptor = os.open(contract, flags)
+    except OSError as error:
+        raise ValueError("the platform contract is missing or unreadable") from error
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ValueError("the platform contract is missing or not a regular file")
+        if metadata.st_size <= 0 or metadata.st_size > MAX_CONTRACT_BYTES:
+            raise ValueError("the platform contract is empty or exceeds the size limit")
+        chunks: list[bytes] = []
+        remaining = MAX_CONTRACT_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(descriptor, min(remaining, 65_536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    except OSError as error:
+        raise ValueError("the platform contract is missing or unreadable") from error
+    finally:
+        os.close(descriptor)
+    if not raw or len(raw) > MAX_CONTRACT_BYTES:
+        raise ValueError("the platform contract is empty or exceeds the size limit")
+
+    def reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        value: dict[str, Any] = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError(f"the platform contract contains a duplicate JSON key: {key}")
+            value[key] = item
+        return value
+
+    def reject_constant(token: str) -> Any:
+        raise ValueError(f"the platform contract contains a non-standard JSON constant: {token}")
+
+    try:
+        parsed = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=reject_duplicates,
+            parse_constant=reject_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("the platform contract is not valid UTF-8 JSON") from error
+    if not isinstance(parsed, Mapping):
+        raise ValueError("the platform contract root must be an object")
+    return parsed
 
 
 def commitment(repository_id: str, nonce: str) -> str:
@@ -35,13 +93,26 @@ def commitment(repository_id: str, nonce: str) -> str:
 
 
 def authorized_commitments(contract: pathlib.Path = CONTRACT) -> list[str]:
-    limits = json.loads(contract.read_text(encoding="utf-8"))["x-first-release"]["accepted_limits"]
-    values = [item["authorized_commitments"] for item in limits if item["id"] == IN_PROCESS_COMPLETION_LIMIT]
-    if len(values) != 1 or not isinstance(values[0], list) or len(values[0]) > MAXIMUM_CONSUMERS:
+    payload = _read_contract_json(contract)
+    first_release = payload.get("x-first-release")
+    if not isinstance(first_release, Mapping):
+        raise ValueError("the platform contract has no x-first-release section")
+    limits = first_release.get("accepted_limits")
+    if not isinstance(limits, list):
         raise ValueError("the platform contract authorizes no closed set of consumers")
-    if not all(isinstance(item, str) and re.fullmatch(r"[0-9a-f]{64}", item) for item in values[0]):
+    entries = [item for item in limits if isinstance(item, Mapping) and item.get("id") == IN_PROCESS_COMPLETION_LIMIT]
+    if len(entries) != 1:
+        raise ValueError("the platform contract authorizes no closed set of consumers")
+    entry = entries[0]
+    maximum_consumers = entry.get("maximum_consumers")
+    if type(maximum_consumers) is not int or maximum_consumers != MAXIMUM_CONSUMERS:
+        raise ValueError("the platform contract maximum_consumers does not match the closed limit")
+    commitments = entry.get("authorized_commitments")
+    if not isinstance(commitments, list) or len(commitments) > maximum_consumers:
+        raise ValueError("the platform contract authorizes no closed set of consumers")
+    if not all(isinstance(item, str) and re.fullmatch(r"[0-9a-f]{64}", item) for item in commitments):
         raise ValueError("the platform contract holds a malformed authorization")
-    return list(values[0])
+    return list(commitments)
 
 
 def require_accepted_completion_limit(root: pathlib.Path, base_sha: str, profile: str, repository_id: str) -> str:

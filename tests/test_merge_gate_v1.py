@@ -73,6 +73,7 @@ def run_validator(
         validator.validate_profile_contract(root, as_of=effective_as_of)
         validator.validate_first_release_scope(json.loads((root / "contract/v1.json").read_text(encoding="utf-8")))
         validator.validate_consumer_test_policy_template(root)
+        validator.validate_consumer_quality_debt_template(root)
         validator.validate_common_security(root)
         validator.validate_quality_map(root)
         validator.validate_publication_boundary(root)
@@ -105,6 +106,7 @@ def copy_contract_fixture(tmp_path: Path) -> Path:
         "contract/deterministic-quality-v1.json",
         "contract/secret-scan-v1.json",
         "templates/consumer/.github/ci-platform-test-policy.json",
+        "templates/consumer/quality_debt.yml",
         "scripts/run_quality_canaries.py",
         "scripts/merge_gate_policy.py",
         "scripts/profile_runner.py",
@@ -303,6 +305,126 @@ def test_validator_rejects_invalid_consumer_test_policy_template(
 
     with pytest.raises(ValueError, match=expected_error):
         load_validator().validate_consumer_test_policy_template(fixture)
+
+
+@pytest.mark.parametrize(
+    ("raw_yaml", "expected_error"),
+    [
+        ("", "empty or exceeds"),
+        ("coverage: {}\n", "starter schema"),
+        (
+            "coverage:\n"
+            "  global_floor: 49\n"
+            "  diff_floor: 95\n"
+            "  critical_patch:\n"
+            "    target: 95\n"
+            "    paths: [src/features/, src/inference/, src/training/, src/validation/, "
+            "leakage, lineage, schema, model_registry, prediction]\n",
+            "global_floor decreased",
+        ),
+        (
+            "coverage:\n"
+            "  global_floor: 50\n"
+            "  diff_floor: 94\n"
+            "  critical_patch:\n"
+            "    target: 95\n"
+            "    paths: [src/features/, src/inference/, src/training/, src/validation/, "
+            "leakage, lineage, schema, model_registry, prediction]\n",
+            "diff_floor decreased",
+        ),
+        (
+            "coverage:\n"
+            "  global_floor: 50\n"
+            "  diff_floor: 95\n"
+            "  critical_patch:\n"
+            "    target: 94\n"
+            "    paths: [src/features/, src/inference/, src/training/, src/validation/, "
+            "leakage, lineage, schema, model_registry, prediction]\n",
+            "critical_patch.target decreased",
+        ),
+        (
+            "coverage:\n"
+            "  global_floor: 50\n"
+            "  diff_floor: 95\n"
+            "  critical_patch:\n"
+            "    target: 95\n"
+            "    paths: [src/features/, src/inference/, src/training/, src/validation/, "
+            "leakage, lineage, schema, model_registry]\n",
+            "critical_patch.paths removed protected entries",
+        ),
+        (
+            "coverage:\n"
+            "  global_floor: 50\n"
+            "  global_floor: 60\n"
+            "  diff_floor: 95\n"
+            "  critical_patch:\n"
+            "    target: 95\n"
+            "    paths: [src/features/, src/inference/, src/training/, src/validation/, "
+            "leakage, lineage, schema, model_registry, prediction]\n",
+            "repeats a key",
+        ),
+        (
+            "coverage:\n"
+            "  global_floor: true\n"
+            "  diff_floor: 95\n"
+            "  critical_patch:\n"
+            "    target: 95\n"
+            "    paths: [src/features/, src/inference/, src/training/, src/validation/, "
+            "leakage, lineage, schema, model_registry, prediction]\n",
+            "numeric percentage",
+        ),
+        (
+            "coverage:\n"
+            "  global_floor: 50\n"
+            "  diff_floor: 95\n"
+            "  critical_patch:\n"
+            "    target: 95\n"
+            "    paths: [src/features/, src/inference/, src/training/, src/validation/, "
+            "leakage, lineage, schema, model_registry, prediction]\n"
+            "  path_groups:\n"
+            "    src/custom: {floor: 50, target: 85}\n",
+            "path_groups",
+        ),
+        (
+            "coverage:\n"
+            "  global_floor: 50\n"
+            "  diff_floor: 95\n"
+            "  critical_patch:\n"
+            "    target: 95\n"
+            "    paths: [src/features/, src/inference/, src/training/, src/validation/, "
+            "leakage, lineage, schema, model_registry, prediction]\n"
+            "extra: {}\n",
+            "only the coverage section",
+        ),
+    ],
+)
+def test_validator_rejects_invalid_consumer_quality_debt_template(
+    tmp_path: Path,
+    raw_yaml: str,
+    expected_error: str,
+) -> None:
+    """Catches drift, duplicate keys, or floor weakening in templates/consumer/quality_debt.yml."""
+    fixture = copy_contract_fixture(tmp_path)
+    (fixture / "templates/consumer/quality_debt.yml").write_text(raw_yaml, encoding="utf-8")
+
+    with pytest.raises(ValueError, match=expected_error):
+        load_validator().validate_consumer_quality_debt_template(fixture)
+
+
+def test_validator_rejects_missing_or_symlinked_consumer_quality_debt_template(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixture = copy_contract_fixture(tmp_path)
+    template = fixture / "templates/consumer/quality_debt.yml"
+    original_is_symlink = Path.is_symlink
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "is_symlink", lambda self: self == template or original_is_symlink(self))
+        with pytest.raises(ValueError, match="missing or not a regular file"):
+            load_validator().validate_consumer_quality_debt_template(fixture)
+    template.unlink()
+    with pytest.raises(ValueError, match="missing or not a regular file"):
+        load_validator().validate_consumer_quality_debt_template(fixture)
 
 
 @pytest.mark.parametrize("change", ["second exception", "missing section"])

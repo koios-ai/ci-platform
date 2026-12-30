@@ -16,6 +16,7 @@ from typing import Any, cast
 
 import jsonschema
 import yaml
+from evaluate_coverage import load_policy, load_policy_bytes
 from first_release_scope import validate_first_release_scope
 from generate_merge_gate_profiles import (
     PROFILE_WORKFLOW_NAMES,
@@ -25,6 +26,7 @@ from generate_merge_gate_profiles import (
     generated_workflows,
 )
 from jsonschema import Draft202012Validator
+from policy_non_regression import validate_coverage_non_regression
 from run_quality_canaries import PRODUCTION_STATIC_POLICY
 from run_quality_canaries import run as run_quality_canaries
 from secret_scan import scan as scan_secrets
@@ -584,6 +586,38 @@ def validate_consumer_test_policy_template(root: Path) -> None:
     validate_test_policy(raw_policy)
     if "accepted_limits" in raw_policy:
         raise ValueError("consumer test policy template must not set accepted_limits")
+
+
+def validate_consumer_quality_debt_template(root: Path) -> None:
+    """Validate the consumer quality_debt.yml starter template against coverage defaults."""
+    template_path = root / "templates/consumer/quality_debt.yml"
+    if template_path.is_symlink() or not template_path.is_file():
+        raise ValueError("consumer quality_debt.yml template is missing or not a regular file")
+    metadata = template_path.lstat()
+    if not stat.S_ISREG(metadata.st_mode):
+        raise ValueError("consumer quality_debt.yml template is missing or not a regular file")
+    if metadata.st_size <= 0 or metadata.st_size > 256 * 1024:
+        raise ValueError("consumer quality_debt.yml template is empty or exceeds the size limit")
+    raw = template_path.read_bytes()
+    if not raw or len(raw) > 256 * 1024:
+        raise ValueError("consumer quality_debt.yml template is empty or exceeds the size limit")
+    mapping = load_yaml(template_path)
+    if set(mapping) != {"coverage"}:
+        raise ValueError("consumer quality_debt.yml template must contain only the coverage section")
+    coverage_section = mapping["coverage"]
+    if not isinstance(coverage_section, dict):
+        raise ValueError("consumer quality_debt.yml template coverage section must be a mapping")
+    required_keys = {"global_floor", "diff_floor", "critical_patch"}
+    allowed_keys = required_keys | {"path_groups"}
+    if not required_keys <= set(coverage_section) or not set(coverage_section) <= allowed_keys:
+        raise ValueError("consumer quality_debt.yml template coverage keys differ from the starter schema")
+    critical_section = coverage_section["critical_patch"]
+    if not isinstance(critical_section, dict) or set(critical_section) != {"target", "paths"}:
+        raise ValueError("consumer quality_debt.yml template critical_patch must set target and paths")
+    policy = load_policy_bytes(raw)
+    if policy.path_groups:
+        raise ValueError("consumer quality_debt.yml template must not declare repository-specific path_groups")
+    validate_coverage_non_regression(load_policy(None), policy)
 
 
 def validate_common_security(root: Path) -> None:
@@ -1554,6 +1588,7 @@ def main() -> int:
         validate_profile_contract(args.root, as_of=as_of)
         validate_first_release_scope(json.loads((args.root / "contract/v1.json").read_text(encoding="utf-8")))
         validate_consumer_test_policy_template(args.root)
+        validate_consumer_quality_debt_template(args.root)
         validate_common_security(args.root)
         validate_quality_map(args.root)
         validate_publication_boundary(args.root)

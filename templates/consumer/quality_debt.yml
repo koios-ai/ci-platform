@@ -1,0 +1,16 @@
+coverage:
+  global_floor: 50
+  diff_floor: 95
+  critical_patch:
+    target: 95
+    paths:
+      - src/features/
+      - src/inference/
+      - src/training/
+      - src/validation/
+      - leakage
+      - lineage
+      - schema
+      - model_registry
+      - prediction
+  path_groups: {}
