@@ -1252,7 +1252,85 @@ def _is_yarn_registry_resolution(value: str) -> bool:
     return bool(separator and _is_npm_package_name(package) and _is_node_registry_spec(spec))
 
 
-def _validate_text_lock_structure(value: Any, manager: str, *, path: tuple[str, ...] = (), depth: int = 0) -> None:
+def _is_yarn_root_workspace_identity(value: str) -> bool:
+    package, separator, suffix = value.rpartition("@workspace:")
+    return bool(separator and suffix == "." and _is_npm_package_name(package))
+
+
+def _is_yarn_dependency_range(value: str) -> bool:
+    if value.startswith("npm:"):
+        rest = value.removeprefix("npm:")
+        if _is_node_registry_spec(rest):
+            return True
+        package, separator, spec = rest.rpartition("@")
+        return bool(separator and _is_npm_package_name(package) and _is_node_registry_spec(spec))
+    return _is_node_registry_spec(value)
+
+
+def _validate_yarn_root_workspace(
+    value: Mapping[str, Any],
+    target: pathlib.Path,
+    lowered_text: str,
+) -> str | None:
+    """Allow Yarn 4's single root @workspace:. identity while rejecting any other workspace: reference."""
+    ws_keys = [key for key in value if isinstance(key, str) and "workspace:" in key.lower()]
+    if not ws_keys:
+        if "workspace:" in lowered_text:
+            raise ValueError("Node lockfile contains a non-registry dependency source")
+        return None
+    if len(ws_keys) != 1 or not _is_yarn_root_workspace_identity(ws_keys[0]):
+        raise ValueError("Node lockfile contains a non-registry dependency source")
+    root_ws_key = ws_keys[0]
+    entry = value[root_ws_key]
+    if (
+        not isinstance(entry, Mapping)
+        or entry.get("resolution") != root_ws_key
+        or entry.get("version") != "0.0.0-use.local"
+        or entry.get("linkType") != "soft"
+    ):
+        raise ValueError("Node lockfile contains a non-registry dependency source")
+    pkg_file = target / "package.json"
+    if pkg_file.exists() or pkg_file.is_symlink():
+        try:
+            package = json.loads(
+                _regular_target_file(target, "package.json").read_text(encoding="utf-8"),
+                object_pairs_hook=_object_without_duplicates,
+            )
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+            raise ValueError("Node package.json is unavailable or malformed") from error
+        if not isinstance(package, Mapping) or "workspaces" in package:
+            raise ValueError("Node Yarn workspaces are unsupported")
+        if "name" in package:
+            pkg_name = package["name"]
+            if not isinstance(pkg_name, str) or not pkg_name or root_ws_key != f"{pkg_name}@workspace:.":
+                raise ValueError("Node lockfile root workspace identity does not match package.json name")
+    for group in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
+        if group not in entry:
+            continue
+        deps = entry[group]
+        if not isinstance(deps, Mapping):
+            raise ValueError("Node lockfile contains a non-registry dependency source")
+        for dep_name, dep_spec in deps.items():
+            if (
+                not isinstance(dep_name, str)
+                or not _is_npm_package_name(dep_name)
+                or not isinstance(dep_spec, str)
+                or not _is_yarn_dependency_range(dep_spec)
+            ):
+                raise ValueError("Node lockfile contains a non-registry dependency source")
+    if lowered_text.count("workspace:") != 2:
+        raise ValueError("Node lockfile contains a non-registry dependency source")
+    return root_ws_key
+
+
+def _validate_text_lock_structure(
+    value: Any,
+    manager: str,
+    *,
+    path: tuple[str, ...] = (),
+    depth: int = 0,
+    yarn_root_workspace: str | None = None,
+) -> None:
     if depth > 32:
         raise ValueError("Node lockfile exceeds the structural depth limit")
     if isinstance(value, Mapping):
@@ -1261,6 +1339,10 @@ def _validate_text_lock_structure(value: Any, manager: str, *, path: tuple[str, 
         for key, child in value.items():
             if not isinstance(key, str) or not key or len(key) > 1_000:
                 raise ValueError("Node lockfile contains an invalid structural key")
+            if "workspace:" in key.lower() and not (
+                manager == "yarn" and yarn_root_workspace is not None and not path and key == yarn_root_workspace
+            ):
+                raise ValueError("Node lockfile contains a non-registry dependency source")
             lowered = key.lower()
             if lowered in {"overrides", "resolutions"}:
                 try:
@@ -1272,7 +1354,12 @@ def _validate_text_lock_structure(value: Any, manager: str, *, path: tuple[str, 
                     raise ValueError("Node lockfile contains a non-registry dependency source")
             elif lowered == "resolution":
                 if manager == "yarn":
-                    if not isinstance(child, str) or not _is_yarn_registry_resolution(child):
+                    is_root_ws = (
+                        yarn_root_workspace is not None
+                        and path == (yarn_root_workspace,)
+                        and child == yarn_root_workspace
+                    )
+                    if not is_root_ws and (not isinstance(child, str) or not _is_yarn_registry_resolution(child)):
                         raise ValueError("Node lockfile contains a non-registry dependency resolution")
                 elif isinstance(child, str):
                     if not _is_npm_registry_artifact_url(child):
@@ -1283,15 +1370,36 @@ def _validate_text_lock_structure(value: Any, manager: str, *, path: tuple[str, 
                 raise ValueError("Node lockfile contains a non-registry dependency spec")
             elif lowered == "integrity" and (not isinstance(child, str) or not _is_canonical_sha512_sri(child)):
                 raise ValueError("Node lockfile package integrity is not one canonical sha512 SRI")
-            _validate_text_lock_structure(child, manager, path=(*path, key), depth=depth + 1)
+            _validate_text_lock_structure(
+                child,
+                manager,
+                path=(*path, key),
+                depth=depth + 1,
+                yarn_root_workspace=yarn_root_workspace,
+            )
         return
     if isinstance(value, list):
         if len(value) > 100_000:
             raise ValueError("Node lockfile sequence is oversized")
         for child in value:
-            _validate_text_lock_structure(child, manager, path=path, depth=depth + 1)
+            _validate_text_lock_structure(
+                child,
+                manager,
+                path=path,
+                depth=depth + 1,
+                yarn_root_workspace=yarn_root_workspace,
+            )
         return
-    if value is not None and not isinstance(value, (str, int, float, bool)):
+    if isinstance(value, str):
+        if "workspace:" in value.lower() and not (
+            manager == "yarn"
+            and yarn_root_workspace is not None
+            and path == (yarn_root_workspace, "resolution")
+            and value == yarn_root_workspace
+        ):
+            raise ValueError("Node lockfile contains a non-registry dependency source")
+        return
+    if value is not None and not isinstance(value, (int, float, bool)):
         raise ValueError("Node lockfile contains an unsupported YAML value")
 
 
@@ -1329,15 +1437,18 @@ def _validate_node_lock(target: pathlib.Path, lock: str) -> None:
         raise ValueError("Node lockfile is not bounded valid UTF-8 YAML") from error
     lowered = text.lower()
     if re.search(
-        r"(?:git\+|git@|ssh:|file:|link:|workspace:|github:|gitlab:|bitbucket:|github\.com|gitlab\.com|bitbucket\.org|codeload\.)",
+        r"(?:git\+|git@|ssh:|file:|link:|github:|gitlab:|bitbucket:|github\.com|gitlab\.com|bitbucket\.org|codeload\.)",
         lowered,
     ):
+        raise ValueError("Node lockfile contains a non-registry dependency source")
+    if lock != "yarn.lock" and "workspace:" in lowered:
         raise ValueError("Node lockfile contains a non-registry dependency source")
     for url in re.findall(r"https?://[^\s\"']+", text):
         if not _is_npm_registry_url(url.rstrip(",)]}")):
             raise ValueError("Node lockfile contains a non-registry dependency URL")
     if not isinstance(value, Mapping):
         raise ValueError("Node lockfile YAML root must be an object")
+    yarn_root_workspace: str | None = None
     if lock == "pnpm-lock.yaml":
         if value.get("lockfileVersion") != "9.0":
             raise ValueError("Node pnpm lockfile must use the supported format 9.0")
@@ -1347,7 +1458,8 @@ def _validate_node_lock(target: pathlib.Path, lock: str) -> None:
         if not isinstance(metadata, Mapping) or metadata.get("version") != 8:
             raise ValueError("Node Yarn lockfile must use the supported metadata version 8")
         manager = "yarn"
-    _validate_text_lock_structure(value, manager)
+        yarn_root_workspace = _validate_yarn_root_workspace(value, target, lowered)
+    _validate_text_lock_structure(value, manager, yarn_root_workspace=yarn_root_workspace)
 
 
 def _materialize_node_build(target: pathlib.Path, directory: pathlib.Path, lock: str) -> None:

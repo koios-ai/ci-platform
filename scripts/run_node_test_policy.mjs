@@ -98,9 +98,34 @@ fs.mkdirSync(output, { recursive: true });
 if (vitest) {
   const base = root + "/node_modules/vitest";
   const entry = base + "/vitest.mjs";
-  const metadata = JSON.parse(fs.readFileSync(base + "/package.json", "utf8"));
-  if (metadata.name !== "vitest" || metadata.version !== "4.1.12" ||
-      fs.realpathSync(entry) !== entry || !fs.statSync(entry).isFile()) {
+  const pnpmVitestPrefix = root + "/node_modules/.pnpm/vitest@4.1.12";
+  const pnpmPeerSuffix = /^(?:_[A-Za-z0-9._@+-]{1,200})?\/node_modules\/vitest$/;
+  let realBase;
+  let realEntry;
+  let realPkg;
+  let metadata;
+  try {
+    realBase = fs.realpathSync(base);
+    const pnpmAllowed =
+      realBase.startsWith(pnpmVitestPrefix) &&
+      !realBase.slice(pnpmVitestPrefix.length).includes("..") &&
+      pnpmPeerSuffix.test(realBase.slice(pnpmVitestPrefix.length));
+    realEntry = fs.realpathSync(entry);
+    realPkg = fs.realpathSync(base + "/package.json");
+    if (
+      (realBase !== base && !pnpmAllowed) ||
+      realEntry !== realBase + "/vitest.mjs" ||
+      realPkg !== realBase + "/package.json" ||
+      !fs.lstatSync(realEntry).isFile() ||
+      !fs.lstatSync(realPkg).isFile()
+    ) {
+      fail("unexpected Vitest installation");
+    }
+    metadata = JSON.parse(fs.readFileSync(realPkg, "utf8"));
+  } catch {
+    fail("unexpected Vitest installation");
+  }
+  if (metadata.name !== "vitest" || metadata.version !== "4.1.12") {
     fail("unexpected Vitest installation");
   }
   // Run discovery once. The independent Python verifier compares the exact result set
@@ -112,7 +137,7 @@ if (vitest) {
   const dir = fs.openSync(folder, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
   const report = path.join(folder, "report.json");
   const result = spawnSync(process.execPath, [
-    entry, "run", "--reporter=json", "--configLoader=bundle", "--maxWorkers=2",
+    realEntry, "run", "--reporter=json", "--configLoader=bundle", "--maxWorkers=2",
     `--outputFile=${report}`, "--dangerouslyIgnoreUnhandledErrors=false",
     ...policy.test_files.map((file) => `--exclude=${file}`),
     "--no-cache", "--no-watch", "--passWithNoTests=false", "--allowOnly=false",

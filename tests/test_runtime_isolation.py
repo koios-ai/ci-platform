@@ -557,6 +557,68 @@ def test_node_lock_rejects_non_registry_versions_and_overrides(
         module._validate_node_lock(target, lock_name)
 
 
+def test_yarn_lock_allows_single_root_workspace_and_rejects_other_workspace_references(tmp_path: Path) -> None:
+    """Allows Yarn 4's single-package @workspace:. root entry while rejecting any external workspace refs."""
+    module = load_module(RUNTIME, "runtime_yarn_root_workspace")
+    target = tmp_path / "yarn_ok"
+    target.mkdir()
+    (target / "package.json").write_text(
+        json.dumps({"name": "@demo/example", "packageManager": "yarn@4.7.0", "dependencies": {"is-number": "7.0.0"}}),
+        encoding="utf-8",
+    )
+    valid_yarn = (
+        "__metadata:\n"
+        "  version: 8\n"
+        "  cacheKey: 10c0\n\n"
+        '"@demo/example@workspace:.":\n'
+        "  version: 0.0.0-use.local\n"
+        '  resolution: "@demo/example@workspace:."\n'
+        "  dependencies:\n"
+        '    is-number: "npm:7.0.0"\n'
+        "  languageName: unknown\n"
+        "  linkType: soft\n\n"
+        '"is-number@npm:7.0.0":\n'
+        "  version: 7.0.0\n"
+        '  resolution: "is-number@npm:7.0.0"\n'
+        "  languageName: node\n"
+        "  linkType: hard\n"
+    )
+    (target / "yarn.lock").write_text(valid_yarn, encoding="utf-8")
+    module._validate_node_lock(target, "yarn.lock")
+
+    # Mismatched, empty, null, or non-string root package name must fail closed; absent name stays allowed.
+    for bad_name in ("other-pkg", "", None, 42):
+        (target / "package.json").write_text(
+            json.dumps({"name": bad_name, "packageManager": "yarn@4.7.0"}),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="root workspace identity"):
+            module._validate_node_lock(target, "yarn.lock")
+    (target / "package.json").write_text(
+        json.dumps({"packageManager": "yarn@4.7.0"}),
+        encoding="utf-8",
+    )
+    module._validate_node_lock(target, "yarn.lock")
+    (target / "package.json").write_text(
+        json.dumps({"name": "@demo/example", "packageManager": "yarn@4.7.0"}),
+        encoding="utf-8",
+    )
+
+    # Multi-workspace packages or workspace:* dependencies must remain rejected.
+    for bad_yarn in (
+        valid_yarn.replace('is-number: "npm:7.0.0"', 'local-dep: "workspace:*"'),
+        valid_yarn
+        + '\n"sub@workspace:packages/sub":\n'
+        + "  version: 0.0.0-use.local\n"
+        + '  resolution: "sub@workspace:packages/sub"\n'
+        + "  linkType: soft\n",
+        valid_yarn + "\n# sneaky workspace: comment\n",
+    ):
+        (target / "yarn.lock").write_text(bad_yarn, encoding="utf-8")
+        with pytest.raises(ValueError, match="non-registry"):
+            module._validate_node_lock(target, "yarn.lock")
+
+
 @pytest.mark.parametrize(
     "mutation",
     [
@@ -2107,9 +2169,32 @@ def test_node_runtime_plan_stages_verified_offline_manager_without_corepack(
     target.mkdir()
     platform.mkdir()
     lock = {"pnpm": "pnpm-lock.yaml", "yarn": "yarn.lock"}[manager]
-    (target / "package.json").write_text(json.dumps({"packageManager": selector}), encoding="utf-8")
+    (target / "package.json").write_text(
+        json.dumps({"name": "@demo/example", "packageManager": selector}),
+        encoding="utf-8",
+    )
     (target / lock).write_text(
-        "lockfileVersion: '9.0'\n" if manager == "pnpm" else "__metadata:\n  version: 8\n",
+        (
+            "lockfileVersion: '9.0'\n"
+            if manager == "pnpm"
+            else (
+                "__metadata:\n"
+                "  version: 8\n"
+                "  cacheKey: 10c0\n\n"
+                '"@demo/example@workspace:.":\n'
+                "  version: 0.0.0-use.local\n"
+                '  resolution: "@demo/example@workspace:."\n'
+                "  dependencies:\n"
+                '    is-number: "npm:7.0.0"\n'
+                "  languageName: unknown\n"
+                "  linkType: soft\n\n"
+                '"is-number@npm:7.0.0":\n'
+                "  version: 7.0.0\n"
+                '  resolution: "is-number@npm:7.0.0"\n'
+                "  languageName: node\n"
+                "  linkType: hard\n"
+            )
+        ),
         encoding="utf-8",
     )
     helper_script = target / "scripts" / "helper.sh"
