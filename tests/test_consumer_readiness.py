@@ -1890,3 +1890,888 @@ def test_git_metadata_python_files_and_symlinks_do_not_affect_ruff_readiness(tmp
     assert fmt_res.status == "pass"
     assert fmt_res.details["expected_count"] == 3
     assert fmt_res.details["reported_count"] == 3
+
+
+def test_bandit_allows_benign_multiline_tester_stderr_and_rejects_unexpected_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = load_module()
+    repo = make_python_repo(tmp_path)
+
+    # Two distinct sibling dicts on the SAME single line (only Dict 2 has a genuine B105 finding):
+    # AST identity/ancestry rejects Dict 1 because Dict 2 is neither Dict 1 nor a descendant of Dict 1!
+    repo.write(
+        "src/app.py",
+        (
+            'PAIR = ({"alpha": "one"}, {"token": "value"})  # nosec B105 # one genuine one sibling dict\n\n\n'
+            "def add(left: int, right: int) -> int:\n"
+            "    return left + right\n"
+        ),
+    )
+    repo.commit("two same-line sibling dicts one genuine finding")
+    same_line_pair_bandit = module._check_bandit(repo.root, base_policy(), ROOT, [])
+    assert same_line_pair_bandit.status == "fail" and "enclosing suppressed finding" in same_line_pair_bandit.summary
+
+    # Two multi-line dicts sharing line 3 (Dict 1 genuine [2..3], Dict 2 stale [3..4]):
+    # every distinct candidate scope on line 3 with strict markers must be backed, so Dict 2 fails closed!
+    repo.write(
+        "src/app.py",
+        (
+            "ITEMS = [\n"
+            '    {"token": "value",  # nosec B105 # genuine suppression\n'
+            '     "key": "ok"}, {"alpha": "one",\n'
+            "                    1: 2},  # nosec B105 # stale marker\n"
+            "]\n\n\n"
+            "def add(left: int, right: int) -> int:\n"
+            "    return left + right\n"
+        ),
+    )
+    repo.commit("two dicts sharing warning line with stale second dict")
+    shared_mid_bandit = module._check_bandit(repo.root, base_policy(), ROOT, [])
+    assert shared_mid_bandit.status == "fail" and "enclosing suppressed finding" in shared_mid_bandit.summary
+
+    # Sibling list strings on BOTH lines (stale dict on line 2, genuine dict on line 3):
+    # exact AST coordinate binding keeps the line-3 finding bound to Dict #2 (not the outer list),
+    # so the stale line-2 marker must fail closed!
+    repo.write(
+        "src/app.py",
+        (
+            "ITEMS = [\n"
+            '    "tag", {"alpha": "one"},  # nosec B105 # stale marker\n'
+            '    "other", {"token": "value"},  # nosec B105 # genuine suppression\n'
+            "]\n\n\n"
+            "def add(left: int, right: int) -> int:\n"
+            "    return left + right\n"
+        ),
+    )
+    repo.commit("list with tag and other strings alongside stale and genuine dicts")
+    both_tags_bandit = module._check_bandit(repo.root, base_policy(), ROOT, [])
+    assert both_tags_bandit.status == "fail" and "enclosing suppressed finding" in both_tags_bandit.summary
+
+    # Leading sibling string inside enclosing list on the same line as a stale-marker dict
+    # (with a genuine suppression only in the next dict) must NOT widen via the list and must fail closed!
+    repo.write(
+        "src/app.py",
+        (
+            "ITEMS = [\n"
+            '    "tag", {"alpha": "one"},  # nosec B105 # stale marker\n'
+            '    {"token": "value"},  # nosec B105 # genuine suppression\n'
+            "]\n\n\n"
+            "def add(left: int, right: int) -> int:\n"
+            "    return left + right\n"
+        ),
+    )
+    repo.commit("list with tag string and stale dict before genuine dict")
+    tag_list_bandit = module._check_bandit(repo.root, base_policy(), ROOT, [])
+    assert tag_list_bandit.status == "fail" and "enclosing suppressed finding" in tag_list_bandit.summary
+
+    # Dict 1 sharing its opening line with the enclosing Assign/List while holding a stale B105 marker
+    # (and Dict 2 on line 2 holding the genuine suppression) must NOT widen via Assign/List and must fail closed!
+    repo.write(
+        "src/app.py",
+        (
+            'ITEMS = [{"alpha": "one"},  # nosec B105 # stale opening-line marker\n'
+            '         {"token": "value"}]  # nosec B105 # genuine suppression\n\n\n'
+            "def add(left: int, right: int) -> int:\n"
+            "    return left + right\n"
+        ),
+    )
+    repo.commit("opening-line shared dict and list with stale nosec")
+    shared_line_bandit = module._check_bandit(repo.root, base_policy(), ROOT, [])
+    assert shared_line_bandit.status == "fail" and "enclosing suppressed finding" in shared_line_bandit.summary
+
+    # Two independent multi-line dicts nested inside a single list: Dict 1 genuinely suppresses B105,
+    # while Dict 2 has a stale strict B105 marker -> must NOT widen to the outer list and must fail closed!
+    repo.write(
+        "src/app.py",
+        (
+            "ITEMS = [\n"
+            "    {\n"
+            '        "alpha_alert": "alpha",\n'
+            '        "secret_alert": "secret-route",  # nosec B105 # synthetic API route name\n'
+            "    },\n"
+            "    {\n"
+            '        "gamma_alert": "gamma",\n'
+            '        "delta_alert": "delta",  # nosec B105 # stale unused route marker\n'
+            "    },\n"
+            "]\n\n\n"
+            "def add(left: int, right: int) -> int:\n"
+            "    return left + right\n"
+        ),
+    )
+    repo.commit("nested multiline dicts in list one stale nosec")
+    nested_stale_bandit = module._check_bandit(repo.root, base_policy(), ROOT, [])
+    assert nested_stale_bandit.status == "fail" and "enclosing suppressed finding" in nested_stale_bandit.summary
+
+    # Two independent multi-line dicts in one file: Dict 1 genuinely suppresses B105,
+    # while Dict 2 has a stale strict B105 marker suppressing no finding -> must fail closed!
+    repo.write(
+        "src/app.py",
+        (
+            "ROUTES = {\n"
+            '    "alpha_alert": "alpha",\n'
+            '    "beta_alert": "beta",\n'
+            '    "secret_alert": "secret-route",  # nosec B105 # synthetic API route name\n'
+            "}\n"
+            "STALE_ROUTES = {\n"
+            '    "gamma_alert": "gamma",\n'
+            '    "delta_alert": "delta",  # nosec B105 # stale unused route marker\n'
+            "}\n\n\n"
+            "def add(left: int, right: int) -> int:\n"
+            "    return left + right\n"
+        ),
+    )
+    repo.commit("two multiline dicts one stale nosec")
+    stale_bandit = module._check_bandit(repo.root, base_policy(), ROOT, [])
+    assert stale_bandit.status == "fail" and "enclosing suppressed finding" in stale_bandit.summary
+
+    # Multi-line dict literal AND single-line sibling dict with real B105 suppressions trigger
+    # Bandit's benign sibling-node [tester] WARNING on stderr while passing cleanly, while
+    # an unrelated single-line strict marker without a suppressed finding (line 7) still fails.
+    repo.write(
+        "src/app.py",
+        (
+            "ROUTES = {\n"
+            '    "alpha_alert": "alpha",\n'
+            '    "beta_alert": "beta",\n'
+            '    "secret_alert": "secret-route",  # nosec B105 # synthetic API route name\n'
+            "}\n"
+            'INLINE = {"alpha": "one", "token": "synthetic-val"}  # nosec B105 # synthetic inline fixture\n'
+            "STALE = 1  # nosec B105 # single line marker\n\n\n"
+            "def add(left: int, right: int) -> int:\n"
+            "    return left + right\n"
+        ),
+    )
+    repo.commit("multiline and inline dict with strict nosec")
+
+    # Confirm real Bandit actually emits the benign [tester] warning on stderr and passes both passes.
+    captured_stderrs: list[str] = []
+    real_run_tool = module._run_tool
+
+    def record_run(command: list[str], **kwargs: Any) -> Any:
+        result = real_run_tool(command, **kwargs)
+        captured_stderrs.append(result.stderr)
+        return result
+
+    monkeypatch.setattr(module, "_run_tool", record_run)
+    bandit_res = module._check_bandit(repo.root, base_policy(), ROOT, [])
+    assert bandit_res.status == "pass", bandit_res
+    assert any("[tester]\tWARNING\tnosec encountered (B105)" in s for s in captured_stderrs)
+
+    monkeypatch.setattr(module, "_run_tool", real_run_tool)
+    full_report = module.evaluate_readiness(repo.root, profile="python")
+    assert full_report["passed"] is True, full_report
+
+    def _bm(loc: int = 1, nosec: int = 0, skipped_tests: int = 0) -> dict[str, int]:
+        return {
+            "loc": loc,
+            "nosec": nosec,
+            "skipped_tests": skipped_tests,
+            "SEVERITY.LOW": 0,
+            "SEVERITY.MEDIUM": 0,
+            "SEVERITY.HIGH": 0,
+            "SEVERITY.UNDEFINED": 0,
+            "CONFIDENCE.LOW": 0,
+            "CONFIDENCE.MEDIUM": 0,
+            "CONFIDENCE.HIGH": 0,
+            "CONFIDENCE.UNDEFINED": 0,
+        }
+
+    expected_all = {"src/app.py", "tests/conftest.py", "tests/test_app.py"}
+    valid_p1 = json.dumps(
+        {
+            "results": [],
+            "errors": [],
+            "metrics": {
+                "_totals": _bm(loc=3, skipped_tests=1),
+                "./src/app.py": _bm(loc=1, skipped_tests=1),
+                "./tests/conftest.py": _bm(),
+                "./tests/test_app.py": _bm(),
+            },
+        }
+    )
+    valid_p2 = json.dumps(
+        {
+            "results": [],
+            "errors": [],
+            "metrics": {
+                "_totals": _bm(loc=1),
+                "./src/app.py": _bm(loc=1),
+            },
+        }
+    )
+
+    # Non-allowlisted stderr forms must fail closed on pass 1 even with exit 0 and valid JSON.
+    bad_stderrs_p1 = (
+        "[manager]\tWARNING\tTest in comment: extra is not a test name or id, ignoring\n",
+        "[tester]\tWARNING\tnosec encountered (B105), but no failed test on file ./src/app.py:2\nextra noise\n",
+        "[tester]\tWARNING\tnosec encountered (B105), but no failed test on file ./src/app.py:2\n\n",
+        "[tester]\tWARNING\tnosec encountered (B105), but no failed test on file ./src/app.py:2\rnoise\n",
+        "[tester]\tWARNING\tnosec encountered (B105), but no failed test on file ./src/app.py:0\n",
+        f"[tester]\tWARNING\tnosec encountered (B105), but no failed test on file ./src/app.py:{'9' * 4500}\n",
+        "[tester]\tWARNING\tnosec encountered (B101), but no failed test on file ./src/app.py:2\n",
+        "[tester]\tWARNING\tnosec encountered (B105), but no failed test on file ../outside.py:2\n",
+        "[tester]\tWARNING\tnosec encountered (B105), but no failed test on file ./src/unscanned.py:2\n",
+    )
+    for bad_stderr in bad_stderrs_p1:
+        monkeypatch.setattr(
+            module,
+            "_run_tool",
+            lambda *_a, out=valid_p1, err=bad_stderr, **_kw: module._ToolRun(0, out, err, None),
+        )
+        ok_p1, _f_p1, err_p1 = module._run_bandit_pass(repo.root, ROOT, ("-x", "./.git/", "-s", "B101"), expected_all)
+        assert ok_p1 is False and err_p1 is not None
+
+    # Pass 2 (-t B101) rejects B105 warnings and rejects warnings referencing excluded test files.
+    for bad_stderr_p2 in (
+        "[tester]\tWARNING\tnosec encountered (B105), but no failed test on file ./src/app.py:2\n",
+        "[tester]\tWARNING\tnosec encountered (B101), but no failed test on file ./tests/test_app.py:2\n",
+    ):
+        monkeypatch.setattr(
+            module,
+            "_run_tool",
+            lambda *_a, out=valid_p2, err=bad_stderr_p2, **_kw: module._ToolRun(0, out, err, None),
+        )
+        ok_p2, _f_p2, err_p2 = module._run_bandit_pass(
+            repo.root, ROOT, ("-x", "./.git/,./tests/", "-t", "B101"), {"src/app.py"}
+        )
+        assert ok_p2 is False and err_p2 is not None
+
+    # Benign [tester] stderr must reject unrelated rule IDs, single-line strict markers, or unrelated statements.
+    probe_json = json.dumps(
+        {
+            "results": [
+                {
+                    "filename": "./src/app.py",
+                    "line_number": 4,
+                    "col_offset": 20,
+                    "end_col_offset": 34,
+                    "line_range": [1, 2, 3, 4, 5],
+                    "test_id": "B105",
+                    "issue_severity": "LOW",
+                    "issue_confidence": "MEDIUM",
+                }
+            ],
+            "errors": [],
+            "metrics": {
+                "_totals": {**_bm(loc=1), "SEVERITY.LOW": 1, "CONFIDENCE.MEDIUM": 1},
+                "./src/app.py": {**_bm(loc=1), "SEVERITY.LOW": 1, "CONFIDENCE.MEDIUM": 1},
+            },
+        }
+    )
+    benign_valid_err = "[tester]\tWARNING\tnosec encountered (B105), but no failed test on file ./src/app.py:2\n"
+    monkeypatch.setattr(
+        module,
+        "_run_tool",
+        lambda cmd, *_a, out=valid_p1, err=benign_valid_err, pout=probe_json, **_kw: (
+            module._ToolRun(1, pout, "", None) if "--ignore-nosec" in cmd else module._ToolRun(0, out, err, None)
+        ),
+    )
+    ok_bound, _f_bound, err_bound = module._run_bandit_pass(
+        repo.root, ROOT, ("-x", "./.git/", "-s", "B101"), expected_all
+    )
+    assert ok_bound is True and err_bound is None
+
+    # Warning multiplicity: line 2 ("alpha_alert": "alpha") has 2 eligible sibling string nodes.
+    # 2 identical warnings pass, while 3 identical warnings exceed distinct eligible nodes and fail closed.
+    monkeypatch.setattr(
+        module,
+        "_run_tool",
+        lambda cmd, *_a, out=valid_p1, err=benign_valid_err * 2, pout=probe_json, **_kw: (
+            module._ToolRun(1, pout, "", None) if "--ignore-nosec" in cmd else module._ToolRun(0, out, err, None)
+        ),
+    )
+    ok_dup2, _f_dup2, err_dup2 = module._run_bandit_pass(repo.root, ROOT, ("-x", "./.git/", "-s", "B101"), expected_all)
+    assert ok_dup2 is True and err_dup2 is None
+
+    monkeypatch.setattr(
+        module,
+        "_run_tool",
+        lambda cmd, *_a, out=valid_p1, err=benign_valid_err * 3, pout=probe_json, **_kw: (
+            module._ToolRun(1, pout, "", None) if "--ignore-nosec" in cmd else module._ToolRun(0, out, err, None)
+        ),
+    )
+    ok_dup3, _f_dup3, err_dup3 = module._run_bandit_pass(repo.root, ROOT, ("-x", "./.git/", "-s", "B101"), expected_all)
+    assert ok_dup3 is False and err_dup3 is not None and "enclosing suppressed finding" in err_dup3
+
+    # Malformed probe line_range with a huge gap must fail closed without OverflowError or memory exhaustion.
+    huge_range_probe_json = json.dumps(
+        {
+            "results": [
+                {
+                    "filename": "./src/app.py",
+                    "line_number": 4,
+                    "col_offset": 20,
+                    "end_col_offset": 34,
+                    "line_range": [1, 10**18],
+                    "test_id": "B105",
+                    "issue_severity": "LOW",
+                    "issue_confidence": "MEDIUM",
+                }
+            ],
+            "errors": [],
+            "metrics": {
+                "_totals": {**_bm(loc=1), "SEVERITY.LOW": 1, "CONFIDENCE.MEDIUM": 1},
+                "./src/app.py": {**_bm(loc=1), "SEVERITY.LOW": 1, "CONFIDENCE.MEDIUM": 1},
+            },
+        }
+    )
+    monkeypatch.setattr(
+        module,
+        "_run_tool",
+        lambda cmd, *_a, out=valid_p1, err=benign_valid_err, pout=huge_range_probe_json, **_kw: (
+            module._ToolRun(1, pout, "", None) if "--ignore-nosec" in cmd else module._ToolRun(0, out, err, None)
+        ),
+    )
+    ok_huge, _f_huge, err_huge = module._run_bandit_pass(repo.root, ROOT, ("-x", "./.git/", "-s", "B101"), expected_all)
+    assert ok_huge is False and err_huge is not None and "enclosing suppressed finding" in err_huge
+
+    # Probe with one valid suppressed B105 finding plus one correctly positioned B105 finding in an
+    # unrelated, unmarked scope (with consistent aggregate metrics) must fail closed.
+    unmarked_repo = make_python_repo(tmp_path / "unmarked_probe_finding")
+    unmarked_repo.write(
+        "src/app.py",
+        (
+            "ROUTES = {\n"
+            '    "alpha_alert": "alpha",\n'
+            '    "secret_alert": "secret-route",  # nosec B105 # synthetic API route name\n'
+            "}\n"
+            'UNMARKED = "plain-value"\n\n\n'
+            "def add(left: int, right: int) -> int:\n"
+            "    return left + right\n"
+        ),
+    )
+    unmarked_repo.commit("one marked and one unmarked string scope")
+    unmarked_p1 = json.dumps(
+        {
+            "results": [],
+            "errors": [],
+            "metrics": {
+                "_totals": _bm(loc=3, skipped_tests=2),
+                "./src/app.py": _bm(loc=1, skipped_tests=2),
+                "./tests/conftest.py": _bm(),
+                "./tests/test_app.py": _bm(),
+            },
+        }
+    )
+    unmarked_probe = json.dumps(
+        {
+            "results": [
+                {
+                    "filename": "./src/app.py",
+                    "line_number": 3,
+                    "col_offset": 20,
+                    "end_col_offset": 34,
+                    "line_range": [1, 2, 3, 4],
+                    "test_id": "B105",
+                    "issue_severity": "LOW",
+                    "issue_confidence": "MEDIUM",
+                },
+                {
+                    "filename": "./src/app.py",
+                    "line_number": 5,
+                    "col_offset": 11,
+                    "end_col_offset": 24,
+                    "line_range": [5],
+                    "test_id": "B105",
+                    "issue_severity": "LOW",
+                    "issue_confidence": "MEDIUM",
+                },
+            ],
+            "errors": [],
+            "metrics": {
+                "_totals": {**_bm(loc=1), "SEVERITY.LOW": 2, "CONFIDENCE.MEDIUM": 2},
+                "./src/app.py": {**_bm(loc=1), "SEVERITY.LOW": 2, "CONFIDENCE.MEDIUM": 2},
+            },
+        }
+    )
+    monkeypatch.setattr(
+        module,
+        "_run_tool",
+        lambda cmd, *_a, out=unmarked_p1, err=benign_valid_err, pout=unmarked_probe, **_kw: (
+            module._ToolRun(1, pout, "", None) if "--ignore-nosec" in cmd else module._ToolRun(0, out, err, None)
+        ),
+    )
+    ok_unmk, _f_unmk, err_unmk = module._run_bandit_pass(
+        unmarked_repo.root, ROOT, ("-x", "./.git/", "-s", "B101"), expected_all
+    )
+    assert ok_unmk is False and err_unmk is not None and "enclosing suppressed finding" in err_unmk
+
+    valid_p1_two_skips = json.dumps(
+        {
+            "results": [],
+            "errors": [],
+            "metrics": {
+                "_totals": _bm(loc=3, skipped_tests=2),
+                "./src/app.py": _bm(loc=1, skipped_tests=2),
+                "./tests/conftest.py": _bm(),
+                "./tests/test_app.py": _bm(),
+            },
+        }
+    )
+
+    # Cross-rule probe reuse of the exact same AST node (B105 + B104 on same string, with BOTH rules
+    # strictly marked) must fail closed via global consumed_nodes uniqueness.
+    cross_rule_repo = make_python_repo(tmp_path / "cross_rule_reuse")
+    cross_rule_repo.write(
+        "src/app.py",
+        (
+            "ROUTES = {\n"
+            '    "alpha_alert": "alpha",\n'
+            '    "secret_alert": "secret-route",  # nosec B104, B105 # synthetic dual marker\n'
+            "}\n\n\n"
+            "def add(left: int, right: int) -> int:\n"
+            "    return left + right\n"
+        ),
+    )
+    cross_rule_repo.commit("dual marked dict for cross-rule reuse test")
+    cross_rule_probe_json = json.dumps(
+        {
+            "results": [
+                {
+                    "filename": "./src/app.py",
+                    "line_number": 3,
+                    "col_offset": 20,
+                    "end_col_offset": 34,
+                    "line_range": [1, 2, 3, 4],
+                    "test_id": "B105",
+                    "issue_severity": "LOW",
+                    "issue_confidence": "MEDIUM",
+                },
+                {
+                    "filename": "./src/app.py",
+                    "line_number": 3,
+                    "col_offset": 20,
+                    "end_col_offset": 34,
+                    "line_range": [1, 2, 3, 4],
+                    "test_id": "B104",
+                    "issue_severity": "LOW",
+                    "issue_confidence": "MEDIUM",
+                },
+            ],
+            "errors": [],
+            "metrics": {
+                "_totals": {**_bm(loc=1), "SEVERITY.LOW": 2, "CONFIDENCE.MEDIUM": 2},
+                "./src/app.py": {**_bm(loc=1), "SEVERITY.LOW": 2, "CONFIDENCE.MEDIUM": 2},
+            },
+        }
+    )
+    monkeypatch.setattr(
+        module,
+        "_run_tool",
+        lambda cmd, *_a, out=valid_p1_two_skips, err=benign_valid_err, pout=cross_rule_probe_json, **_kw: (
+            module._ToolRun(1, pout, "", None) if "--ignore-nosec" in cmd else module._ToolRun(0, out, err, None)
+        ),
+    )
+    ok_xrule, _f_xrule, err_xrule = module._run_bandit_pass(
+        cross_rule_repo.root, ROOT, ("-x", "./.git/", "-s", "B101"), expected_all
+    )
+    assert ok_xrule is False and err_xrule is not None and "enclosing suppressed finding" in err_xrule
+
+    # Cross-rule warning candidate exclusion: distinct, correctly marked B104 and B105 findings where
+    # the only candidate string node on line 2 is already bound to B104 must NOT satisfy a B105 warning.
+    cross_warn_repo = make_python_repo(tmp_path / "cross_rule_warn_exclusion")
+    cross_warn_repo.write(
+        "src/app.py",
+        (
+            "ROUTES = {\n"
+            '    0: "0.0.0.0",  # nosec B104 # synthetic bind literal\n'
+            '    "secret_alert": "secret-route",  # nosec B105 # synthetic API route name\n'
+            "}\n\n\n"
+            "def add(left: int, right: int) -> int:\n"
+            "    return left + right\n"
+        ),
+    )
+    cross_warn_repo.commit("distinct marked B104 and B105 findings in one dict")
+    cross_warn_probe_json = json.dumps(
+        {
+            "results": [
+                {
+                    "filename": "./src/app.py",
+                    "line_number": 2,
+                    "col_offset": 7,
+                    "end_col_offset": 16,
+                    "line_range": [1, 2, 3, 4],
+                    "test_id": "B104",
+                    "issue_severity": "MEDIUM",
+                    "issue_confidence": "MEDIUM",
+                },
+                {
+                    "filename": "./src/app.py",
+                    "line_number": 3,
+                    "col_offset": 20,
+                    "end_col_offset": 34,
+                    "line_range": [1, 2, 3, 4],
+                    "test_id": "B105",
+                    "issue_severity": "LOW",
+                    "issue_confidence": "MEDIUM",
+                },
+            ],
+            "errors": [],
+            "metrics": {
+                "_totals": {**_bm(loc=1), "SEVERITY.LOW": 1, "SEVERITY.MEDIUM": 1, "CONFIDENCE.MEDIUM": 2},
+                "./src/app.py": {**_bm(loc=1), "SEVERITY.LOW": 1, "SEVERITY.MEDIUM": 1, "CONFIDENCE.MEDIUM": 2},
+            },
+        }
+    )
+    monkeypatch.setattr(
+        module,
+        "_run_tool",
+        lambda cmd, *_a, out=valid_p1_two_skips, err=benign_valid_err, pout=cross_warn_probe_json, **_kw: (
+            module._ToolRun(1, pout, "", None) if "--ignore-nosec" in cmd else module._ToolRun(0, out, err, None)
+        ),
+    )
+    ok_xwarn, _f_xwarn, err_xwarn = module._run_bandit_pass(
+        cross_warn_repo.root, ROOT, ("-x", "./.git/", "-s", "B101"), expected_all
+    )
+    assert ok_xwarn is False and err_xwarn is not None and "enclosing suppressed finding" in err_xwarn
+
+    # Single assert with B101 finding and synthetic B101 warning (no distinct non-finding sibling) must fail closed.
+    assert_repo = make_python_repo(tmp_path / "single_assert_b101")
+    assert_repo.write(
+        "src/app.py",
+        (
+            "def add(left: int, right: int) -> int:\n"
+            "    assert left >= 0  # nosec B101 # explicit guard\n"
+            "    return left + right\n"
+        ),
+    )
+    assert_repo.commit("single assert with b101")
+    single_b101_out = json.dumps(
+        {
+            "results": [],
+            "errors": [],
+            "metrics": {
+                "_totals": _bm(loc=3, skipped_tests=1),
+                "./src/app.py": _bm(loc=3, skipped_tests=1),
+            },
+        }
+    )
+    single_b101_probe = json.dumps(
+        {
+            "results": [
+                {
+                    "filename": "./src/app.py",
+                    "line_number": 2,
+                    "col_offset": 4,
+                    "end_col_offset": 20,
+                    "line_range": [2],
+                    "test_id": "B101",
+                    "issue_severity": "LOW",
+                    "issue_confidence": "HIGH",
+                }
+            ],
+            "errors": [],
+            "metrics": {
+                "_totals": {**_bm(loc=3), "SEVERITY.LOW": 1, "CONFIDENCE.HIGH": 1},
+                "./src/app.py": {**_bm(loc=3), "SEVERITY.LOW": 1, "CONFIDENCE.HIGH": 1},
+            },
+        }
+    )
+    single_b101_err = "[tester]\tWARNING\tnosec encountered (B101), but no failed test on file ./src/app.py:2\n"
+    monkeypatch.setattr(
+        module,
+        "_run_tool",
+        lambda cmd, *_a, out=single_b101_out, err=single_b101_err, pout=single_b101_probe, **_kw: (
+            module._ToolRun(1, pout, "", None) if "--ignore-nosec" in cmd else module._ToolRun(0, out, err, None)
+        ),
+    )
+    ok_b101_self, _f_b101_self, err_b101_self = module._run_bandit_pass(
+        assert_repo.root, ROOT, ("-x", "./.git/,./tests/", "-t", "B101"), {"src/app.py"}
+    )
+    assert ok_b101_self is False and err_b101_self is not None and "enclosing suppressed finding" in err_b101_self
+
+    # Duplicate probe results reusing the exact same AST node (with consistent metrics) must fail closed.
+    duplicate_coord_probe_json = json.dumps(
+        {
+            "results": [
+                {
+                    "filename": "./src/app.py",
+                    "line_number": 4,
+                    "col_offset": 20,
+                    "end_col_offset": 34,
+                    "line_range": [1, 2, 3, 4, 5],
+                    "test_id": "B105",
+                    "issue_severity": "LOW",
+                    "issue_confidence": "MEDIUM",
+                },
+                {
+                    "filename": "./src/app.py",
+                    "line_number": 4,
+                    "col_offset": 20,
+                    "end_col_offset": 34,
+                    "line_range": [1, 2, 3, 4, 5],
+                    "test_id": "B105",
+                    "issue_severity": "LOW",
+                    "issue_confidence": "MEDIUM",
+                },
+            ],
+            "errors": [],
+            "metrics": {
+                "_totals": {**_bm(loc=1), "SEVERITY.LOW": 2, "CONFIDENCE.MEDIUM": 2},
+                "./src/app.py": {**_bm(loc=1), "SEVERITY.LOW": 2, "CONFIDENCE.MEDIUM": 2},
+            },
+        }
+    )
+    monkeypatch.setattr(
+        module,
+        "_run_tool",
+        lambda cmd, *_a, out=valid_p1_two_skips, err=benign_valid_err, pout=duplicate_coord_probe_json, **_kw: (
+            module._ToolRun(1, pout, "", None) if "--ignore-nosec" in cmd else module._ToolRun(0, out, err, None)
+        ),
+    )
+    ok_dup_coord, _f_dup_coord, err_dup_coord = module._run_bandit_pass(
+        repo.root, ROOT, ("-x", "./.git/", "-s", "B101"), expected_all
+    )
+    assert ok_dup_coord is False and err_dup_coord is not None and "enclosing suppressed finding" in err_dup_coord
+
+    # Same-ID probe with one valid B105 finding (line 4) and one unresolved B105 finding (line 11) must fail closed.
+    unresolved_same_id_probe_json = json.dumps(
+        {
+            "results": [
+                {
+                    "filename": "./src/app.py",
+                    "line_number": 4,
+                    "col_offset": 20,
+                    "end_col_offset": 34,
+                    "line_range": [1, 2, 3, 4, 5],
+                    "test_id": "B105",
+                    "issue_severity": "LOW",
+                    "issue_confidence": "MEDIUM",
+                },
+                {
+                    "filename": "./src/app.py",
+                    "line_number": 11,
+                    "col_offset": 4,
+                    "end_col_offset": 23,
+                    "line_range": [11],
+                    "test_id": "B105",
+                    "issue_severity": "LOW",
+                    "issue_confidence": "MEDIUM",
+                },
+            ],
+            "errors": [],
+            "metrics": {
+                "_totals": {**_bm(loc=1), "SEVERITY.LOW": 2, "CONFIDENCE.MEDIUM": 2},
+                "./src/app.py": {**_bm(loc=1), "SEVERITY.LOW": 2, "CONFIDENCE.MEDIUM": 2},
+            },
+        }
+    )
+    benign_valid_err = "[tester]\tWARNING\tnosec encountered (B105), but no failed test on file ./src/app.py:2\n"
+    monkeypatch.setattr(
+        module,
+        "_run_tool",
+        lambda cmd, *_a, out=valid_p1_two_skips, err=benign_valid_err, pout=unresolved_same_id_probe_json, **_kw: (
+            module._ToolRun(1, pout, "", None) if "--ignore-nosec" in cmd else module._ToolRun(0, out, err, None)
+        ),
+    )
+    ok_unres, _f_unres, err_unres = module._run_bandit_pass(
+        repo.root, ROOT, ("-x", "./.git/", "-s", "B101"), expected_all
+    )
+    assert ok_unres is False and err_unres is not None and "enclosing suppressed finding" in err_unres
+
+    # Mixed-ID probe containing B101 during -s B101 (even with consistent metrics) must fail closed.
+    mixed_probe_json = json.dumps(
+        {
+            "results": [
+                {
+                    "filename": "./src/app.py",
+                    "line_number": 4,
+                    "col_offset": 20,
+                    "end_col_offset": 34,
+                    "line_range": [1, 2, 3, 4, 5],
+                    "test_id": "B105",
+                    "issue_severity": "LOW",
+                    "issue_confidence": "MEDIUM",
+                },
+                {
+                    "filename": "./src/app.py",
+                    "line_number": 11,
+                    "col_offset": 4,
+                    "end_col_offset": 23,
+                    "line_range": [11],
+                    "test_id": "B101",
+                    "issue_severity": "LOW",
+                    "issue_confidence": "HIGH",
+                },
+            ],
+            "errors": [],
+            "metrics": {
+                "_totals": {**_bm(loc=1), "SEVERITY.LOW": 2, "CONFIDENCE.MEDIUM": 1, "CONFIDENCE.HIGH": 1},
+                "./src/app.py": {**_bm(loc=1), "SEVERITY.LOW": 2, "CONFIDENCE.MEDIUM": 1, "CONFIDENCE.HIGH": 1},
+            },
+        }
+    )
+    monkeypatch.setattr(
+        module,
+        "_run_tool",
+        lambda cmd, *_a, out=valid_p1_two_skips, err=benign_valid_err, pout=mixed_probe_json, **_kw: (
+            module._ToolRun(1, pout, "", None) if "--ignore-nosec" in cmd else module._ToolRun(0, out, err, None)
+        ),
+    )
+    ok_mixed, _f_mixed, err_mixed = module._run_bandit_pass(
+        repo.root, ROOT, ("-x", "./.git/", "-s", "B101"), expected_all
+    )
+    assert ok_mixed is False and err_mixed is not None and "enclosing suppressed finding" in err_mixed
+
+    # Unterminated allowlisted warning (no trailing LF/CRLF) must fail closed even with a valid probe response.
+    unterminated_err = "[tester]\tWARNING\tnosec encountered (B105), but no failed test on file ./src/app.py:2"
+    monkeypatch.setattr(
+        module,
+        "_run_tool",
+        lambda cmd, *_a, out=valid_p1, err=unterminated_err, pout=probe_json, **_kw: (
+            module._ToolRun(1, pout, "", None) if "--ignore-nosec" in cmd else module._ToolRun(0, out, err, None)
+        ),
+    )
+    ok_unterm, _f_unterm, err_unterm = module._run_bandit_pass(
+        repo.root, ROOT, ("-x", "./.git/", "-s", "B101"), expected_all
+    )
+    assert ok_unterm is False and err_unterm is not None and "unexpected stderr" in err_unterm
+
+    for unmatched_stderr in (
+        (
+            "[tester]\tWARNING\tnosec encountered (B105), but no failed test on file ./src/app.py:2\n"
+            "[tester]\tWARNING\tnosec encountered (B106), but no failed test on file ./src/app.py:2\n"
+        ),
+        "[tester]\tWARNING\tnosec encountered (B105), but no failed test on file ./src/app.py:7\n",
+        "[tester]\tWARNING\tnosec encountered (B105), but no failed test on file ./src/app.py:11\n",
+    ):
+        monkeypatch.setattr(
+            module,
+            "_run_tool",
+            lambda cmd, *_a, out=valid_p1, err=unmatched_stderr, pout=probe_json, **_kw: (
+                module._ToolRun(1, pout, "", None) if "--ignore-nosec" in cmd else module._ToolRun(0, out, err, None)
+            ),
+        )
+        ok_unm, _f_unm, err_unm = module._run_bandit_pass(
+            repo.root, ROOT, ("-x", "./.git/", "-s", "B101"), expected_all
+        )
+        assert ok_unm is False and err_unm is not None and "enclosing suppressed finding" in err_unm
+
+    # Benign [tester] stderr still fails closed when the referenced file has skipped_tests == 0.
+    zero_skipped_p1 = json.dumps(
+        {
+            "results": [],
+            "errors": [],
+            "metrics": {
+                "_totals": _bm(loc=3, skipped_tests=0),
+                "./src/app.py": _bm(loc=1, skipped_tests=0),
+                "./tests/conftest.py": _bm(),
+                "./tests/test_app.py": _bm(),
+            },
+        }
+    )
+    benign_err = "[tester]\tWARNING\tnosec encountered (B105), but no failed test on file ./src/app.py:2\n"
+    monkeypatch.setattr(
+        module,
+        "_run_tool",
+        lambda *_a, out=zero_skipped_p1, err=benign_err, **_kw: module._ToolRun(0, out, err, None),
+    )
+    ok_zero_skip, _f_zs, err_zs = module._run_bandit_pass(
+        repo.root, ROOT, ("-x", "./.git/", "-s", "B101"), expected_all
+    )
+    assert ok_zero_skip is False and err_zs is not None and "without suppressed findings" in err_zs
+
+    # Benign [tester] stderr still fails closed on nonzero exit or bare nosec > 0.
+    monkeypatch.setattr(
+        module,
+        "_run_tool",
+        lambda *_a, out=valid_p1, err=benign_err, **_kw: module._ToolRun(1, out, err, None),
+    )
+    ok_rc1, _f_rc1, err_rc1 = module._run_bandit_pass(repo.root, ROOT, ("-x", "./.git/", "-s", "B101"), expected_all)
+    assert ok_rc1 is False and err_rc1 is not None and "nonzero" in err_rc1
+
+    bare_nosec_p1 = json.dumps(
+        {
+            "results": [],
+            "errors": [],
+            "metrics": {
+                "_totals": _bm(loc=3, nosec=1),
+                "./src/app.py": _bm(loc=1, nosec=1),
+                "./tests/conftest.py": _bm(),
+                "./tests/test_app.py": _bm(),
+            },
+        }
+    )
+    monkeypatch.setattr(
+        module,
+        "_run_tool",
+        lambda *_a, out=bare_nosec_p1, err=benign_err, **_kw: module._ToolRun(0, out, err, None),
+    )
+    ok_bare, _f_bare, err_bare = module._run_bandit_pass(repo.root, ROOT, ("-x", "./.git/", "-s", "B101"), expected_all)
+    assert ok_bare is False and err_bare is not None and "bare nosec" in err_bare
+
+
+def test_profile_manifests_and_protected_base_emit_redacted_category_hints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = load_module()
+    _stub_heavy_python_tools(module, monkeypatch)
+
+    # 1. Node unsupported packageManager returns a fixed safe category hint without echoing raw text.
+    node_repo = CandidateRepo(tmp_path / "node_hint")
+    canary_mgr = "pnpm@99.0.0-secret-canary"
+    node_repo.write("package.json", json.dumps({"name": "demo", "packageManager": canary_mgr}) + "\n")
+    node_repo.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n")
+    node_repo.write(".github/ci-platform-test-policy.json", json.dumps(base_policy(test_roots=[], coverage_sources=[])))
+    node_repo.commit("node repo")
+    node_res = module.evaluate_readiness(node_repo.root, profile="node")
+    assert node_res["passed"] is False
+    node_pm = _check_map(node_res)["profile_manifests"]
+    assert node_pm["status"] == "fail"
+    assert node_pm["findings"] == [
+        "package.json packageManager does not match a supported exact pinned manager version"
+    ]
+    assert canary_mgr not in json.dumps(node_res)
+
+    # 2. First-time adoption --base-sha without policy file on base emits a fixed safe category hint.
+    adopt_repo = CandidateRepo(tmp_path / "adopt_hint")
+    adopt_repo.write("config.json", '{"ok": true}\n')
+    adopt_repo.commit("base without policy")
+    first_base = adopt_repo.git("rev-parse", "HEAD")
+    adopt_repo.write(
+        ".github/ci-platform-test-policy.json",
+        json.dumps(base_policy(test_roots=[], coverage_sources=[]), indent=2) + "\n",
+    )
+    adopt_repo.commit("add baseline policy")
+    first_res = module.evaluate_readiness(adopt_repo.root, profile="baseline", base_sha=first_base)
+    assert first_res["passed"] is False
+    pbc_first = _check_map(first_res)["protected_base_consistency"]
+    assert pbc_first["status"] == "fail"
+    assert pbc_first["findings"] == [
+        "protected base commit has no .github/ci-platform-test-policy.json "
+        "(expected on first-time adoption before policy lands on main)"
+    ]
+
+    # 3. Dirty checkout against steady-state --base-sha emits checkout-mismatch hint.
+    steady_base = adopt_repo.git("rev-parse", "HEAD")
+    adopt_repo.write("config.json", '{"ok": false}\n')
+    dirty_res = module.evaluate_readiness(adopt_repo.root, profile="baseline", base_sha=steady_base)
+    pbc_dirty = _check_map(dirty_res)["protected_base_consistency"]
+    assert pbc_dirty["status"] == "fail"
+    assert pbc_dirty["findings"] == ["working tree checkout differs from committed HEAD"]
+    adopt_repo.git("checkout", "--", "config.json")
+
+    # 4. Policy regression with synthetic accepted_limits nonce emits fixed hint without leaking nonce.
+    py_repo = make_python_repo(tmp_path / "py_hint")
+    synth_nonce = "a1b2c3d4" * 8
+    pol_with_nonce = base_policy(
+        accepted_limits=[{"id": "in-process-test-completion", "authorization": synth_nonce}],
+    )
+    py_repo.write(".github/ci-platform-test-policy.json", json.dumps(pol_with_nonce, indent=2) + "\n")
+    py_repo.commit("base with accepted_limits")
+    py_base = py_repo.git("rev-parse", "HEAD")
+    weakened = base_policy(
+        marker_exclusions=["slow"],
+        registered_markers=["slow"],
+        accepted_limits=[{"id": "in-process-test-completion", "authorization": synth_nonce}],
+    )
+    py_repo.write(".github/ci-platform-test-policy.json", json.dumps(weakened, indent=2) + "\n")
+    py_repo.commit("weaken policy with nonce")
+    reg_res = module.evaluate_readiness(py_repo.root, profile="python", base_sha=py_base)
+    assert reg_res["passed"] is False
+    pbc_reg = _check_map(reg_res)["protected_base_consistency"]
+    assert pbc_reg["status"] == "fail"
+    assert pbc_reg["findings"] == ["test policy regressed against protected base"]
+    assert synth_nonce not in json.dumps(reg_res)
+    assert synth_nonce[:12] not in json.dumps(reg_res)

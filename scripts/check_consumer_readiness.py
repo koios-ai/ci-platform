@@ -13,6 +13,7 @@ ruleset creation, activation, or merge.
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import dataclasses
 import importlib.metadata
@@ -61,6 +62,9 @@ RUFF_FORMAT_OK_LINE = re.compile(r"^([1-9][0-9]*) files? (?:already formatted|le
 RUFF_FORMAT_EXTENSIONS = frozenset({".py", ".pyi", ".pyw", ".ipynb"})
 MYPY_CODE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 BANDIT_TEST_ID = re.compile(r"^B[0-9]{3}$")
+BANDIT_BENIGN_NOSEC_WARNING = re.compile(
+    r"^\[tester\]\tWARNING\tnosec encountered \((B[0-9]{3})\), but no failed test on file (.+):([1-9][0-9]{0,8})$"
+)
 BANDIT_SEVERITIES = frozenset({"LOW", "MEDIUM", "HIGH", "UNDEFINED"})
 BANDIT_METRIC_KEYS = (
     "loc",
@@ -1260,6 +1264,30 @@ def _check_quality_debt(
     )
 
 
+def _redact_node_manifest_error(stage: str, error: Exception) -> str:
+    """Map Node manifest validation errors to fixed safe hints without echoing raw manifest text."""
+    if stage == "node_configuration":
+        message = str(error)
+        if "packageManager" in message:
+            return "package.json packageManager does not match a supported exact pinned manager version"
+        if "exactly one supported lockfile" in message:
+            return "repository must contain exactly one supported Node lockfile"
+        if "package.json is unavailable or malformed" in message:
+            return "package.json is missing, unreadable, or malformed JSON"
+        if "npm root workspaces" in message:
+            return "npm root workspaces are unsupported"
+        if "only registry packages" in message or "non-registry" in message:
+            return "package.json contains unsupported non-registry dependency or override specs"
+        return "package.json or Node lockfile selection failed contract validation"
+    if stage == "node_lockfile":
+        return "Node lockfile failed integrity, schema, or script-safety validation"
+    if stage == "node_policy":
+        return ".github/ci-platform-node-test-policy.json failed schema or path validation"
+    if stage == "vitest_pin":
+        return "Vitest pin or lockfile integrity verification failed"
+    return "Node manifest, lockfile, or test policy failed validation"
+
+
 def _check_profile_manifests(
     target: pathlib.Path,
     profile: str,
@@ -1285,7 +1313,12 @@ def _check_profile_manifests(
             root_text = manifests[pathlib.PurePosixPath("requirements.txt")]
             mode = "wheel-lock" if runtime_mod._has_wheel_hashes(root_text) else "exact-pins"
         except (OSError, ValueError):
-            return CheckResult("profile_manifests", "fail", "Python requirements manifest failed contract validation")
+            return CheckResult(
+                "profile_manifests",
+                "fail",
+                "Python requirements manifest failed contract validation",
+                findings=("requirements.txt or included Python requirements failed pin, hash, or path rules",),
+            )
         return CheckResult(
             "profile_manifests",
             "pass",
@@ -1296,6 +1329,7 @@ def _check_profile_manifests(
     if profile == "node":
         verifier_mod = _load_platform_module("verify_runtime_evidence", platform_root)
         node_policy_rel: str = verifier_mod.NODE_POLICY_PATH
+        stage = "node_configuration"
         try:
             manager, lock = runtime_mod._node_configuration(target)
             if "package.json" not in tracked_set or lock not in tracked_set:
@@ -1309,9 +1343,11 @@ def _check_profile_manifests(
                     f"{manager} isolated runtime is blocked until Corepack artifacts are digest-bound",
                     details={"lockfile": lock, "manager": manager},
                 )
+            stage = "node_lockfile"
             runtime_mod._validate_node_lock(target, lock)
             if node_policy_rel not in tracked_set:
                 return CheckResult("profile_manifests", "fail", f"{node_policy_rel} is not Git-tracked")
+            stage = "node_policy"
             node_policy_raw = _read_bounded_regular_file(target, node_policy_rel, MAX_POLICY_BYTES)
             node_policy_obj = _strict_json_loads(node_policy_raw.decode("utf-8"))
             if not isinstance(node_policy_obj, Mapping):
@@ -1330,9 +1366,15 @@ def _check_profile_manifests(
                     findings=_bounded(missing_tests),
                 )
             if node_policy.get("adapter") == "vitest":
+                stage = "vitest_pin"
                 runtime_mod._check_vitest_pin(target)
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
-            return CheckResult("profile_manifests", "fail", "Node manifest, lockfile, or test policy failed validation")
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as error:
+            return CheckResult(
+                "profile_manifests",
+                "fail",
+                "Node manifest, lockfile, or test policy failed validation",
+                findings=(_redact_node_manifest_error(stage, error),),
+            )
         return CheckResult(
             "profile_manifests",
             "pass",
@@ -1404,7 +1446,12 @@ def _check_profile_manifests(
     try:
         runner_mod._validate_structured_files(target)
     except (OSError, ValueError, RecursionError):
-        return CheckResult("profile_manifests", "fail", "baseline structured JSON/TOML/YAML validation failed")
+        return CheckResult(
+            "profile_manifests",
+            "fail",
+            "baseline structured JSON/TOML/YAML validation failed",
+            findings=("one or more tracked JSON/TOML/YAML files failed syntax or duplicate-key validation",),
+        )
     return CheckResult(
         "profile_manifests",
         "pass",
@@ -1945,6 +1992,391 @@ def _validate_bandit_metric_entry(entry: object) -> bool:
     return all(type(entry.get(key)) is int and entry[key] >= 0 for key in BANDIT_METRIC_KEYS)
 
 
+def _bandit_pass_b101_mode(extra_args: Sequence[str]) -> tuple[bool, bool]:
+    """Return (only_b101, skip_b101) for the active Bandit pass arguments."""
+    only_b101 = False
+    skip_b101 = False
+    for index in range(len(extra_args) - 1):
+        if extra_args[index] == "-t" and extra_args[index + 1] == "B101":
+            only_b101 = True
+        elif extra_args[index] == "-s" and extra_args[index + 1] == "B101":
+            skip_b101 = True
+    return only_b101, skip_b101
+
+
+def _parse_bandit_stderr(
+    target: pathlib.Path,
+    stderr: str,
+    extra_args: Sequence[str],
+) -> list[tuple[str, str, int]] | None:
+    """Allow only Bandit's benign sibling-node [tester] nosec warnings referencing repo files."""
+    if not stderr:
+        return []
+    normalized = stderr.replace("\r\n", "\n")
+    if "\r" in normalized or not normalized.endswith("\n"):
+        return None
+    lines = normalized[:-1].split("\n")
+    if not lines:
+        return None
+    only_b101, skip_b101 = _bandit_pass_b101_mode(extra_args)
+    referenced: list[tuple[str, str, int]] = []
+    for line in lines:
+        match = BANDIT_BENIGN_NOSEC_WARNING.fullmatch(line)
+        if match is None:
+            return None
+        test_id, raw_path, raw_line = match.group(1), match.group(2), match.group(3)
+        if only_b101 and test_id != "B101":
+            return None
+        if skip_b101 and test_id == "B101":
+            return None
+        rel = _normalize_reported_path(target, raw_path)
+        if rel is None:
+            return None
+        referenced.append((rel, test_id, int(raw_line)))
+    return referenced
+
+
+_COMPOUND_AST_NODES: tuple[type[ast.AST], ...] = tuple(
+    node_type
+    for node_type in (
+        ast.Module,
+        ast.FunctionDef,
+        ast.AsyncFunctionDef,
+        ast.ClassDef,
+        ast.If,
+        ast.For,
+        ast.AsyncFor,
+        ast.While,
+        ast.With,
+        ast.AsyncWith,
+        ast.Try,
+        getattr(ast, "TryStar", None),
+        getattr(ast, "Match", None),
+    )
+    if node_type is not None
+)
+
+
+def _is_contiguous_line_range(line_range: object) -> bool:
+    """Return True iff line_range is a non-empty contiguous list of positive integer line numbers."""
+    if not isinstance(line_range, list) or not line_range:
+        return False
+    first = line_range[0]
+    last = line_range[-1]
+    if type(first) is not int or type(last) is not int or first < 1 or last < first:
+        return False
+    if last - first + 1 != len(line_range):
+        return False
+    return all(type(entry) is int and entry == first + offset for offset, entry in enumerate(line_range))
+
+
+def _probe_bandit_suppressed_findings(
+    target: pathlib.Path,
+    platform_root: pathlib.Path,
+    extra_args: Sequence[str],
+    target_files: set[str],
+    expected_skipped_by_file: Mapping[str, int],
+) -> dict[tuple[str, str], list[tuple[int, int, int, int, int]]] | None:
+    """Run Bandit with --ignore-nosec on warning-referenced files to confirm exact suppressed findings."""
+    bandit_ini = str((platform_root / "contract" / "bandit-v1.ini").resolve(strict=True))
+    try:
+        command = _isolated_module_command(
+            target,
+            platform_root,
+            "bandit",
+            "--ini",
+            bandit_ini,
+            "--ignore-nosec",
+            *extra_args,
+            "-q",
+            "-f",
+            "json",
+            "--",
+            *sorted(target_files),
+        )
+    except ValueError:
+        return None
+    probe = _run_tool(command, cwd=target, timeout=TOOL_TIMEOUT)
+    if probe.error is not None or probe.stderr != "" or probe.returncode != 1 or not probe.stdout.strip():
+        return None
+    try:
+        payload = _strict_json_loads(probe.stdout)
+    except (ValueError, RecursionError):
+        return None
+    if (
+        not isinstance(payload, dict)
+        or not isinstance(payload.get("results"), list)
+        or payload.get("errors") != []
+        or not isinstance(payload.get("metrics"), dict)
+    ):
+        return None
+    metrics = payload["metrics"]
+    totals = metrics.get("_totals")
+    if not _validate_bandit_metric_entry(totals):
+        return None
+    probe_metrics: dict[str, dict[str, int]] = {}
+    metric_sums = {key: 0 for key in BANDIT_METRIC_KEYS}
+    for raw_key, metric_entry in metrics.items():
+        if raw_key == "_totals":
+            continue
+        if not isinstance(raw_key, str):
+            return None
+        rel_key = _normalize_reported_path(target, raw_key)
+        if rel_key is None or rel_key in probe_metrics or not _validate_bandit_metric_entry(metric_entry):
+            return None
+        for key in BANDIT_METRIC_KEYS:
+            metric_sums[key] += metric_entry[key]
+        probe_metrics[rel_key] = metric_entry
+    if set(probe_metrics) != target_files:
+        return None
+    if any(totals[key] != metric_sums[key] for key in BANDIT_METRIC_KEYS):
+        return None
+    if totals["nosec"] != 0 or totals["skipped_tests"] != 0:
+        return None
+
+    only_b101, skip_b101 = _bandit_pass_b101_mode(extra_args)
+    total_sev = {sev: 0 for sev in BANDIT_SEVERITIES}
+    total_conf = {conf: 0 for conf in BANDIT_SEVERITIES}
+    file_sev = {rel_key: {sev: 0 for sev in BANDIT_SEVERITIES} for rel_key in probe_metrics}
+    file_conf = {rel_key: {conf: 0 for conf in BANDIT_SEVERITIES} for rel_key in probe_metrics}
+    file_counts = {rel_key: 0 for rel_key in probe_metrics}
+    suppressed: dict[tuple[str, str], list[tuple[int, int, int, int, int]]] = {}
+    for item in payload["results"]:
+        if not isinstance(item, dict):
+            return None
+        rel = _normalize_reported_path(target, str(item.get("filename", "")))
+        line_no = item.get("line_number")
+        col_offset = item.get("col_offset")
+        end_col_offset = item.get("end_col_offset")
+        line_range = item.get("line_range")
+        test_id = item.get("test_id")
+        severity = item.get("issue_severity")
+        confidence = item.get("issue_confidence")
+        if (
+            rel is None
+            or rel not in probe_metrics
+            or type(line_no) is not int
+            or line_no < 1
+            or type(col_offset) is not int
+            or col_offset < 0
+            or type(end_col_offset) is not int
+            or end_col_offset < 0
+            or not isinstance(line_range, list)
+            or not _is_contiguous_line_range(line_range)
+            or not isinstance(test_id, str)
+            or not BANDIT_TEST_ID.fullmatch(test_id)
+            or (only_b101 and test_id != "B101")
+            or (skip_b101 and test_id == "B101")
+            or not isinstance(severity, str)
+            or severity not in BANDIT_SEVERITIES
+            or not isinstance(confidence, str)
+            or confidence not in BANDIT_SEVERITIES
+        ):
+            return None
+        total_sev[severity] += 1
+        total_conf[confidence] += 1
+        file_sev[rel][severity] += 1
+        file_conf[rel][confidence] += 1
+        file_counts[rel] += 1
+        suppressed.setdefault((rel, test_id), []).append(
+            (line_no, col_offset, end_col_offset, line_range[0], line_range[-1])
+        )
+    for sev in BANDIT_SEVERITIES:
+        if totals[f"SEVERITY.{sev}"] != total_sev[sev] or totals[f"CONFIDENCE.{sev}"] != total_conf[sev]:
+            return None
+    for rel_key, metric_entry in probe_metrics.items():
+        if file_counts[rel_key] != expected_skipped_by_file.get(rel_key):
+            return None
+        for sev in BANDIT_SEVERITIES:
+            if (
+                metric_entry[f"SEVERITY.{sev}"] != file_sev[rel_key][sev]
+                or metric_entry[f"CONFIDENCE.{sev}"] != file_conf[rel_key][sev]
+            ):
+                return None
+    return suppressed
+
+
+def _bandit_rule_check_types(sec_mod: ModuleType) -> dict[str, set[str]]:
+    """Map every Bandit rule ID to the exact AST hook categories registered by Bandit."""
+    manager = sec_mod.extension_loader.MANAGER
+    by_rule: dict[str, set[str]] = {}
+    for plugin in manager.plugins:
+        fn = plugin.plugin
+        tid = getattr(fn, "_test_id", None)
+        checks = getattr(fn, "_checks", ())
+        if isinstance(tid, str):
+            by_rule.setdefault(tid, set()).update(str(check) for check in checks)
+    for check_type, entries in manager.blacklist.items():
+        for entry in entries:
+            tid = entry.get("id")
+            if isinstance(tid, str):
+                by_rule.setdefault(tid, set()).add(str(check_type))
+    return by_rule
+
+
+def _bandit_warning_scope(node: ast.AST, check_types: set[str], parents: Mapping[ast.AST, ast.AST]) -> ast.AST | None:
+    """Return the exact AST scope node that Bandit inspects for nosec comments on node for check_types."""
+    if "Str" in check_types and isinstance(node, ast.Constant) and isinstance(node.value, str):
+        parent = parents.get(node)
+        if parent is None or isinstance(parent, ast.Expr):
+            return None
+        return parent
+    if "Bytes" in check_types and isinstance(node, ast.Constant) and isinstance(node.value, bytes):
+        parent = parents.get(node)
+        if parent is None or isinstance(parent, ast.Expr):
+            return None
+        return parent
+    if "Call" in check_types and isinstance(node, ast.Call):
+        return node
+    if "Assert" in check_types and isinstance(node, ast.Assert):
+        return node
+    if "Import" in check_types and isinstance(node, ast.Import):
+        return node
+    if "ImportFrom" in check_types and isinstance(node, ast.ImportFrom):
+        return node
+    return None
+
+
+def _is_same_or_descendant(node: ast.AST, ancestor: ast.AST, parents: Mapping[ast.AST, ast.AST]) -> bool:
+    """Return True iff node is ancestor itself or a descendant of ancestor in the AST."""
+    current: ast.AST | None = node
+    while current is not None:
+        if current is ancestor:
+            return True
+        current = parents.get(current)
+    return False
+
+
+def _validate_bandit_nosec_warnings(
+    target: pathlib.Path,
+    platform_root: pathlib.Path,
+    warnings_list: Sequence[tuple[str, str, int]],
+    suppressed_by_file_rule: Mapping[tuple[str, str], Sequence[tuple[int, int, int, int, int]]],
+) -> bool:
+    """Confirm every allowlisted Bandit [tester] warning matches exact 1-to-1 bound probe finding scopes."""
+    if not warnings_list:
+        return True
+    sec_mod = _load_platform_module("security_exceptions", platform_root)
+    rule_check_types = _bandit_rule_check_types(sec_mod)
+    by_file: dict[str, list[tuple[str, int]]] = {}
+    for rel, test_id, line_no in warnings_list:
+        by_file.setdefault(rel, []).append((test_id, line_no))
+    for rel, entries in by_file.items():
+        try:
+            raw = _read_bounded_regular_file(target, rel, MAX_SOURCE_FILE_BYTES)
+            tree = ast.parse(raw, filename=rel)
+        except (ValueError, SyntaxError, RecursionError):
+            return False
+        marker_lines_by_rule: dict[str, set[int]] = {}
+        for marker in sec_mod.read_markers(raw):
+            rules = sec_mod.allowed_rules(marker.comment)
+            if rules is None:
+                continue
+            for rule in rules:
+                marker_lines_by_rule.setdefault(rule, set()).add(marker.line)
+        parents: dict[ast.AST, ast.AST] = {}
+        nodes_by_line: dict[int, list[ast.AST]] = {}
+        for node in ast.walk(tree):
+            for child in ast.iter_child_nodes(node):
+                parents[child] = node
+            node_line = getattr(node, "lineno", None)
+            if type(node_line) is int and node_line >= 1:
+                nodes_by_line.setdefault(node_line, []).append(node)
+
+        # Resolve EVERY individual probe finding in this file injectively across all rules (no AST node reuse).
+        resolved_scopes_by_rule: dict[str, list[tuple[ast.AST, int, int]]] = {}
+        warning_rules = {entry_rule for entry_rule, _line_no in entries}
+        probe_rules = {p_rule for p_rel, p_rule in suppressed_by_file_rule if p_rel == rel}
+        if not warning_rules.issubset(probe_rules):
+            return False
+        consumed_nodes: set[int] = set()
+        for test_id in sorted(probe_rules):
+            check_types = rule_check_types.get(test_id)
+            suppressed_coords = suppressed_by_file_rule.get((rel, test_id))
+            rule_markers = marker_lines_by_rule.get(test_id)
+            if not check_types or not suppressed_coords or not rule_markers:
+                return False
+            scopes_for_rule: list[tuple[ast.AST, int, int]] = []
+            for fl, fcol, fend_col, fr_start, fr_end in suppressed_coords:
+                matched_fbindings: list[tuple[int, ast.AST, int, int]] = []
+                for fnode in nodes_by_line.get(fl, ()):
+                    if getattr(fnode, "col_offset", None) != fcol or getattr(fnode, "end_col_offset", None) != fend_col:
+                        continue
+                    fscope = _bandit_warning_scope(fnode, check_types, parents)
+                    if fscope is None and (
+                        ("ExceptHandler" in check_types and isinstance(fnode, ast.ExceptHandler))
+                        or ("FunctionDef" in check_types and isinstance(fnode, (ast.FunctionDef, ast.AsyncFunctionDef)))
+                    ):
+                        fscope = fnode
+                    if fscope is None:
+                        continue
+                    if test_id in warning_rules and (
+                        isinstance(fscope, _COMPOUND_AST_NODES) or not isinstance(fscope, (ast.stmt, ast.expr))
+                    ):
+                        continue
+                    fstart = getattr(fscope, "lineno", None)
+                    fend = getattr(fscope, "end_lineno", None)
+                    if fstart == fr_start and fend == fr_end:
+                        matched_fbindings.append((id(fnode), fscope, fstart, fend))
+                if len(matched_fbindings) != 1:
+                    return False
+                node_id, fscope, fstart, fend = matched_fbindings[0]
+                if node_id in consumed_nodes:
+                    return False
+                if fl not in rule_markers and not any(fstart <= ml <= fend for ml in rule_markers):
+                    return False
+                consumed_nodes.add(node_id)
+                scopes_for_rule.append((fscope, fstart, fend))
+            resolved_scopes_by_rule[test_id] = scopes_for_rule
+
+        warning_counts: dict[tuple[str, int], int] = {}
+        for test_id, line_no in entries:
+            warning_counts[(test_id, line_no)] = warning_counts.get((test_id, line_no), 0) + 1
+
+        for (test_id, line_no), warn_count in warning_counts.items():
+            check_types = rule_check_types.get(test_id)
+            marker_lines = marker_lines_by_rule.get(test_id)
+            finding_scopes = resolved_scopes_by_rule.get(test_id)
+            if not check_types or not marker_lines or not finding_scopes:
+                return False
+            eligible_node_ids: set[int] = set()
+            candidate_scopes: dict[int, tuple[ast.AST, int, int, list[int]]] = {}
+            for node in nodes_by_line.get(line_no, ()):
+                if id(node) in consumed_nodes:
+                    continue
+                scope = _bandit_warning_scope(node, check_types, parents)
+                if (
+                    scope is None
+                    or isinstance(scope, _COMPOUND_AST_NODES)
+                    or not isinstance(scope, (ast.stmt, ast.expr))
+                ):
+                    continue
+                start = getattr(scope, "lineno", None)
+                end = getattr(scope, "end_lineno", None)
+                if not (
+                    type(start) is int and type(end) is int and start >= 1 and end >= start and start <= line_no <= end
+                ):
+                    continue
+                scope_markers = [ml for ml in marker_lines if start <= ml <= end]
+                if scope_markers:
+                    eligible_node_ids.add(id(node))
+                    candidate_scopes[id(scope)] = (scope, start, end, scope_markers)
+            if not candidate_scopes or warn_count > len(eligible_node_ids):
+                return False
+            if not all(
+                all(
+                    any(
+                        _is_same_or_descendant(fscope, scope, parents) and fs <= ml <= fe
+                        for fscope, fs, fe in finding_scopes
+                    )
+                    for ml in scope_markers
+                )
+                for scope, _start, _end, scope_markers in candidate_scopes.values()
+            ):
+                return False
+    return True
+
+
 def _run_bandit_pass(
     target: pathlib.Path,
     platform_root: pathlib.Path,
@@ -1971,7 +2403,8 @@ def _run_bandit_pass(
     run = _run_tool(command, cwd=target, timeout=TOOL_TIMEOUT)
     if run.error is not None:
         return False, [], run.error
-    if run.stderr.strip():
+    stderr_warnings = _parse_bandit_stderr(target, run.stderr, extra_args)
+    if stderr_warnings is None:
         return False, [], f"Bandit emitted unexpected stderr output (exit {run.returncode})"
     if not run.stdout.strip():
         return False, [], f"Bandit produced empty output (exit {run.returncode})"
@@ -2013,6 +2446,15 @@ def _run_bandit_pass(
     if totals["nosec"] != 0:
         return False, [], "Bandit JSON metrics reported bare nosec suppressions"
     scanned_files = set(scanned_metrics)
+    stderr_paths = {rel for rel, _test_id, _line_no in stderr_warnings}
+    if not stderr_paths.issubset(scanned_files):
+        return False, [], f"Bandit stderr referenced unscanned file(s) (exit {run.returncode})"
+    if any(scanned_metrics[rel]["skipped_tests"] <= 0 for rel in stderr_paths):
+        return (
+            False,
+            [],
+            f"Bandit stderr nosec warning referenced file without suppressed findings (exit {run.returncode})",
+        )
 
     findings: list[str] = []
     total_sev_counts = {sev: 0 for sev in BANDIT_SEVERITIES}
@@ -2085,6 +2527,20 @@ def _run_bandit_pass(
         )
 
     if run.returncode == 0 and not findings:
+        if stderr_warnings:
+            expected_skipped = {rel: scanned_metrics[rel]["skipped_tests"] for rel in stderr_paths}
+            suppressed = _probe_bandit_suppressed_findings(
+                target, platform_root, extra_args, stderr_paths, expected_skipped
+            )
+            if suppressed is None or not _validate_bandit_nosec_warnings(
+                target, platform_root, stderr_warnings, suppressed
+            ):
+                return (
+                    False,
+                    [],
+                    "Bandit stderr nosec warning did not match an enclosing suppressed finding "
+                    f"(exit {run.returncode})",
+                )
         return True, [], None
     if findings:
         return False, findings, None
@@ -2476,6 +2932,66 @@ def _check_changed_python_paths(
     return problems
 
 
+def _redact_protected_base_error(
+    stage: str,
+    error: Exception,
+    *,
+    base_sha: str,
+    head_sha: str | None,
+) -> str:
+    """Map protected-base validation errors to fixed safe hints without echoing raw values or nonces."""
+    if stage == "temp_root":
+        return "temporary directory outside the target repository is unavailable"
+    if stage == "head_sha":
+        return "repository HEAD could not be resolved as a 40-character SHA"
+    if stage == "non_regression":
+        message = str(error)
+        if "checkout differs from the commit" in message or "not the exact pull-request head" in message:
+            return "working tree checkout differs from committed HEAD"
+        if f"commit {base_sha[:12]} has no readable .github/ci-platform-test-policy.json" in message:
+            return (
+                "protected base commit has no .github/ci-platform-test-policy.json "
+                "(expected on first-time adoption before policy lands on main)"
+            )
+        if head_sha and f"commit {head_sha[:12]} has no readable .github/ci-platform-test-policy.json" in message:
+            return "HEAD commit has no readable .github/ci-platform-test-policy.json"
+        if "exact Git objects" in message or "SHA is malformed" in message:
+            return "protected base or HEAD Git commit objects are unavailable"
+        if (
+            "protected CI/tool configuration changed" in message
+            or "protected pyproject.toml tool configuration changed" in message
+        ):
+            return "protected CI or tool configuration changed compared to protected base"
+        if "Node test policy" in message or "node_test_policy" in message:
+            return "Node test policy regressed or failed validation against protected base"
+        if (
+            "quality_debt.yml" in message
+            or "coverage." in message
+            or "decreased from" in message
+            or "data_quality" in message
+            or "docstrings" in message
+        ):
+            return "quality_debt.yml coverage or policy floor regressed against protected base"
+        if (
+            "removed protected entries" in message
+            or "added weakening entries" in message
+            or "test_policy" in message
+            or "version downgraded" in message
+            or "unexpected_skip_policy" in message
+        ):
+            return "test policy regressed against protected base"
+        return "protected-base non-regression validation failed"
+    if stage == "base_profile_policy":
+        return "protected-base .github/ci-platform-test-policy.json failed profile validation"
+    if stage == "changed_python":
+        return "changed Python file inventory failed Git tree consistency validation"
+    if stage == "base_node_policy":
+        return "protected-base .github/ci-platform-node-test-policy.json is missing or invalid"
+    if stage == "pester_inventory":
+        return "PowerShell Pester inventory regressed or failed validation against protected base"
+    return "protected-base policy or checkout consistency failed"
+
+
 def _check_protected_base(
     target: pathlib.Path,
     profile: str,
@@ -2487,12 +3003,16 @@ def _check_protected_base(
     non_regression_mod = _load_platform_module("policy_non_regression", platform_root)
     test_policy_mod = _load_platform_module("test_policy", platform_root)
     verifier_mod = _load_platform_module("verify_runtime_evidence", platform_root)
+    stage = "temp_root"
+    head_sha: str | None = None
     try:
         temp_root = _external_temp_root(target)
+        stage = "head_sha"
         head_sha = _git(target, "rev-parse", "HEAD").decode("ascii").strip()
         if not FULL_SHA.fullmatch(head_sha):
             raise ValueError("HEAD SHA is malformed")
         with _safe_git_environment():
+            stage = "non_regression"
             with tempfile.TemporaryDirectory(dir=temp_root, prefix="ci-preflight-policy-") as tmp_dir:
                 output_path = pathlib.Path(tmp_dir) / "non-regression-summary.json"
                 non_regression_mod.validate_repository_policy(
@@ -2501,9 +3021,11 @@ def _check_protected_base(
                     head_sha=head_sha,
                     output=output_path,
                 )
+            stage = "base_profile_policy"
             base_policy, base_digest = test_policy_mod.load_policy_from_base(target, base_sha)
             test_policy_mod.validate_profile_policy(base_policy, profile)
             if profile in PYTHON_PROFILES:
+                stage = "changed_python"
                 changed_problems = _check_changed_python_paths(
                     target, base_sha, head_sha, base_policy["coverage_sources"], base_policy["test_roots"]
                 )
@@ -2515,11 +3037,18 @@ def _check_protected_base(
                         findings=_bounded(changed_problems),
                     )
             elif profile == "node":
+                stage = "base_node_policy"
                 verifier_mod.load_node_policy_from_base(target, base_sha)
             elif profile == "powershell":
+                stage = "pester_inventory"
                 verifier_mod.pester_inventory(target, base_sha, head_sha)
-    except (OSError, UnicodeDecodeError, ValueError, RecursionError, subprocess.SubprocessError):
-        return CheckResult("protected_base_consistency", "fail", "protected-base policy or checkout consistency failed")
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError, subprocess.SubprocessError) as error:
+        return CheckResult(
+            "protected_base_consistency",
+            "fail",
+            "protected-base policy or checkout consistency failed",
+            findings=(_redact_protected_base_error(stage, error, base_sha=base_sha, head_sha=head_sha),),
+        )
 
     return CheckResult(
         "protected_base_consistency",
