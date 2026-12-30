@@ -14,6 +14,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, cast
 
+import jsonschema
 import yaml
 from first_release_scope import validate_first_release_scope
 from generate_merge_gate_profiles import (
@@ -23,9 +24,11 @@ from generate_merge_gate_profiles import (
     SOURCE_REPOSITORY,
     generated_workflows,
 )
+from jsonschema import Draft202012Validator
 from run_quality_canaries import PRODUCTION_STATIC_POLICY
 from run_quality_canaries import run as run_quality_canaries
 from secret_scan import scan as scan_secrets
+from test_policy import parse_policy_bytes, validate_test_policy
 
 PROFILES = {"baseline", "python", "node", "powershell", "critical-ml"}
 QUALITY_CLASSES = {
@@ -549,6 +552,37 @@ def validate_code_quality_receipt(
     captured = dt.datetime.fromisoformat(captured_at.replace("Z", "+00:00"))
     if as_of.tzinfo is None or captured > as_of or as_of - captured > dt.timedelta(days=30):
         raise ValueError(f"GitHub Code Quality {name} receipt captured_at is stale or in the future")
+
+
+def validate_consumer_test_policy_template(root: Path) -> None:
+    """Validate the consumer test policy template against both v1 schema and reader."""
+    schema_path = root / "contract/test-policy-v1.schema.json"
+    template_path = root / "templates/consumer/.github/ci-platform-test-policy.json"
+    for label, path in (
+        ("consumer test policy schema", schema_path),
+        ("consumer test policy template", template_path),
+    ):
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"{label} is missing or not a regular file")
+    schema = strict_json_load(schema_path.read_bytes(), "consumer test policy schema")
+    if not isinstance(schema, dict):
+        raise ValueError("consumer test policy schema must be an object")
+    try:
+        Draft202012Validator.check_schema(schema)
+    except jsonschema.exceptions.SchemaError as error:
+        raise ValueError(f"consumer test policy schema is invalid: {error.message}") from error
+    raw = template_path.read_bytes()
+    template = strict_json_load(raw, "consumer test policy template")
+    validator = Draft202012Validator(schema)
+    errors = sorted(
+        validator.iter_errors(template),
+        key=lambda err: ([str(part) for part in err.absolute_path], err.message),
+    )
+    if errors:
+        raise ValueError(f"consumer test policy template violates schema: {errors[0].message}")
+    parsed = validate_test_policy(parse_policy_bytes(raw))
+    if "accepted_limits" in parsed:
+        raise ValueError("consumer test policy template must not set accepted_limits")
 
 
 def validate_common_security(root: Path) -> None:
@@ -1518,6 +1552,7 @@ def main() -> int:
         validate_workflow(args.root)
         validate_profile_contract(args.root, as_of=as_of)
         validate_first_release_scope(json.loads((args.root / "contract/v1.json").read_text(encoding="utf-8")))
+        validate_consumer_test_policy_template(args.root)
         validate_common_security(args.root)
         validate_quality_map(args.root)
         validate_publication_boundary(args.root)

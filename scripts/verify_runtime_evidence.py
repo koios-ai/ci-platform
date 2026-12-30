@@ -103,12 +103,19 @@ def _junit_results(path: pathlib.Path) -> tuple[dict[str, int], Counter[tuple[st
     return counts, cases
 
 
+class _NoDoctype(ET.TreeBuilder):
+    """Refuse a document type in the parser, because a text search misses other encodings."""
+
+    def doctype(self, name: str, pubid: str | None, system: str | None) -> None:
+        raise ValueError("runtime JUnit evidence declares a document type")
+
+
 def _parse_junit(raw: bytes) -> tuple[dict[str, int], Counter[tuple[str, str]], ET.Element]:
     if not raw or len(raw) > MAX_FILE_BYTES or b"\0" in raw or b"<!" in raw:
         raise ValueError("runtime JUnit evidence is unsafe")
     try:
-        root = ET.fromstring(raw)
-    except ET.ParseError as error:
+        root = ET.fromstring(raw, parser=ET.XMLParser(target=_NoDoctype()))  # nosec B314 # bounded XML, no doctype
+    except (ET.ParseError, ValueError) as error:
         raise ValueError("runtime JUnit evidence is malformed") from error
     if root.tag not in {"testsuite", "testsuites"}:
         raise ValueError("runtime JUnit root is invalid")

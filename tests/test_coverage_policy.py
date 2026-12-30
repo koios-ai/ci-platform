@@ -478,11 +478,24 @@ def test_static_inventory_matches_measured_branch_data(tmp_path: Path, monkeypat
         (b'filename="src/example.py"', b'filename="src/other.py"'),
         (b"<source>", b"<source>unknown/"),
         (b"<coverage ", b"<!DOCTYPE coverage><coverage "),
+        (b"<coverage ", b"<!doctype coverage><coverage "),
     ):
         altered = reference.replace(before_xml, after_xml, 1)
         assert reference != altered
         with pytest.raises(ValueError, match="XML"):
             module._check_xml(report, altered, ["src"])
+    with pytest.raises(ValueError, match="XML"):
+        module._check_xml(
+            report,
+            '<?xml version="1.0" encoding="utf-16"?><!DOCTYPE coverage><coverage/>'.encode("utf-16"),
+            ["src"],
+        )
+    import xml.etree.ElementTree as ET
+
+    for encoding in ("utf-8", "utf-16"):
+        doctype_xml = f'<?xml version="1.0" encoding="{encoding}"?><!DOCTYPE coverage [<!ENTITY a "b">]><coverage/>'
+        with pytest.raises(ValueError, match="document type"):
+            ET.fromstring(doctype_xml.encode(encoding), parser=ET.XMLParser(target=module._NoDoctype()))
     xml.write_bytes(reference.replace(b'hits="1"', b'hits="0"', 1))
     invoke(head, report, "XML")
     xml.write_bytes(reference)

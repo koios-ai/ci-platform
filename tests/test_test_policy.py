@@ -1165,6 +1165,33 @@ def test_full_policy_rejects_pr_owned_collect_only_and_zero_test_junit(
         runner._junit_counts(zero)
 
 
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16"])
+def test_runner_junit_parser_refuses_document_types_in_all_encodings(
+    tmp_path: Path,
+    encoding: str,
+) -> None:
+    """Catches UTF-16 or parser-level DOCTYPE declarations bypassing ASCII byte checks."""
+    import xml.etree.ElementTree as ET
+
+    runner = load_module(RUNNER_SCRIPT, f"run_test_policy_doctype_{encoding.replace('-', '_')}")
+    raw = (
+        f'<?xml version="1.0" encoding="{encoding}"?>'
+        '<!DOCTYPE testsuite [<!ENTITY a "b">]>'
+        '<testsuite tests="1" failures="0" errors="0" skipped="0"/>'
+    )
+    report = tmp_path / "doctype.xml"
+    report.write_text(raw, encoding=encoding)
+    with pytest.raises(ValueError, match="unsafe XML"):
+        runner._junit_counts(report)
+    with pytest.raises(ValueError, match="unsafe XML"):
+        ET.fromstring(raw.encode(encoding), parser=ET.XMLParser(target=runner._NoDoctype()))
+
+    malformed = tmp_path / "malformed.xml"
+    malformed.write_bytes(b"<testsuite>")
+    with pytest.raises(ValueError, match="malformed"):
+        runner._junit_counts(malformed)
+
+
 @pytest.mark.parametrize("attack", ["delete", "modify"])
 def test_isolated_pytest_fails_if_target_tampers_with_staged_config(
     tmp_path: Path,
