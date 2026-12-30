@@ -193,7 +193,15 @@ def test_pr_head_execution_is_read_only_secret_free_and_without_oidc() -> None:
 
 def test_no_workflow_can_write_or_request_an_identity_token() -> None:
     """Catches a write token, OIDC access or a privileged trigger in any workflow."""
-    files = sorted((ROOT / ".github").rglob("*.*ml")) + sorted((ROOT / "templates").rglob("*.*ml"))
+    non_workflow_templates = {ROOT / "templates/consumer/quality_debt.yml"}
+    for path in non_workflow_templates:
+        document = parse_actions_yaml(path.read_text(encoding="utf-8"))
+        assert set(document) == {"coverage"}, path.name
+    files = [
+        path
+        for path in sorted((ROOT / ".github").rglob("*.*ml")) + sorted((ROOT / "templates").rglob("*.*ml"))
+        if path not in non_workflow_templates
+    ]
     assert files
     assert {path.suffix for path in files} == {".yml"}
     for path in files:

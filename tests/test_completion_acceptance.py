@@ -321,5 +321,43 @@ def test_authorized_commitments_rejects_duplicate_keys_non_regular_symlink_and_o
             module.authorized_commitments(link)
         with monkeypatch.context() as patch:
             patch.setattr(Path, "is_symlink", lambda _self: False)
-            with pytest.raises(ValueError, match="missing or unreadable"):
+            with pytest.raises(ValueError, match="missing or not a regular file"):
                 module.authorized_commitments(link)
+
+    # Reparse-point check and lstat/fstat swap check (also protects Windows where O_NOFOLLOW is absent).
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "_is_reparse_point", lambda _meta: True)
+        with pytest.raises(ValueError, match="missing or not a regular file"):
+            module.authorized_commitments(valid_path)
+
+    other_path = tmp_path / "other.json"
+    other_path.write_bytes(valid_path.read_bytes())
+    original_open = module.os.open
+    closed_fds: list[int] = []
+    original_close = module.os.close
+
+    def swapped_open(path: Any, flags: int) -> int:
+        return original_open(other_path if Path(path) == valid_path else path, flags)
+
+    def tracking_close(fd: int) -> None:
+        closed_fds.append(fd)
+        original_close(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.os, "open", swapped_open)
+        patch.setattr(module.os, "close", tracking_close)
+        with pytest.raises(ValueError, match="missing or not a regular file"):
+            module.authorized_commitments(valid_path)
+    assert len(closed_fds) == 1
+
+    # Boundary-size acceptance and short-read chunking.
+    exact_size = valid_path.stat().st_size
+    original_read = module.os.read
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "MAX_CONTRACT_BYTES", exact_size)
+        patch.setattr(module.os, "read", lambda fd, count: original_read(fd, min(count, 17)))
+        assert len(module.authorized_commitments(valid_path)) == 1
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "MAX_CONTRACT_BYTES", exact_size - 1)
+        with pytest.raises(ValueError, match="empty or exceeds"):
+            module.authorized_commitments(valid_path)

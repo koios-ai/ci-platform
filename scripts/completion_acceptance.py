@@ -32,9 +32,22 @@ MAXIMUM_CONSUMERS = 1
 MAX_CONTRACT_BYTES = 256 * 1024
 
 
+def _is_reparse_point(metadata: os.stat_result) -> bool:
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return bool(reparse_flag and (getattr(metadata, "st_file_attributes", 0) & reparse_flag))
+
+
 def _read_contract_json(contract: pathlib.Path) -> Mapping[str, Any]:
     if contract.is_symlink():
         raise ValueError("the platform contract is missing or not a regular file")
+    try:
+        before = os.lstat(contract)
+    except OSError as error:
+        raise ValueError("the platform contract is missing or unreadable") from error
+    if not stat.S_ISREG(before.st_mode) or _is_reparse_point(before):
+        raise ValueError("the platform contract is missing or not a regular file")
+    if not hasattr(os, "O_NOFOLLOW") and before.st_ino == 0:
+        raise ValueError("the platform contract cannot be verified as a non-symlink regular file")
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         descriptor = os.open(contract, flags)
@@ -42,7 +55,7 @@ def _read_contract_json(contract: pathlib.Path) -> Mapping[str, Any]:
         raise ValueError("the platform contract is missing or unreadable") from error
     try:
         metadata = os.fstat(descriptor)
-        if not stat.S_ISREG(metadata.st_mode):
+        if not stat.S_ISREG(metadata.st_mode) or not os.path.samestat(before, metadata):
             raise ValueError("the platform contract is missing or not a regular file")
         if metadata.st_size <= 0 or metadata.st_size > MAX_CONTRACT_BYTES:
             raise ValueError("the platform contract is empty or exceeds the size limit")

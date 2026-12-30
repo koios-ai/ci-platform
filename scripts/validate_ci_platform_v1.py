@@ -593,12 +593,25 @@ def validate_consumer_test_policy_template(root: Path) -> None:
         raise ValueError("consumer test policy template must not set accepted_limits")
 
 
+def _is_reparse_point(metadata: os.stat_result) -> bool:
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return bool(reparse_flag and (getattr(metadata, "st_file_attributes", 0) & reparse_flag))
+
+
 def validate_consumer_quality_debt_template(root: Path) -> None:
     """Validate the consumer quality_debt.yml starter template against coverage defaults."""
     max_template_bytes = 256 * 1024
     template_path = root / "templates/consumer/quality_debt.yml"
     if template_path.is_symlink():
         raise ValueError("consumer quality_debt.yml template is missing or not a regular file")
+    try:
+        before = os.lstat(template_path)
+    except OSError as error:
+        raise ValueError("consumer quality_debt.yml template is missing or not a regular file") from error
+    if not stat.S_ISREG(before.st_mode) or _is_reparse_point(before):
+        raise ValueError("consumer quality_debt.yml template is missing or not a regular file")
+    if not hasattr(os, "O_NOFOLLOW") and before.st_ino == 0:
+        raise ValueError("consumer quality_debt.yml template cannot be verified as a non-symlink regular file")
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         descriptor = os.open(template_path, flags)
@@ -606,7 +619,7 @@ def validate_consumer_quality_debt_template(root: Path) -> None:
         raise ValueError("consumer quality_debt.yml template is missing or not a regular file") from error
     try:
         metadata = os.fstat(descriptor)
-        if not stat.S_ISREG(metadata.st_mode):
+        if not stat.S_ISREG(metadata.st_mode) or not os.path.samestat(before, metadata):
             raise ValueError("consumer quality_debt.yml template is missing or not a regular file")
         if metadata.st_size <= 0 or metadata.st_size > max_template_bytes:
             raise ValueError("consumer quality_debt.yml template is empty or exceeds the size limit")

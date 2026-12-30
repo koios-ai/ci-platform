@@ -456,14 +456,38 @@ def test_validator_rejects_missing_or_symlinked_consumer_quality_debt_template(
 ) -> None:
     fixture = copy_contract_fixture(tmp_path)
     template = fixture / "templates/consumer/quality_debt.yml"
+    validator = load_validator()
     original_is_symlink = Path.is_symlink
     with monkeypatch.context() as patch:
         patch.setattr(Path, "is_symlink", lambda self: self == template or original_is_symlink(self))
         with pytest.raises(ValueError, match="missing or not a regular file"):
-            load_validator().validate_consumer_quality_debt_template(fixture)
+            validator.validate_consumer_quality_debt_template(fixture)
+    with monkeypatch.context() as patch:
+        patch.setattr(validator, "_is_reparse_point", lambda _meta: True)
+        with pytest.raises(ValueError, match="missing or not a regular file"):
+            validator.validate_consumer_quality_debt_template(fixture)
+    other = fixture / "templates/consumer/other_quality_debt.yml"
+    other.write_bytes(template.read_bytes())
+    original_open = validator.os.open
+    closed_fds: list[int] = []
+    original_close = validator.os.close
+
+    def swapped_open(path: str | Path, flags: int) -> int:
+        return original_open(other if Path(path) == template else path, flags)
+
+    def tracking_close(fd: int) -> None:
+        closed_fds.append(fd)
+        original_close(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(validator.os, "open", swapped_open)
+        patch.setattr(validator.os, "close", tracking_close)
+        with pytest.raises(ValueError, match="missing or not a regular file"):
+            validator.validate_consumer_quality_debt_template(fixture)
+    assert len(closed_fds) == 1
     template.unlink()
     with pytest.raises(ValueError, match="missing or not a regular file"):
-        load_validator().validate_consumer_quality_debt_template(fixture)
+        validator.validate_consumer_quality_debt_template(fixture)
 
 
 @pytest.mark.parametrize("change", ["second exception", "missing section"])
