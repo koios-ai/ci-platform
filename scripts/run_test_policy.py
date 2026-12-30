@@ -51,13 +51,25 @@ def _junit_counts(path: pathlib.Path, *, require_nonzero: bool = True) -> dict[s
         descriptor = os.open(path, flags)
     except OSError as error:
         raise ValueError(f"pytest JUnit evidence is missing: {path}") from error
-    with os.fdopen(descriptor, "rb") as stream:
-        metadata = os.fstat(stream.fileno())
+    try:
+        metadata = os.fstat(descriptor)
         if not stat.S_ISREG(metadata.st_mode):
             raise ValueError(f"pytest JUnit evidence is missing: {path}")
         if metadata.st_size > MAX_JUNIT_BYTES:
             raise ValueError("pytest JUnit evidence contains unsafe XML")
-        raw = stream.read(MAX_JUNIT_BYTES + 1)
+        chunks: list[bytes] = []
+        remaining = MAX_JUNIT_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(descriptor, min(remaining, 65_536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    except OSError as error:
+        raise ValueError(f"pytest JUnit evidence is missing: {path}") from error
+    finally:
+        os.close(descriptor)
     if (
         not raw
         or len(raw) > MAX_JUNIT_BYTES
