@@ -72,6 +72,7 @@ def run_validator(
         validator.validate_workflow(root)
         validator.validate_profile_contract(root, as_of=effective_as_of)
         validator.validate_first_release_scope(json.loads((root / "contract/v1.json").read_text(encoding="utf-8")))
+        validator.validate_consumer_test_policy_template(root)
         validator.validate_common_security(root)
         validator.validate_quality_map(root)
         validator.validate_publication_boundary(root)
@@ -98,10 +99,12 @@ def copy_contract_fixture(tmp_path: Path) -> Path:
         "requirements-dev-linux.lock",
         "contract/v1.json",
         "contract/public-prerelease-v1.json",
+        "contract/test-policy-v1.schema.json",
         "contract/mypy-v1.ini",
         "contract/ruff-v1.toml",
         "contract/deterministic-quality-v1.json",
         "contract/secret-scan-v1.json",
+        "templates/consumer/.github/ci-platform-test-policy.json",
         "scripts/run_quality_canaries.py",
         "scripts/merge_gate_policy.py",
         "scripts/profile_runner.py",
@@ -127,6 +130,179 @@ def test_validator_accepts_the_shipped_contract(tmp_path: Path) -> None:
     result = run_validator(copy_contract_fixture(tmp_path), process_boundary=True)
 
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    ("raw_template", "expected_error"),
+    [
+        (
+            json.dumps(
+                {
+                    "version": 1,
+                    "test_roots": [],
+                    "marker_exclusions": [],
+                    "protected_support_files": [],
+                    "disabled_plugins": [],
+                    "coverage_sources": [],
+                    "critical_tests": {
+                        "leakage": [],
+                        "lineage": [],
+                        "model": [],
+                        "parity": [],
+                        "schema": [],
+                    },
+                    "unexpected_skip_policy": "fail",
+                }
+            ),
+            "violates schema",
+        ),
+        (
+            json.dumps(
+                {
+                    "version": 1,
+                    "test_roots": [],
+                    "marker_exclusions": [],
+                    "registered_markers": [],
+                    "disabled_plugins": [],
+                    "coverage_sources": [],
+                    "critical_tests": {
+                        "leakage": [],
+                        "lineage": [],
+                        "model": [],
+                        "parity": [],
+                        "schema": [],
+                    },
+                    "unexpected_skip_policy": "fail",
+                }
+            ),
+            "violates schema",
+        ),
+        (
+            json.dumps(
+                {
+                    "version": True,
+                    "test_roots": [],
+                    "marker_exclusions": [],
+                    "registered_markers": [],
+                    "protected_support_files": [],
+                    "disabled_plugins": [],
+                    "coverage_sources": [],
+                    "critical_tests": {
+                        "leakage": [],
+                        "lineage": [],
+                        "model": [],
+                        "parity": [],
+                        "schema": [],
+                    },
+                    "unexpected_skip_policy": "fail",
+                }
+            ),
+            "violates schema",
+        ),
+        (
+            json.dumps(
+                {
+                    "version": 1,
+                    "test_roots": [],
+                    "marker_exclusions": [],
+                    "registered_markers": [],
+                    "protected_support_files": [],
+                    "disabled_plugins": [],
+                    "coverage_sources": [],
+                    "critical_tests": {
+                        "leakage": [],
+                        "lineage": [],
+                        "model": [],
+                        "parity": [],
+                        "schema": [],
+                    },
+                    "unexpected_skip_policy": "fail",
+                    "extra": True,
+                }
+            ),
+            "violates schema",
+        ),
+        (
+            '{"version": 1, "version": 1, "test_roots": [], "marker_exclusions": [], '
+            '"registered_markers": [], "protected_support_files": [], "disabled_plugins": [], '
+            '"coverage_sources": [], "critical_tests": {"leakage": [], "lineage": [], "model": [], '
+            '"parity": [], "schema": []}, "unexpected_skip_policy": "fail"}',
+            "duplicate JSON key",
+        ),
+        (
+            '{"version": 1.0, "test_roots": [], "marker_exclusions": [], '
+            '"registered_markers": [], "protected_support_files": [], "disabled_plugins": [], '
+            '"coverage_sources": [], "critical_tests": {"leakage": [], "lineage": [], "model": [], '
+            '"parity": [], "schema": []}, "unexpected_skip_policy": "fail"}',
+            "JSON integer 1",
+        ),
+        (
+            json.dumps(
+                {
+                    "version": 1,
+                    "test_roots": [],
+                    "marker_exclusions": [],
+                    "registered_markers": [],
+                    "protected_support_files": [],
+                    "disabled_plugins": [],
+                    "coverage_sources": [],
+                    "critical_tests": {
+                        "leakage": [],
+                        "lineage": [],
+                        "model": [],
+                        "parity": [],
+                        "schema": [],
+                    },
+                    "unexpected_skip_policy": "fail",
+                    "accepted_limits": [],
+                }
+            ),
+            "accepted_limits",
+        ),
+        (
+            json.dumps(
+                {
+                    "version": 1,
+                    "test_roots": [],
+                    "marker_exclusions": [],
+                    "registered_markers": [],
+                    "protected_support_files": [],
+                    "disabled_plugins": [],
+                    "coverage_sources": [],
+                    "critical_tests": {
+                        "leakage": [],
+                        "lineage": [],
+                        "model": [],
+                        "parity": [],
+                        "schema": [],
+                    },
+                    "unexpected_skip_policy": "fail",
+                    "accepted_limits": [
+                        {
+                            "id": "in-process-test-completion",
+                            "authorization": "0" * 64,
+                        }
+                    ],
+                }
+            ),
+            "accepted_limits",
+        ),
+    ],
+)
+def test_validator_rejects_invalid_consumer_test_policy_template(
+    tmp_path: Path,
+    raw_template: str,
+    expected_error: str,
+) -> None:
+    """Catches drift between the consumer policy template, v1 JSON Schema, and strict runtime parser."""
+    fixture = copy_contract_fixture(tmp_path)
+    (fixture / "templates/consumer/.github/ci-platform-test-policy.json").write_text(
+        raw_template + "\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match=expected_error):
+        load_validator().validate_consumer_test_policy_template(fixture)
 
 
 @pytest.mark.parametrize("change", ["second exception", "missing section"])

@@ -908,10 +908,14 @@ a name that pytest never collects therefore stops every pull request.
 Sources and test roots must not overlap. A source name must not match both a
 folder and a module, because the folder would replace the protected module.
 
-The consumer policy template lacks `registered_markers` and
-`protected_support_files` too, and the reader rejects it for every profile, not
-only for critical consumers. Until it is corrected, each consumer needs its own
-complete policy.
+The consumer policy template (`templates/consumer/.github/ci-platform-test-policy.json`)
+includes all required v1 schema fields with empty starter lists, including
+`registered_markers` and `protected_support_files`, and is checked against
+`contract/test-policy-v1.schema.json` and the policy reader during local validation.
+Each Python or `critical-ml` consumer still populates its own `test_roots`,
+`coverage_sources`, and critical test manifests; the
+`consumer-test-policy-template-required-fields` release blocker remains listed
+until independently re-audited.
 
 The generic frozen pre-v1 consumer fixture intentionally lacks
 `registered_markers` and `protected_support_files`, so cutover remains blocked

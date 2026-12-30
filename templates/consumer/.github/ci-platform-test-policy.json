@@ -2,6 +2,8 @@
   "version": 1,
   "test_roots": [],
   "marker_exclusions": [],
+  "registered_markers": [],
+  "protected_support_files": [],
   "disabled_plugins": [],
   "coverage_sources": [],
   "critical_tests": {

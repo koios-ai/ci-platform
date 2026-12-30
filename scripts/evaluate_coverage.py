@@ -821,13 +821,21 @@ def _xml_agrees(item: ET.Element, row: Mapping[str, Any]) -> bool:
     return lines == wanted
 
 
+class _NoDoctype(ET.TreeBuilder):
+    """Refuse a document type in the parser, because a text search misses other encodings."""
+
+    def doctype(self, name: str, pubid: str | None, system: str | None) -> None:
+        raise ValueError("coverage XML declares a document type")
+
+
 def _check_xml(report: Mapping[str, Any], raw: bytes, sources: list[str]) -> None:
     """Compare the companion upload's inventory, line hits and totals to the JSON."""
-    if len(raw) > 10_000_000 or b"\0" in raw or b"<!DOCTYPE" in raw:
+    if len(raw) > 10_000_000 or b"\0" in raw or b"<!DOCTYPE" in raw.upper():
         raise ValueError("invalid coverage XML")
     try:
-        root = ET.fromstring(raw.decode("utf-8"))
-    except (UnicodeError, ET.ParseError) as error:
+        text = raw.decode("utf-8")
+        root = ET.fromstring(text, parser=ET.XMLParser(target=_NoDoctype()))  # nosec B314 # bounded XML, no doctype
+    except (UnicodeError, ET.ParseError, ValueError) as error:
         raise ValueError("invalid coverage XML") from error
     keys = {
         "lines-valid": "num_statements",

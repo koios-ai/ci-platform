@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import pathlib
+import stat
 import subprocess
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping
@@ -34,13 +36,52 @@ def _write_json(path: pathlib.Path, value: Mapping[str, Any]) -> None:
     )
 
 
-def _junit_counts(path: pathlib.Path, *, require_nonzero: bool = True) -> dict[str, int]:
-    if not path.is_file():
-        raise ValueError(f"pytest JUnit evidence is missing: {path}")
-    raw = path.read_bytes()
-    if len(raw) > MAX_JUNIT_BYTES or b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():
+class _NoDoctype(ET.TreeBuilder):
+    """Refuse a document type in the parser, because a text search misses other encodings."""
+
+    def doctype(self, name: str, pubid: str | None, system: str | None) -> None:
         raise ValueError("pytest JUnit evidence contains unsafe XML")
-    root = ET.fromstring(raw)  # nosec B314 # bounded report, no document type
+
+
+def _junit_counts(path: pathlib.Path, *, require_nonzero: bool = True) -> dict[str, int]:
+    if path.is_symlink():
+        raise ValueError(f"pytest JUnit evidence is missing: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as error:
+        raise ValueError(f"pytest JUnit evidence is missing: {path}") from error
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ValueError(f"pytest JUnit evidence is missing: {path}")
+        if metadata.st_size > MAX_JUNIT_BYTES:
+            raise ValueError("pytest JUnit evidence contains unsafe XML")
+        chunks: list[bytes] = []
+        remaining = MAX_JUNIT_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(descriptor, min(remaining, 65_536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    except OSError as error:
+        raise ValueError(f"pytest JUnit evidence is missing: {path}") from error
+    finally:
+        os.close(descriptor)
+    if (
+        not raw
+        or len(raw) > MAX_JUNIT_BYTES
+        or b"\0" in raw
+        or b"<!DOCTYPE" in raw.upper()
+        or b"<!ENTITY" in raw.upper()
+    ):
+        raise ValueError("pytest JUnit evidence contains unsafe XML")
+    try:
+        root = ET.fromstring(raw, parser=ET.XMLParser(target=_NoDoctype()))  # nosec B314 # bounded XML, no doctype
+    except ET.ParseError as error:
+        raise ValueError("pytest JUnit evidence is malformed") from error
     suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
     if not suites:
         if root.tag != "testsuites":
