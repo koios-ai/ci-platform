@@ -59,6 +59,11 @@ def test_pester_stages_only_verified_core_files(tmp_path: Path, monkeypatch: pyt
     assert {p.relative_to(module).as_posix() for p in module.rglob("*") if p.is_file()} == set(files)
     for name in files:
         assert (module / name).read_bytes() == name.encode()
+    if sys.platform == "linux":
+        import stat
+
+        assert stat.S_IMODE(staged.stat().st_mode) == 0o755
+        assert stat.S_IMODE((module / "Pester.psd1").stat().st_mode) == 0o644
     assert cmd[:4] == ["docker", "run", "--rm", "--pull=never"]
     assert cmd[cmd.index("--network") + 1] == "none"
     assert cmd[cmd.index("--entrypoint") + 1] == "pwsh"
@@ -190,3 +195,64 @@ def test_pester_binds_exact_files_package_and_image(tmp_path: Path) -> None:
     path.write_text(json.dumps(value), encoding="utf-8")
     with pytest.raises(ValueError, match="PowerShell runtime image"):
         verify.verify_attestation(evidence, verify.POWERSHELL_EVIDENCE_FILES, **provenance)
+
+
+def test_stage_pester_rejects_directory_hardlink_symlink_and_cleans_up_on_bad_zip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches lstat/open TOCTOU and partial staging leaks in _stage_pester."""
+    import os
+
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as archive:
+        archive.writestr("Pester.psd1", b"partial only")
+    incomplete_zip = stream.getvalue()
+    monkeypatch.setattr(runtime, "PESTER_PACKAGE_BYTES", len(incomplete_zip))
+    monkeypatch.setattr(runtime, "_verifier_module", lambda: verify)
+    monkeypatch.setattr(verify, "PESTER_SHA256", hashlib.sha256(incomplete_zip).hexdigest())
+
+    staged = tmp_path / "staged"
+    # Directory input must fail cleanly without creating staged directory.
+    directory = tmp_path / "as_dir"
+    directory.mkdir()
+    with pytest.raises(ValueError, match="invalid Pester package"):
+        runtime._stage_pester(directory, staged)
+    assert not staged.exists()
+
+    # Hard-linked file (st_nlink > 1) must be rejected via fstat on the open descriptor.
+    package = tmp_path / "module.nupkg"
+    package.write_bytes(incomplete_zip)
+    hardlink = tmp_path / "module-link.nupkg"
+    os.link(package, hardlink)
+    try:
+        with pytest.raises(ValueError, match="invalid Pester package"):
+            runtime._stage_pester(package, staged)
+        assert not staged.exists()
+    finally:
+        hardlink.unlink()
+
+    # Symlink input must be rejected (real symlink on POSIX; mocked is_symlink on Windows).
+    if hasattr(os, "O_NOFOLLOW"):
+        symlink = tmp_path / "symlink.nupkg"
+        symlink.symlink_to(package)
+        with pytest.raises(ValueError, match="invalid Pester package"):
+            runtime._stage_pester(symlink, staged)
+        assert not staged.exists()
+    else:
+        original = Path.is_symlink
+        monkeypatch.setattr(Path, "is_symlink", lambda self: self == package or original(self))
+        with pytest.raises(ValueError, match="invalid Pester package"):
+            runtime._stage_pester(package, staged)
+        monkeypatch.setattr(Path, "is_symlink", original)
+        assert not staged.exists()
+
+    # Missing required member in archive cleans up partial staged output.
+    with pytest.raises(KeyError):
+        runtime._stage_pester(package, staged)
+    assert not staged.exists()
+    assert not list(tmp_path.glob(".staged-*"))
+
+    # Existing destination is never overwritten.
+    staged.mkdir()
+    with pytest.raises(ValueError, match="already exists"):
+        runtime._stage_pester(package, staged)

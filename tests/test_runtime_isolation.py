@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import shutil
 import stat
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -785,6 +787,7 @@ def test_override_rechecked_before_command_construction(tmp_path: Path, monkeypa
     _write_direct_override(target)
     verifier = type("Verifier", (), {"load_node_policy_from_base": staticmethod(lambda _target, _base: {})})
     monkeypatch.setattr(module, "_verifier_module", lambda: verifier)
+    monkeypatch.setattr(module, "_has_committed_entry", lambda *_args: False)
     original = module._materialize_node_build
 
     def stage(source: Path, destination: Path, lock: str) -> None:
@@ -982,6 +985,7 @@ def test_npm_plan_validates_staged_pair_before_both_commands(
     )
     verifier = type("Verifier", (), {"load_node_policy_from_base": staticmethod(lambda _target, _base: {})})
     monkeypatch.setattr(module, "_verifier_module", lambda: verifier)
+    monkeypatch.setattr(module, "_has_committed_entry", lambda *_args: False)
     original = module._materialize_node_build
 
     def stage(source: Path, destination: Path, lock: str) -> None:
@@ -1163,6 +1167,7 @@ def test_npm_runtime_plan_verifies_the_image_bound_manager_before_network_access
     }
     fake_verifier = type("Verifier", (), {"load_node_policy_from_base": staticmethod(lambda _target, _base: policy)})
     monkeypatch.setattr(module, "_verifier_module", lambda: fake_verifier)
+    monkeypatch.setattr(module, "_has_committed_entry", lambda *_args: False)
 
     plan, _ = module.node_runtime_plan(
         storage=tmp_path,
@@ -1931,3 +1936,820 @@ def test_image_inspection_respects_remaining_runtime(
     else:
         assert runner._image_digest(runner.PYTHON_RUNTIME_IMAGE, deadline_ns=deadline) == digest
         assert calls == [expected]
+
+
+def test_extract_payload_enforces_descriptor_bounds_against_toctou_swaps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches directory, hardlink, symlink, or size swaps between validate_bundle and read."""
+    runtime = load_module(RUNTIME, "extract_toctou")
+    verifier = runtime._verifier_module()
+    source = tmp_path / "source"
+    source.mkdir()
+    for name in verifier.NODE_EVIDENCE_FILES:
+        (source / name).write_bytes(b"case")
+
+    # Simulate validate_bundle passing before a TOCTOU swap replaces one file.
+    real_validate = verifier.validate_bundle
+
+    def swap_with_dir(root: Path, files: set[str]) -> None:
+        if root == source:
+            (source / "node-test.tap").unlink()
+            (source / "node-test.tap").mkdir()
+            return
+        real_validate(root, files)
+
+    monkeypatch.setattr(verifier, "validate_bundle", swap_with_dir)
+    dest = tmp_path / "dest-dir"
+    with pytest.raises(ValueError, match="non-regular"):
+        runtime._extract_payload(source, dest, verifier.NODE_EVIDENCE_FILES, verifier)
+    assert not dest.exists()
+
+    # Restore regular file, then test hardlink swap after validate_bundle.
+    (source / "node-test.tap").rmdir()
+    (source / "node-test.tap").write_bytes(b"case")
+    hardlink = tmp_path / "extra-link"
+
+    def swap_with_hardlink(root: Path, files: set[str]) -> None:
+        if root == source:
+            os.link(source / "node-test.tap", hardlink)
+            return
+        real_validate(root, files)
+
+    monkeypatch.setattr(verifier, "validate_bundle", swap_with_hardlink)
+    dest_hl = tmp_path / "dest-hl"
+    try:
+        with pytest.raises(ValueError, match="non-regular"):
+            runtime._extract_payload(source, dest_hl, verifier.NODE_EVIDENCE_FILES, verifier)
+        assert not dest_hl.exists()
+    finally:
+        hardlink.unlink(missing_ok=True)
+
+    # Test file growth beyond MAX_FILE_BYTES after validate_bundle.
+    monkeypatch.setattr(verifier, "MAX_FILE_BYTES", 6)
+
+    def grow_file(root: Path, files: set[str]) -> None:
+        if root == source:
+            (source / "node-test.tap").write_bytes(b"0123456789")
+            return
+        real_validate(root, files)
+
+    monkeypatch.setattr(verifier, "validate_bundle", grow_file)
+    dest_grow = tmp_path / "dest-grow"
+    with pytest.raises(ValueError, match="exceeded"):
+        runtime._extract_payload(source, dest_grow, verifier.NODE_EVIDENCE_FILES, verifier)
+    assert not dest_grow.exists()
+
+    # Test symlink swap after validate_bundle on POSIX (O_NOFOLLOW).
+    if hasattr(os, "O_NOFOLLOW"):
+        secret = tmp_path / "host-secret.txt"
+        secret.write_bytes(b"top")
+        (source / "node-test.tap").write_bytes(b"case")
+
+        def swap_with_symlink(root: Path, files: set[str]) -> None:
+            if root == source:
+                (source / "node-test.tap").unlink()
+                (source / "node-test.tap").symlink_to(secret)
+                return
+            real_validate(root, files)
+
+        monkeypatch.setattr(verifier, "validate_bundle", swap_with_symlink)
+        dest_sym = tmp_path / "dest-sym"
+        with pytest.raises(ValueError, match="non-regular"):
+            runtime._extract_payload(source, dest_sym, verifier.NODE_EVIDENCE_FILES, verifier)
+        assert not dest_sym.exists()
+        assert secret.read_bytes() == b"top"
+        (source / "node-test.tap").unlink()
+
+    # Interruption during atomic sibling staging cleans up temporary directory without exposing dest.
+    (source / "node-test.tap").write_bytes(b"case")
+    assert not (source / "node-test.tap").is_symlink()
+    monkeypatch.setattr(verifier, "validate_bundle", real_validate)
+    dest_int = tmp_path / "dest-int"
+
+    def interrupt_publish(_staged: Path, _destination: Path, *, error_message: str) -> None:
+        assert error_message
+        raise KeyboardInterrupt("simulated interrupt")
+
+    monkeypatch.setattr(runtime, "_publish_directory_exclusive", interrupt_publish)
+    with pytest.raises(KeyboardInterrupt):
+        runtime._extract_payload(source, dest_int, verifier.NODE_EVIDENCE_FILES, verifier)
+    assert not dest_int.exists()
+    assert not list(tmp_path.glob(".dest-int-*"))
+
+
+def _build_node_manager_fixture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    runtime: ModuleType,
+    selector: str,
+    *,
+    extra_entries: dict[str, bytes] | None = None,
+    symlink_member: str | None = None,
+) -> tuple[Path, Path | None, ModuleType]:
+    """Build a synthetic verified manager archive matching verify_node_manager.PINS."""
+    import base64
+    import io
+    import tarfile
+
+    nm = runtime._node_manager_module()
+    pin = nm.PINS[selector]
+    manifest = {"name": pin.package, "version": pin.version, "bin": {pin.manager: pin.entry}}
+    entry_bytes = b"console.log('fixture manager');\n"
+    members: dict[str, bytes] = {
+        "package/package.json": json.dumps(manifest).encode("utf-8"),
+        f"package/{pin.entry}": entry_bytes,
+    }
+    if pin.manager == "pnpm":
+        members["package/dist/pnpm.cjs"] = b"// pnpm bundle fixture\n"
+    if extra_entries:
+        members.update(extra_entries)
+
+    archive = tmp_path / f"{pin.manager}-{pin.version}.tgz"
+    with tarfile.open(archive, "w:gz") as tar:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        if symlink_member is not None:
+            link_info = tarfile.TarInfo(symlink_member)
+            link_info.type = tarfile.SYMTYPE
+            link_info.linkname = "/etc/passwd"
+            tar.addfile(link_info)
+
+    raw = archive.read_bytes()
+    digest = hashlib.sha512(raw).digest()
+    patched_pin = pin._replace(integrity="sha512-" + base64.b64encode(digest).decode("ascii"))
+    monkeypatch.setitem(nm.PINS, selector, patched_pin)
+    monkeypatch.setattr(nm, "verify_signature", lambda _pin: None)
+    monkeypatch.setattr(runtime, "_node_manager_module", lambda: nm)
+
+    script: Path | None = None
+    if pin.manager == "yarn":
+        script = tmp_path / "yarn.js"
+        script.write_bytes(entry_bytes)
+    return archive, script, nm
+
+
+@pytest.mark.parametrize("manager", ["pnpm", "yarn"])
+def test_node_runtime_plan_stages_verified_offline_manager_without_corepack(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    manager: str,
+) -> None:
+    """Proves verified pnpm/yarn archives mount read-only and never invoke Corepack."""
+    runtime = load_module(RUNTIME, f"offline_mgr_{manager}")
+    selector = f"{manager}@{runtime.NODE_MANAGERS[manager]}"
+    archive, script, _nm = _build_node_manager_fixture(tmp_path, monkeypatch, runtime, selector)
+
+    target = tmp_path / "target"
+    platform = tmp_path / "platform"
+    target.mkdir()
+    platform.mkdir()
+    lock = {"pnpm": "pnpm-lock.yaml", "yarn": "yarn.lock"}[manager]
+    (target / "package.json").write_text(json.dumps({"packageManager": selector}), encoding="utf-8")
+    (target / lock).write_text(
+        "lockfileVersion: '9.0'\n" if manager == "pnpm" else "__metadata:\n  version: 8\n",
+        encoding="utf-8",
+    )
+    helper_script = target / "scripts" / "helper.sh"
+    helper_script.parent.mkdir(parents=True)
+    helper_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    plain_data = target / "scripts" / "data.txt"
+    plain_data.write_text("plain\n", encoding="utf-8")
+    if sys.platform == "linux":
+        helper_script.chmod(0o700)
+        plain_data.chmod(0o600)
+    policy = {
+        "version": 1,
+        "adapter": "node-test",
+        "test_files": ["tests/example.test.mjs"],
+        "unexpected_skip_policy": "fail",
+    }
+    fake_verifier = type("Verifier", (), {"load_node_policy_from_base": staticmethod(lambda _t, _b: policy)})
+    monkeypatch.setattr(runtime, "_verifier_module", lambda: fake_verifier)
+    monkeypatch.setattr(runtime, "_has_committed_entry", lambda *_args: False)
+
+    plan, selected = runtime.node_runtime_plan(
+        storage=tmp_path / "storage",
+        target=target,
+        platform=platform,
+        evidence=tmp_path / "work" / "evidence",
+        base_sha="a" * 40,
+        node_manager_archive=archive,
+        node_manager_script=script,
+    )
+    assert selected == policy
+    assert len(plan) == 4
+    expected_entry = f"/opt/ci-node-manager/{'bin/pnpm.cjs' if manager == 'pnpm' else 'bin/yarn.js'}"
+    # Step 0: networkless verification of staged manager.
+    assert "--network\0none" in "\0".join(plan[0])
+    assert "dst=/opt/ci-node-manager,readonly" in "\0".join(plan[0])
+    assert expected_entry in "\0".join(plan[0])
+    # Steps 1 & 2: networked install & audit invoke staged manager directly, never Corepack.
+    for step in (plan[1], plan[2]):
+        joined = "\0".join(step)
+        assert "--network\0bridge" in joined
+        assert "dst=/opt/ci-node-manager,readonly" in joined
+        assert f"node\0{expected_entry}" in joined
+        assert "corepack" not in joined.lower()
+        assert str(archive) not in joined
+    if manager == "pnpm":
+        assert "--frozen-lockfile" in plan[1] and "--ignore-scripts" in plan[1]
+        assert "audit" in plan[2] and "--audit-level=low" in plan[2]
+    else:
+        assert "--immutable" in plan[1]
+        assert "--all" in plan[2] and "--recursive" in plan[2] and "--severity=low" in plan[2]
+        assert (tmp_path / "storage" / "node-build" / "data" / ".yarnrc.yml").is_file()
+    # Step 3: test container runs offline without manager mount, using disposable target view.
+    assert "--network\0none" in "\0".join(plan[3])
+    assert "/opt/ci-node-manager" not in "\0".join(plan[3])
+    target_view = tmp_path / "storage" / "node-build" / "target-view"
+    assert any(f"src={target_view.resolve()},dst=/workspace/target,readonly" in arg for arg in plan[3])
+    assert (target_view / "node_modules").is_dir() and list((target_view / "node_modules").iterdir()) == []
+    assert not (target / "node_modules").exists()
+    if sys.platform == "linux":
+        staged_mgr = tmp_path / "work" / "verified-node-manager"
+        assert stat.S_IMODE(staged_mgr.stat().st_mode) == 0o755
+        assert stat.S_IMODE((staged_mgr / "package.json").stat().st_mode) == 0o644
+        assert stat.S_IMODE((target_view / "node_modules").stat().st_mode) == 0o755
+        assert stat.S_IMODE((target_view / "scripts" / "helper.sh").stat().st_mode) == 0o755
+        assert stat.S_IMODE((target_view / "scripts" / "data.txt").stat().st_mode) == 0o644
+
+    # Nested node_modules in standalone target must fail closed and clean up staging temp dirs.
+    nested_nm = target / "tests" / "node_modules"
+    nested_nm.mkdir(parents=True)
+    nested_storage = tmp_path / "storage_nested_nm"
+    with pytest.raises(ValueError, match="pre-existing node_modules"):
+        runtime.node_runtime_plan(
+            storage=nested_storage,
+            target=target,
+            platform=platform,
+            evidence=tmp_path / "work_nested_nm" / "evidence",
+            base_sha="a" * 40,
+            node_manager_archive=archive,
+            node_manager_script=script,
+        )
+    assert not (nested_storage / "node-build" / "target-view").exists()
+    assert not list((nested_storage / "node-build").glob(".target-view-*"))
+    nested_nm.rmdir()
+    (target / "tests").rmdir()
+
+
+def test_stage_node_manager_rejects_tampered_traversal_symlink_and_wrong_profile_args(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catches tar traversal, tar symlinks, digest mismatch, and mismatched CLI options."""
+    runtime = load_module(RUNTIME, "stage_mgr_rejects")
+
+    # Symlink member inside pnpm tarball must fail and clean up destination.
+    (tmp_path / "sym").mkdir()
+    sym_archive, _, _ = _build_node_manager_fixture(
+        tmp_path / "sym",
+        monkeypatch,
+        runtime,
+        "pnpm@10.4.1",
+        symlink_member="package/bin/evil",
+    )
+    dest_sym = tmp_path / "staged-sym"
+    with pytest.raises(ValueError, match="non-regular"):
+        runtime._stage_node_manager("pnpm@10.4.1", sym_archive, dest_sym)
+    assert not dest_sym.exists()
+
+    # Path traversal member inside pnpm tarball must fail and clean up destination.
+    (tmp_path / "trav").mkdir()
+    trav_archive, _, _ = _build_node_manager_fixture(
+        tmp_path / "trav",
+        monkeypatch,
+        runtime,
+        "pnpm@10.4.1",
+        extra_entries={"package/../escape.js": b"bad"},
+    )
+    dest_trav = tmp_path / "staged-trav"
+    with pytest.raises(ValueError, match="unsafe member path"):
+        runtime._stage_node_manager("pnpm@10.4.1", trav_archive, dest_trav)
+    assert not dest_trav.exists()
+
+    # Tampered archive digest must fail.
+    (tmp_path / "bad").mkdir()
+    bad_archive, _, _ = _build_node_manager_fixture(tmp_path / "bad", monkeypatch, runtime, "pnpm@10.4.1")
+    raw = bad_archive.read_bytes()
+    bad_archive.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+    with pytest.raises(ValueError, match="digest"):
+        runtime._stage_node_manager("pnpm@10.4.1", bad_archive, tmp_path / "staged-bad")
+
+    # Extra script rejected for pnpm; missing script rejected for yarn.
+    extra_script = tmp_path / "extra.js"
+    extra_script.write_bytes(b"x")
+    with pytest.raises(ValueError, match="unexpected separate executable"):
+        runtime._stage_node_manager("pnpm@10.4.1", bad_archive, tmp_path / "s1", script=extra_script)
+    with pytest.raises(ValueError, match="Yarn script"):
+        runtime._stage_node_manager("yarn@4.7.0", bad_archive, tmp_path / "s2", script=None)
+
+    # Member count bound must accommodate real pnpm@10.4.1 (1,214 files) and fail closed above limit.
+    # (_build_node_manager_fixture populates 3 default files for pnpm: package.json, bin/pnpm.cjs, dist/pnpm.cjs.)
+    (tmp_path / "sized").mkdir()
+    sized_extras = {f"package/dist/f{idx:04d}.js": b"0" for idx in range(1_211)}
+    sized_archive, _, _ = _build_node_manager_fixture(
+        tmp_path / "sized",
+        monkeypatch,
+        runtime,
+        "pnpm@10.4.1",
+        extra_entries=sized_extras,
+    )
+    dest_sized = tmp_path / "staged-sized"
+    staged_sized, _, _, _ = runtime._stage_node_manager("pnpm@10.4.1", sized_archive, dest_sized)
+    assert (staged_sized / "dist" / "f1210.js").is_file()
+
+    (tmp_path / "over_limit").mkdir()
+    over_extras = {f"package/dist/f{idx:04d}.js": b"0" for idx in range(runtime.NODE_MANAGER_MAX_FILES - 2)}
+    over_archive, _, _ = _build_node_manager_fixture(
+        tmp_path / "over_limit",
+        monkeypatch,
+        runtime,
+        "pnpm@10.4.1",
+        extra_entries=over_extras,
+    )
+    dest_over = tmp_path / "staged-over"
+    with pytest.raises(ValueError, match="member count limit"):
+        runtime._stage_node_manager("pnpm@10.4.1", over_archive, dest_over)
+    assert not dest_over.exists()
+    assert not list(tmp_path.glob(".staged-over-*"))
+
+    # Archive rejected for npm and for non-node profiles in execute().
+    with pytest.raises(ValueError, match="only valid for Node"):
+        runtime.execute(
+            started_ns=str(runtime.monotonic_ns()),
+            target=tmp_path,
+            platform=ROOT,
+            evidence=tmp_path / "ev",
+            profile="python",
+            base_sha="a" * 40,
+            head_sha="b" * 40,
+            platform_sha="c" * 40,
+            workflow_attempt=1,
+            node_manager_archive=bad_archive,
+        )
+    with pytest.raises(ValueError, match="requires a verified manager archive"):
+        runtime.execute(
+            started_ns=str(runtime.monotonic_ns()),
+            target=tmp_path,
+            platform=ROOT,
+            evidence=tmp_path / "ev2",
+            profile="node",
+            base_sha="a" * 40,
+            head_sha="b" * 40,
+            platform_sha="c" * 40,
+            workflow_attempt=1,
+            node_manager_script=extra_script,
+        )
+
+
+def test_node_runtime_plan_validates_and_stages_pnpm_workspace_with_verified_archive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Proves pnpm workspace uses verify_pnpm_workspace when a verified archive is supplied."""
+    runtime = load_module(RUNTIME, "pnpm_ws_runtime")
+    archive_dir = tmp_path / "mgr"
+    archive_dir.mkdir()
+    archive, _, _ = _build_node_manager_fixture(archive_dir, monkeypatch, runtime, "pnpm@10.4.1")
+
+    repo = tmp_path / "workspace"
+    repo.mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.invalid", "-c", "commit.gpgsign=false", *args],
+            cwd=repo,
+            env=env,
+            text=True,
+            timeout=30,
+        ).strip()
+
+    git("init", "-q")
+    git("config", "core.autocrlf", "false")
+    sri = "sha512-" + "A" * 86 + "=="
+    files = {
+        "pnpm-workspace.yaml": "packages:\n  - apps/*\n  - packages/*\n",
+        "package.json": json.dumps(
+            {
+                "name": "root",
+                "packageManager": "pnpm@10.4.1",
+                "devDependencies": {"vitest": "4.1.12"},
+            }
+        )
+        + "\n",
+        "packages/lib/package.json": json.dumps({"name": "@sample/lib"}) + "\n",
+        "apps/app/package.json": json.dumps(
+            {"name": "app", "dependencies": {"@sample/lib": "workspace:*", "external": "1.2.3"}}
+        )
+        + "\n",
+        "pnpm-lock.yaml": (
+            "lockfileVersion: '9.0'\n"
+            "settings:\n"
+            "  excludeLinksFromLockfile: false\n"
+            "importers:\n"
+            "  .:\n"
+            "    devDependencies:\n"
+            "      vitest:\n"
+            "        specifier: 4.1.12\n"
+            "        version: 4.1.12\n"
+            "  packages/lib: {}\n"
+            "  apps/app:\n"
+            "    dependencies:\n"
+            "      '@sample/lib':\n"
+            "        specifier: 'workspace:*'\n"
+            "        version: 'link:../../packages/lib'\n"
+            "      external:\n"
+            "        specifier: 1.2.3\n"
+            "        version: 1.2.3\n"
+            "packages:\n"
+            "  external@1.2.3:\n"
+            f"    resolution: {{integrity: {sri}}}\n"
+            "  vitest@4.1.12:\n"
+            f"    resolution: {{integrity: {runtime.VITEST_INTEGRITY}}}\n"
+            "snapshots:\n"
+            "  external@1.2.3: {}\n"
+            "  vitest@4.1.12: {}\n"
+        ),
+    }
+    for rel, text in files.items():
+        dest = repo / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(text, encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "valid pnpm workspace")
+    sha = git("rev-parse", "HEAD")
+
+    vitest_policy = {
+        "version": 2,
+        "adapter": "vitest",
+        "test_files": [],
+        "vitest_files": {"apps/app/sample.test.ts": 1},
+        "unexpected_skip_policy": "fail",
+    }
+    fake_verifier = type("Verifier", (), {"load_node_policy_from_base": staticmethod(lambda _t, _b: vitest_policy)})
+    monkeypatch.setattr(runtime, "_verifier_module", lambda: fake_verifier)
+
+    # Without verified archive, pnpm workspace stays blocked.
+    with pytest.raises(ValueError, match="digest-bound"):
+        runtime.node_runtime_plan(
+            storage=tmp_path / "st0",
+            target=repo,
+            platform=ROOT,
+            evidence=tmp_path / "w0" / "evidence",
+            base_sha=sha,
+            head_sha=sha,
+        )
+
+    # Without head_sha, pnpm workspace fails closed.
+    with pytest.raises(ValueError, match="head_sha"):
+        runtime.node_runtime_plan(
+            storage=tmp_path / "st1",
+            target=repo,
+            platform=ROOT,
+            evidence=tmp_path / "w1" / "evidence",
+            base_sha=sha,
+            node_manager_archive=archive,
+        )
+
+    # With verified archive + exact SHAs, workspace validates, checks Vitest pin, and stages all member manifests.
+    plan, selected = runtime.node_runtime_plan(
+        storage=tmp_path / "st2",
+        target=repo,
+        platform=ROOT,
+        evidence=tmp_path / "w2" / "evidence",
+        base_sha=sha,
+        head_sha=sha,
+        node_manager_archive=archive,
+    )
+    assert selected == vitest_policy
+    assert len(plan) == 5
+    staged_root = tmp_path / "st2" / "node-build" / "data"
+    for rel in files:
+        assert (staged_root / rel).is_file()
+    assert (staged_root / "node_modules").is_dir()
+    assert (staged_root / "apps" / "app" / "node_modules").is_dir()
+    assert (staged_root / "packages" / "lib" / "node_modules").is_dir()
+    assert any(arg.endswith("dst=/workspace/target/apps/app/node_modules,readonly") for arg in plan[-1])
+    assert any(arg.endswith("dst=/workspace/target/packages/lib/node_modules,readonly") for arg in plan[-1])
+    # Disposable read-only target view pre-creates empty mount destinations without mutating repo.
+    target_view = tmp_path / "st2" / "node-build" / "target-view"
+    assert any(f"src={target_view.resolve()},dst=/workspace/target,readonly" in arg for arg in plan[-1])
+    assert not (target_view / ".git").exists()
+    for mount_point in (
+        target_view / "node_modules",
+        target_view / "apps" / "app" / "node_modules",
+        target_view / "packages" / "lib" / "node_modules",
+    ):
+        assert mount_point.is_dir() and list(mount_point.iterdir()) == []
+        if sys.platform == "linux":
+            assert stat.S_IMODE(mount_point.stat().st_mode) == 0o755
+    assert not (repo / "node_modules").exists()
+    assert not (repo / "apps" / "app" / "node_modules").exists()
+    assert not (repo / "packages" / "lib" / "node_modules").exists()
+    if sys.platform == "linux":
+        assert stat.S_IMODE(staged_root.stat().st_mode) == 0o777
+        assert stat.S_IMODE((staged_root / "node_modules").stat().st_mode) == 0o777
+        assert stat.S_IMODE((staged_root / "apps").stat().st_mode) == 0o777
+        assert stat.S_IMODE((staged_root / "apps" / "app").stat().st_mode) == 0o777
+        assert stat.S_IMODE((staged_root / "apps" / "app" / "node_modules").stat().st_mode) == 0o777
+        assert stat.S_IMODE((staged_root / "packages" / "lib").stat().st_mode) == 0o777
+        assert stat.S_IMODE((staged_root / "packages" / "lib" / "node_modules").stat().st_mode) == 0o777
+        assert stat.S_IMODE((staged_root / "apps" / "app" / "package.json").stat().st_mode) == 0o644
+    assert all("corepack" not in "\0".join(step).lower() for step in plan)
+    assert "--frozen-lockfile" in plan[1] and "--ignore-scripts" in plan[1]
+
+    # Working-tree drift vs committed head_sha must fail closed.
+    (repo / "apps/app/package.json").write_text('{"name":"drifted"}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="differs from committed head"):
+        runtime.node_runtime_plan(
+            storage=tmp_path / "st3",
+            target=repo,
+            platform=ROOT,
+            evidence=tmp_path / "w3" / "evidence",
+            base_sha=sha,
+            head_sha=sha,
+            node_manager_archive=archive,
+        )
+    (repo / "apps/app/package.json").write_text(files["apps/app/package.json"], encoding="utf-8")
+
+    # Mismatched Vitest integrity in pnpm-lock.yaml must fail closed.
+    bad_lock = files["pnpm-lock.yaml"].replace(runtime.VITEST_INTEGRITY, sri)
+    (repo / "pnpm-lock.yaml").write_text(bad_lock, encoding="utf-8")
+    git("add", "pnpm-lock.yaml")
+    git("commit", "-qm", "bad vitest integrity")
+    bad_sha = git("rev-parse", "HEAD")
+    with pytest.raises(ValueError, match="integrity pin"):
+        runtime.node_runtime_plan(
+            storage=tmp_path / "st4",
+            target=repo,
+            platform=ROOT,
+            evidence=tmp_path / "w4" / "evidence",
+            base_sha=sha,
+            head_sha=bad_sha,
+            node_manager_archive=archive,
+        )
+
+    # Valid packages record without root importer reference, or with peer-suffixed valid version.
+    peer_suffixed_lock = files["pnpm-lock.yaml"].replace(
+        "        version: 4.1.12\n",
+        "        version: '4.1.12(external@1.2.3)'\n",
+    )
+    runtime._check_pnpm_vitest_pin(runtime._pnpm_workspace_module()._yaml(peer_suffixed_lock.encode("utf-8")))
+    unreferenced_lock = {
+        "importers": {".": {}, "apps/app": {"devDependencies": {"vitest": {"version": "4.1.12"}}}},
+        "packages": {f"vitest@{runtime.VITEST_VERSION}": {"resolution": {"integrity": runtime.VITEST_INTEGRITY}}},
+    }
+    with pytest.raises(ValueError, match="integrity pin"):
+        runtime._check_pnpm_vitest_pin(unreferenced_lock)
+    for bad_vitest_ver in ("4.1.11", "4.1.12(", "4.1.12(bad)", "4.1.12(external@1.2.3"):
+        bad_importer_lock = {
+            "importers": {
+                ".": {"devDependencies": {"vitest": {"version": bad_vitest_ver}}},
+            },
+            "packages": {f"vitest@{runtime.VITEST_VERSION}": {"resolution": {"integrity": runtime.VITEST_INTEGRITY}}},
+        }
+        with pytest.raises(ValueError, match="integrity pin"):
+            runtime._check_pnpm_vitest_pin(bad_importer_lock)
+
+    mismatched_importer_lock = {
+        "importers": {
+            ".": {"devDependencies": {"vitest": {"version": "4.1.12"}}},
+            "apps/app": {"devDependencies": {"vitest": {"version": "4.1.11"}}},
+        },
+        "packages": {f"vitest@{runtime.VITEST_VERSION}": {"resolution": {"integrity": runtime.VITEST_INTEGRITY}}},
+    }
+    with pytest.raises(ValueError, match="integrity pin"):
+        runtime._check_pnpm_vitest_pin(mismatched_importer_lock)
+
+    # Git tree lookup failure (e.g. missing base revision) must fail closed, never treat as absent.
+    with pytest.raises(ValueError, match="protected Git tree check failed"):
+        runtime._has_committed_entry(repo, "f" * 40, "pnpm-workspace.yaml")
+
+    # Removing a protected base patch must still trigger compare_patches even when candidate has zero patches.
+    git("reset", "--hard", sha)
+    ws_mod = runtime._pnpm_workspace_module()
+    patch_calls: list[tuple[str, str]] = []
+    real_compare_patches = ws_mod.compare_patches
+
+    def fake_compare_patches(base_files: dict[str, bytes], cand_files: dict[str, bytes]) -> int:
+        patch_calls.append(("called", "drift"))
+        raise ValueError("active patch drift")
+
+    monkeypatch.setattr(ws_mod, "compare_patches", fake_compare_patches)
+    monkeypatch.setattr(runtime, "_pnpm_workspace_module", lambda: ws_mod)
+    (repo / "README.md").write_text("distinct head commit\n", encoding="utf-8")
+    git("add", "README.md")
+    git("commit", "-qm", "distinct head without patches")
+    distinct_head = git("rev-parse", "HEAD")
+    with pytest.raises(ValueError, match="active patch drift"):
+        runtime.node_runtime_plan(
+            storage=tmp_path / "st_patch",
+            target=repo,
+            platform=ROOT,
+            evidence=tmp_path / "w_patch" / "evidence",
+            base_sha=sha,
+            head_sha=distinct_head,
+            node_manager_archive=archive,
+        )
+    assert patch_calls == [("called", "drift")]
+    monkeypatch.setattr(ws_mod, "compare_patches", real_compare_patches)
+
+    # Removing pnpm-workspace.yaml to downgrade a protected base workspace to standalone must fail closed.
+    git("reset", "--hard", sha)
+    (repo / "pnpm-workspace.yaml").unlink()
+    (repo / "package.json").write_text(
+        json.dumps({"name": "root", "packageManager": "pnpm@10.4.1"}) + "\n",
+        encoding="utf-8",
+    )
+    (repo / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-qm", "remove protected pnpm workspace")
+    removed_ws_head = git("rev-parse", "HEAD")
+    with pytest.raises(ValueError, match="protected pnpm workspace cannot be removed"):
+        runtime.node_runtime_plan(
+            storage=tmp_path / "st_rmws",
+            target=repo,
+            platform=ROOT,
+            evidence=tmp_path / "w_rmws" / "evidence",
+            base_sha=sha,
+            head_sha=removed_ws_head,
+            node_manager_archive=archive,
+        )
+
+    # Pre-existing root or member node_modules in candidate target must fail closed.
+    git("reset", "--hard", sha)
+    (repo / "node_modules").mkdir()
+    with pytest.raises(ValueError, match="pre-existing root node_modules"):
+        runtime.node_runtime_plan(
+            storage=tmp_path / "st_root_nm",
+            target=repo,
+            platform=ROOT,
+            evidence=tmp_path / "w_root_nm" / "evidence",
+            base_sha=sha,
+            head_sha=sha,
+            node_manager_archive=archive,
+        )
+    assert not (tmp_path / "st_root_nm" / "node-build" / "target-view").exists()
+    (repo / "node_modules").rmdir()
+
+    (repo / "apps" / "app" / "node_modules").mkdir()
+    with pytest.raises(ValueError, match="pre-existing node_modules"):
+        runtime.node_runtime_plan(
+            storage=tmp_path / "st_mem_nm",
+            target=repo,
+            platform=ROOT,
+            evidence=tmp_path / "w_mem_nm" / "evidence",
+            base_sha=sha,
+            head_sha=sha,
+            node_manager_archive=archive,
+        )
+    (repo / "apps" / "app" / "node_modules").rmdir()
+
+    nested_ws_nm = repo / "tests" / "node_modules"
+    nested_ws_nm.mkdir(parents=True)
+    with pytest.raises(ValueError, match="pre-existing node_modules"):
+        runtime.node_runtime_plan(
+            storage=tmp_path / "st_nested_ws_nm",
+            target=repo,
+            platform=ROOT,
+            evidence=tmp_path / "w_nested_ws_nm" / "evidence",
+            base_sha=sha,
+            head_sha=sha,
+            node_manager_archive=archive,
+        )
+    assert not (tmp_path / "st_nested_ws_nm" / "node-build" / "target-view").exists()
+    assert not list((tmp_path / "st_nested_ws_nm" / "node-build").glob(".target-view-*"))
+    nested_ws_nm.rmdir()
+    (repo / "tests").rmdir()
+
+    # Unsupported .pnpmfile.cjs hook must fail closed.
+    git("reset", "--hard", sha)
+    (repo / ".pnpmfile.cjs").write_text("module.exports = {};\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="package hook"):
+        runtime.node_runtime_plan(
+            storage=tmp_path / "st5",
+            target=repo,
+            platform=ROOT,
+            evidence=tmp_path / "w5" / "evidence",
+            base_sha=sha,
+            head_sha=sha,
+            node_manager_archive=archive,
+        )
+
+
+def test_has_committed_entry_fails_closed_without_git_metadata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Missing .git metadata with a supplied revision must fail closed, never report absence."""
+    runtime = load_module(RUNTIME, "runtime_missing_git_metadata")
+    non_git = tmp_path / "non_git"
+    non_git.mkdir()
+    assert runtime._has_committed_entry(non_git, None, "pnpm-workspace.yaml") is False
+    with pytest.raises(ValueError, match="requires repository metadata"):
+        runtime._has_committed_entry(non_git, "a" * 40, "pnpm-workspace.yaml")
+
+    (non_git / "package.json").write_text(json.dumps({"packageManager": "npm@10.9.2"}), encoding="utf-8")
+    (non_git / "package-lock.json").write_text(
+        json.dumps({"name": "fixture", "lockfileVersion": 3, "packages": {"": {}}}),
+        encoding="utf-8",
+    )
+    fake_verifier = type("Verifier", (), {"load_node_policy_from_base": staticmethod(lambda _t, _b: {"version": 1})})
+    monkeypatch.setattr(runtime, "_verifier_module", lambda: fake_verifier)
+    with pytest.raises(ValueError, match="requires repository metadata"):
+        runtime.node_runtime_plan(
+            storage=tmp_path / "storage",
+            target=non_git,
+            platform=ROOT,
+            evidence=tmp_path / "work" / "evidence",
+            base_sha="a" * 40,
+        )
+
+
+def test_atomic_staging_publication_preserves_concurrently_created_empty_destination(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty destination created right before publication must never be replaced on Linux or Windows."""
+    runtime = load_module(RUNTIME, "runtime_exclusive_publish")
+    verifier = load_module(ROOT / "scripts" / "verify_runtime_evidence.py", "verifier_exclusive_publish")
+
+    # 1. _extract_payload: create empty destination inside validate_bundle right before publication.
+    extract_src = tmp_path / "extract_src"
+    extract_src.mkdir()
+    (extract_src / "node-test.tap").write_text("TAP version 13\n1..1\nok 1 - pass\n", encoding="utf-8")
+    extract_dst = tmp_path / "extract_out" / "evidence"
+    created_inodes: dict[str, int] = {}
+    real_validate = verifier.validate_bundle
+    validate_calls = 0
+
+    def race_validate(root: Path, allowlist: set[str]) -> object:
+        nonlocal validate_calls
+        validate_calls += 1
+        result = real_validate(root, allowlist)
+        if validate_calls == 2:
+            extract_dst.mkdir()
+            created_inodes["extract"] = extract_dst.stat().st_ino
+        return result
+
+    monkeypatch.setattr(verifier, "validate_bundle", race_validate)
+    with pytest.raises(ValueError, match="already exists"):
+        runtime._extract_payload(extract_src, extract_dst, {"node-test.tap"}, verifier)
+    assert extract_dst.is_dir() and list(extract_dst.iterdir()) == []
+    if sys.platform == "linux":
+        assert extract_dst.stat().st_ino == created_inodes["extract"]
+    assert list(extract_dst.parent.glob(".evidence-*")) == []
+
+    # 2. _stage_pester: create empty destination right before publication.
+    package = tmp_path / "pester.nupkg"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for rel in runtime.PESTER_FILES:
+            zf.writestr(rel, f"# {rel}\n")
+    raw_pkg = buf.getvalue()
+    package.write_bytes(raw_pkg)
+    monkeypatch.setattr(runtime, "PESTER_PACKAGE_BYTES", len(raw_pkg))
+    monkeypatch.setattr(
+        runtime,
+        "_verifier_module",
+        lambda: type("V", (), {"PESTER_SHA256": hashlib.sha256(raw_pkg).hexdigest()}),
+    )
+    pester_dst = tmp_path / "pester_out" / "modules"
+    real_readable = runtime._make_world_readable_tree
+
+    def race_pester_readable(root: Path) -> None:
+        real_readable(root)
+        pester_dst.mkdir()
+        created_inodes["pester"] = pester_dst.stat().st_ino
+
+    monkeypatch.setattr(runtime, "_make_world_readable_tree", race_pester_readable)
+    with pytest.raises(ValueError, match="already exists"):
+        runtime._stage_pester(package, pester_dst)
+    assert pester_dst.is_dir() and list(pester_dst.iterdir()) == []
+    if sys.platform == "linux":
+        assert pester_dst.stat().st_ino == created_inodes["pester"]
+    assert list(pester_dst.parent.glob(".modules-*")) == []
+
+    # 3. _stage_node_manager: create empty destination right before publication.
+    nm_fx = tmp_path / "nm_fx"
+    nm_fx.mkdir()
+    archive, script, _nm = _build_node_manager_fixture(nm_fx, monkeypatch, runtime, "pnpm@10.4.1")
+    nm_dst = tmp_path / "nm_out" / "verified-node-manager"
+
+    def race_nm_readable(root: Path) -> None:
+        real_readable(root)
+        nm_dst.mkdir()
+        created_inodes["nm"] = nm_dst.stat().st_ino
+
+    monkeypatch.setattr(runtime, "_make_world_readable_tree", race_nm_readable)
+    with pytest.raises(ValueError, match="already exists"):
+        runtime._stage_node_manager("pnpm@10.4.1", archive, nm_dst, script=script)
+    assert nm_dst.is_dir() and list(nm_dst.iterdir()) == []
+    if sys.platform == "linux":
+        assert nm_dst.stat().st_ino == created_inodes["nm"]
+    assert list(nm_dst.parent.glob(".verified-node-manager-*")) == []

@@ -212,6 +212,7 @@ def test_vitest_runner_release_and_integrity_checked_before_planning(
     (target / "package.json").write_text('{"packageManager":"npm@10.9.2"}', encoding="utf-8")
     stub = type("Verifier", (), {"load_node_policy_from_base": staticmethod(lambda *_: policy())})
     monkeypatch.setattr(runtime, "_verifier_module", lambda: stub)
+    monkeypatch.setattr(runtime, "_has_committed_entry", lambda *_args: False)
     for i, (version, integrity) in enumerate(
         [
             ("4.1.11", runtime.VITEST_INTEGRITY),

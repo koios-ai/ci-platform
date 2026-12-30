@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 from types import ModuleType
 
@@ -617,3 +618,218 @@ def test_baseline_profile_executes_structural_validation_and_rejects_malformed_d
     (tmp_path / "config.json").write_text("{broken", encoding="utf-8")
     with pytest.raises(ValueError, match=r"config\.json"):
         module.execute("baseline", tmp_path, lane="deterministic", runner=lambda *args, **kwargs: "")
+
+
+def test_powershell_deterministic_lane_enforces_pester_inventory_when_shas_supplied(tmp_path: Path) -> None:
+    """Catches deleted base tests, symlinks, bad casing, and missing files in the fast lane."""
+    module = load_runner()
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.invalid", "-c", "commit.gpgsign=false", *args],
+            cwd=tmp_path,
+            env=env,
+            text=True,
+            timeout=30,
+        ).strip()
+
+    git("init", "-q")
+    folder = tmp_path / "tests" / "sub"
+    folder.mkdir(parents=True)
+    first = folder / "A.Tests.ps1"
+    first.write_text("Describe 'A' {}", encoding="utf-8")
+    git("add", "tests")
+    git("commit", "-qm", "base")
+    base = git("rev-parse", "HEAD")
+
+    second = folder / "B.Tests.ps1"
+    second.write_text("Describe 'B' {}", encoding="utf-8")
+    git("add", "tests")
+    git("commit", "-qm", "add second test")
+    head = git("rev-parse", "HEAD")
+
+    assert module.plan("powershell", tmp_path, base_sha=base, head_sha=head) == []
+    module.execute("powershell", tmp_path, base_sha=base, head_sha=head, runner=lambda *a, **kw: "")
+
+    with pytest.raises(ValueError, match="both base_sha and head_sha"):
+        module.plan("powershell", tmp_path, base_sha=base)
+    with pytest.raises(ValueError, match="both base_sha and head_sha"):
+        module.plan("powershell", tmp_path, head_sha=head)
+    with pytest.raises(ValueError, match="protected Pester"):
+        module.plan("powershell", tmp_path, base_sha=head, head_sha=base)
+    with pytest.raises(ValueError, match="revision"):
+        module.plan("powershell", tmp_path, base_sha=base, head_sha="HEAD")
+
+    # Deleting a committed head test on disk must fail closed before container launch.
+    second.unlink()
+    with pytest.raises(ValueError, match="unavailable"):
+        module.plan("powershell", tmp_path, base_sha=base, head_sha=head)
+    second.write_text("Describe 'B' {}", encoding="utf-8")
+
+    # Ambiguous casing in committed head must be rejected.
+    (folder / "other.tests.ps1").write_text("Describe 'bad' {}", encoding="utf-8")
+    git("add", "tests")
+    git("commit", "-qm", "bad casing")
+    bad_case = git("rev-parse", "HEAD")
+    with pytest.raises(ValueError, match="unsupported Pester"):
+        module.plan("powershell", tmp_path, base_sha=base, head_sha=bad_case)
+
+    # Tracked symlink under tests/*.Tests.ps1 must be rejected.
+    git("reset", "--hard", head)
+    oid = git("rev-parse", "HEAD:tests/sub/A.Tests.ps1")
+    git("update-index", "--add", "--cacheinfo", f"120000,{oid},tests/sub/Link.Tests.ps1")
+    git("commit", "-qm", "tracked symlink")
+    symlink_head = git("rev-parse", "HEAD")
+    with pytest.raises(ValueError, match="unsupported Pester"):
+        module.plan("powershell", tmp_path, base_sha=base, head_sha=symlink_head)
+
+
+def test_powershell_plan_without_shas_rejects_symlinks_and_bad_casing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches local fallback planning accepting symlinked or mis-cased PowerShell test files."""
+    module = load_runner()
+    test_file = tmp_path / "tests" / "Example.Tests.ps1"
+    test_file.parent.mkdir()
+    test_file.write_text("Describe 'x' {}", encoding="utf-8")
+    original = Path.is_symlink
+    monkeypatch.setattr(Path, "is_symlink", lambda self: self == test_file or original(self))
+    with pytest.raises(ValueError, match="non-symlink"):
+        module.plan("powershell", tmp_path)
+    monkeypatch.setattr(Path, "is_symlink", original)
+
+    # Mis-cased suffix must be rejected consistently on both Windows and Linux.
+    bad_case = tmp_path / "tests" / "Other.tests.ps1"
+    bad_case.write_text("Describe 'y' {}", encoding="utf-8")
+    with pytest.raises(ValueError, match="unsupported Pester test path"):
+        module.plan("powershell", tmp_path)
+    bad_case.unlink()
+
+    # Mis-cased top-level Tests/ directory must be rejected even on case-insensitive filesystems.
+    upper_root = tmp_path / "upper_case_repo"
+    (upper_root / "Tests").mkdir(parents=True)
+    (upper_root / "Tests" / "Example.Tests.ps1").write_text("Describe 'x' {}", encoding="utf-8")
+    with pytest.raises(ValueError, match="under tests/"):
+        module.plan("powershell", upper_root)
+
+    # Case-insensitive collision on case-sensitive filesystems must be rejected.
+    probe_lower = tmp_path / "case_probe_file"
+    probe_lower.write_text("a", encoding="utf-8")
+    case_sensitive = not (tmp_path / "CASE_PROBE_FILE").exists()
+    probe_lower.unlink()
+    if case_sensitive:
+        collision = tmp_path / "tests" / "example.Tests.ps1"
+        collision.write_text("Describe 'z' {}", encoding="utf-8")
+        with pytest.raises(ValueError, match="case-insensitive path collision"):
+            module.plan("powershell", tmp_path)
+        collision.unlink()
+
+    # Inaccessible nested directory alongside a valid test must fail closed, never be silently omitted.
+    nested = tmp_path / "tests" / "restricted"
+    nested.mkdir()
+    real_iterdir = Path.iterdir
+
+    def deny_nested(self: Path) -> object:
+        if self == nested:
+            raise PermissionError("simulated unreadable directory")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", deny_nested)
+    with pytest.raises(ValueError, match="unreadable"):
+        module.plan("powershell", tmp_path)
+    monkeypatch.setattr(Path, "iterdir", real_iterdir)
+
+    if os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() != 0:
+        nested.chmod(0o000)
+        try:
+            with pytest.raises(ValueError, match="unreadable"):
+                module.plan("powershell", tmp_path)
+        finally:
+            nested.chmod(0o700)
+
+    # Metadata lookup (lstat) failure on a nested entry alongside a valid test must fail closed.
+    real_lstat = Path.lstat
+
+    def deny_lstat(self: Path) -> os.stat_result:
+        if self == nested:
+            raise PermissionError("simulated metadata lookup failure")
+        return real_lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", deny_lstat)
+    with pytest.raises(ValueError, match="unreadable"):
+        module.plan("powershell", tmp_path)
+    monkeypatch.setattr(Path, "lstat", real_lstat)
+
+    # Symlinked nested directory under tests/ must fail closed.
+    monkeypatch.setattr(Path, "is_symlink", lambda self: self == nested or original(self))
+    with pytest.raises(ValueError, match="non-symlink"):
+        module.plan("powershell", tmp_path)
+    monkeypatch.setattr(Path, "is_symlink", original)
+    nested.rmdir()
+
+    # Windows directory junctions (root tests/ and nested tests/<dir>) must fail closed.
+    junction_target = tmp_path / "external_ps_target"
+    junction_target.mkdir()
+    (junction_target / "Outside.Tests.ps1").write_text("Describe 'out' {}", encoding="utf-8")
+    if sys.platform == "win32":
+        root_junc_repo = tmp_path / "root_junc_repo"
+        root_junc_repo.mkdir()
+        root_junc = root_junc_repo / "tests"
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(root_junc), str(junction_target)],
+            check=True,
+            capture_output=True,
+        )
+        try:
+            with pytest.raises(ValueError, match="non-junction"):
+                module.plan("powershell", root_junc_repo)
+        finally:
+            os.rmdir(root_junc)
+
+        nested_junc = tmp_path / "tests" / "linked_sub"
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(nested_junc), str(junction_target)],
+            check=True,
+            capture_output=True,
+        )
+        try:
+            with pytest.raises(ValueError, match="non-junction"):
+                module.plan("powershell", tmp_path)
+        finally:
+            os.rmdir(nested_junc)
+    else:
+        original_is_junction = getattr(Path, "is_junction", None)
+
+        def fake_root_junction(self: Path) -> bool:
+            if self == tmp_path / "tests":
+                return True
+            return bool(original_is_junction(self)) if original_is_junction is not None else False
+
+        monkeypatch.setattr(Path, "is_junction", fake_root_junction, raising=False)
+        with pytest.raises(ValueError, match="non-junction"):
+            module.plan("powershell", tmp_path)
+        sub_dir = tmp_path / "tests" / "linked_sub"
+        sub_dir.mkdir()
+
+        def fake_sub_junction(self: Path) -> bool:
+            if self == sub_dir:
+                return True
+            return bool(original_is_junction(self)) if original_is_junction is not None else False
+
+        monkeypatch.setattr(Path, "is_junction", fake_sub_junction, raising=False)
+        with pytest.raises(ValueError, match="non-junction"):
+            module.plan("powershell", tmp_path)
+        if original_is_junction is not None:
+            monkeypatch.setattr(Path, "is_junction", original_is_junction)
+        else:
+            monkeypatch.delattr(Path, "is_junction", raising=False)
+        sub_dir.rmdir()
+
+    # Incremental 512-file limit must fail closed as soon as the 513th test file is encountered.
+    many_root = tmp_path / "many_tests"
+    (many_root / "tests").mkdir(parents=True)
+    for idx in range(513):
+        (many_root / "tests" / f"T{idx:03d}.Tests.ps1").write_text("Describe 'x' {}", encoding="utf-8")
+    with pytest.raises(ValueError, match="bounded non-empty"):
+        module.plan("powershell", many_root)
