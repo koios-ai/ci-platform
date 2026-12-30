@@ -580,8 +580,9 @@ def validate_consumer_test_policy_template(root: Path) -> None:
     )
     if errors:
         raise ValueError(f"consumer test policy template violates schema: {errors[0].message}")
-    parsed = validate_test_policy(parse_policy_bytes(raw))
-    if "accepted_limits" in parsed:
+    raw_policy = parse_policy_bytes(raw)
+    validate_test_policy(raw_policy)
+    if "accepted_limits" in raw_policy:
         raise ValueError("consumer test policy template must not set accepted_limits")
 
 

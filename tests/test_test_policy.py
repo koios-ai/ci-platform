@@ -1192,6 +1192,54 @@ def test_runner_junit_parser_refuses_document_types_in_all_encodings(
         runner._junit_counts(malformed)
 
 
+def test_runner_junit_counts_rejects_oversized_symlink_and_non_regular_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catches oversized, empty, symlinked, or non-regular JUnit evidence paths."""
+    runner = load_module(RUNNER_SCRIPT, "run_test_policy_file_safety")
+    valid = tmp_path / "valid.xml"
+    valid.write_text(
+        '<?xml version="1.0" encoding="utf-8"?><testsuite tests="1" failures="0" errors="0" skipped="0"/>',
+        encoding="utf-8",
+    )
+
+    directory = tmp_path / "not-a-file"
+    directory.mkdir()
+    with pytest.raises(ValueError, match="missing"):
+        runner._junit_counts(directory)
+
+    empty = tmp_path / "empty.xml"
+    empty.write_bytes(b"")
+    with pytest.raises(ValueError, match="unsafe XML"):
+        runner._junit_counts(empty)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runner, "MAX_JUNIT_BYTES", 32)
+        with pytest.raises(ValueError, match="unsafe XML"):
+            runner._junit_counts(valid)
+
+    original_is_symlink = runner.pathlib.Path.is_symlink
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            runner.pathlib.Path,
+            "is_symlink",
+            lambda candidate: candidate == valid or original_is_symlink(candidate),
+        )
+        with pytest.raises(ValueError, match="missing"):
+            runner._junit_counts(valid)
+
+    if sys.platform != "win32":
+        link = tmp_path / "link.xml"
+        link.symlink_to(valid)
+        with pytest.raises(ValueError, match="missing"):
+            runner._junit_counts(link)
+        with monkeypatch.context() as patch:
+            patch.setattr(runner.pathlib.Path, "is_symlink", lambda _candidate: False)
+            with pytest.raises(ValueError, match="missing"):
+                runner._junit_counts(link)
+
+
 @pytest.mark.parametrize("attack", ["delete", "modify"])
 def test_isolated_pytest_fails_if_target_tampers_with_staged_config(
     tmp_path: Path,

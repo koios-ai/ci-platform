@@ -254,6 +254,29 @@ def test_validator_accepts_the_shipped_contract(tmp_path: Path) -> None:
                         "schema": [],
                     },
                     "unexpected_skip_policy": "fail",
+                    "accepted_limits": [],
+                }
+            ),
+            "accepted_limits",
+        ),
+        (
+            json.dumps(
+                {
+                    "version": 1,
+                    "test_roots": [],
+                    "marker_exclusions": [],
+                    "registered_markers": [],
+                    "protected_support_files": [],
+                    "disabled_plugins": [],
+                    "coverage_sources": [],
+                    "critical_tests": {
+                        "leakage": [],
+                        "lineage": [],
+                        "model": [],
+                        "parity": [],
+                        "schema": [],
+                    },
+                    "unexpected_skip_policy": "fail",
                     "accepted_limits": [
                         {
                             "id": "in-process-test-completion",
