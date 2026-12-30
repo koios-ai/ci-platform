@@ -290,7 +290,15 @@ def test_a_protected_tool_file_may_not_change(target: Target, name: str, change:
     assert f"without an audited platform migration: {name}" in result.stderr
 
 
-@pytest.mark.parametrize("name", ["quality_debt.yml", "ruff.toml", ".github/ci-platform-test-policy.json"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "quality_debt.yml",
+        "ruff.toml",
+        ".github/ci-platform-test-policy.json",
+        ".github/ci-platform-node-test-policy.json",
+    ],
+)
 def test_policy_files_must_be_ordinary_files(target: Target, name: str) -> None:
     base = target.commit()
     (target.root / name).unlink(missing_ok=True)
@@ -405,3 +413,317 @@ def test_gate_command_compares_the_head_with_the_protected_base(target: Target, 
     assert (result.returncode != 0) is weaken, result.stderr
     if weaken:
         assert "critical_tests.leakage removed protected entries" in result.stderr
+
+
+def sample_node_v1_policy() -> dict[str, Any]:
+    return {
+        "version": 1,
+        "adapter": "node-test",
+        "test_files": ["tests/a.test.mjs"],
+        "unexpected_skip_policy": "fail",
+    }
+
+
+def sample_node_v2_policy() -> dict[str, Any]:
+    return {
+        "version": 2,
+        "adapter": "vitest",
+        "test_files": ["tests/a.test.mjs"],
+        "vitest_files": {"tests/unit.test.ts": 2},
+        "unexpected_skip_policy": "fail",
+    }
+
+
+def materialize_node_tests(root: Path) -> None:
+    (root / "tests").mkdir(exist_ok=True)
+    for relative in (
+        "tests/a.test.mjs",
+        "tests/b.test.mjs",
+        "tests/unit.test.ts",
+        "tests/extra.spec.tsx",
+    ):
+        (root / relative).write_text("// synthetic test fixture\n", encoding="utf-8")
+
+
+def test_node_policy_non_regression_allows_expansions_and_v1_to_v2_upgrade(tmp_path: Path) -> None:
+    module = load_module("policy_non_regression_node_ratchet")
+    materialize_node_tests(tmp_path)
+
+    v1 = sample_node_v1_policy()
+    v1_expanded = {**v1, "test_files": ["tests/a.test.mjs", "tests/b.test.mjs"]}
+    module.validate_node_policy_non_regression(policy_bytes(v1), policy_bytes(v1), root=tmp_path)
+    module.validate_node_policy_non_regression(policy_bytes(v1), policy_bytes(v1_expanded), root=tmp_path)
+
+    v2 = sample_node_v2_policy()
+    module.validate_node_policy_non_regression(policy_bytes(v1), policy_bytes(v2), root=tmp_path)
+
+    v2_vitest_only = {**v2, "test_files": []}
+    module.validate_node_policy_non_regression(
+        policy_bytes(v2_vitest_only), policy_bytes(v2_vitest_only), root=tmp_path
+    )
+    module.validate_node_policy_non_regression(policy_bytes(v2_vitest_only), policy_bytes(v2), root=tmp_path)
+
+    v2_expanded = {
+        **v2,
+        "test_files": ["tests/a.test.mjs", "tests/b.test.mjs"],
+        "vitest_files": {"tests/unit.test.ts": 3, "tests/extra.spec.tsx": 1},
+    }
+    base_digest, head_digest = module.validate_node_policy_non_regression(
+        policy_bytes(v2), policy_bytes(v2_expanded), root=tmp_path
+    )
+    assert base_digest != head_digest
+    assert module.validate_head_node_policy(policy_bytes(v1), root=tmp_path)
+    assert module.validate_head_node_policy(policy_bytes(v2), root=tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("base_factory", "head_raw_builder", "message"),
+    [
+        (
+            sample_node_v2_policy,
+            lambda: policy_bytes(sample_node_v1_policy()),
+            "version downgraded from 2 to 1",
+        ),
+        (
+            sample_node_v1_policy,
+            lambda: policy_bytes({**sample_node_v1_policy(), "test_files": ["tests/b.test.mjs"]}),
+            "node_test_policy.test_files removed protected entries",
+        ),
+        (
+            sample_node_v1_policy,
+            lambda: policy_bytes({**sample_node_v2_policy(), "test_files": []}),
+            "node_test_policy.test_files removed protected entries",
+        ),
+        (
+            sample_node_v2_policy,
+            lambda: policy_bytes({**sample_node_v2_policy(), "test_files": []}),
+            "node_test_policy.test_files removed protected entries",
+        ),
+        (
+            sample_node_v2_policy,
+            lambda: policy_bytes({**sample_node_v2_policy(), "vitest_files": {"tests/extra.spec.tsx": 2}}),
+            "node_test_policy.vitest_files removed protected entries",
+        ),
+        (
+            sample_node_v2_policy,
+            lambda: policy_bytes({**sample_node_v2_policy(), "vitest_files": {"tests/unit.test.ts": 1}}),
+            "assertion minimum decreased from 2 to 1",
+        ),
+        (
+            sample_node_v2_policy,
+            lambda: policy_bytes({**sample_node_v2_policy(), "adapter": "node-test"}),
+            "open or unsupported schema",
+        ),
+        (
+            sample_node_v1_policy,
+            lambda: policy_bytes({**sample_node_v1_policy(), "adapter": "vitest"}),
+            "open or unsupported schema",
+        ),
+        (
+            sample_node_v2_policy,
+            lambda: policy_bytes({**sample_node_v2_policy(), "unexpected_skip_policy": "allow"}),
+            "fail unexpected skips",
+        ),
+        (
+            sample_node_v2_policy,
+            lambda: policy_bytes({**sample_node_v2_policy(), "extra": True}),
+            "open or unsupported schema",
+        ),
+        (
+            sample_node_v2_policy,
+            lambda: b'{"version": 2, "adapter": "vitest", "test_files": ["tests/a.test.mjs"], '
+            b'"vitest_files": {"tests/unit.test.ts": 2, "tests/unit.test.ts": 1}, "unexpected_skip_policy": "fail"}',
+            "duplicate JSON key",
+        ),
+        (
+            sample_node_v2_policy,
+            lambda: b'{"version": 2, "adapter": "vitest", "test_files": ["tests/a.test.mjs"], '
+            b'"vitest_files": {"tests/unit.test.ts": NaN}, "unexpected_skip_policy": "fail"}',
+            "non-standard JSON constant",
+        ),
+        (
+            sample_node_v2_policy,
+            lambda: b'{"version": 2.0, "adapter": "vitest", "test_files": ["tests/a.test.mjs"], '
+            b'"vitest_files": {"tests/unit.test.ts": 2}, "unexpected_skip_policy": "fail"}',
+            "version is unsupported",
+        ),
+        (
+            sample_node_v2_policy,
+            lambda: b'{"version": 2, "adapter": "vitest", "test_files": ["tests/a.test.mjs"], '
+            b'"vitest_files": {"tests/unit.test.ts": true}, "unexpected_skip_policy": "fail"}',
+            "invalid Vitest file inventory",
+        ),
+        (
+            sample_node_v2_policy,
+            lambda: b"{not-json",
+            "not valid UTF-8 JSON",
+        ),
+        (
+            sample_node_v2_policy,
+            lambda: b"",
+            "empty or exceeds the policy size limit",
+        ),
+        (
+            sample_node_v2_policy,
+            lambda: b"[]",
+            "root must be an object",
+        ),
+    ],
+)
+def test_node_policy_non_regression_rejects_weakening_and_malformed_head(
+    tmp_path: Path,
+    base_factory: Any,
+    head_raw_builder: Any,
+    message: str,
+) -> None:
+    module = load_module("policy_non_regression_node_reject")
+    materialize_node_tests(tmp_path)
+    with pytest.raises(ValueError, match=message):
+        module.validate_node_policy_non_regression(
+            policy_bytes(base_factory()),
+            head_raw_builder(),
+            root=tmp_path,
+        )
+
+
+def test_node_policy_rejects_oversized_missing_directory_symlink_and_untracked_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = load_module("policy_non_regression_node_files")
+    materialize_node_tests(tmp_path)
+    valid = sample_node_v2_policy()
+
+    oversized = b" " * (module.MAX_POLICY_BYTES + 1)
+    with pytest.raises(ValueError, match="exceeds the policy size limit"):
+        module.validate_head_node_policy(oversized, root=tmp_path)
+
+    (tmp_path / "tests/unit.test.ts").unlink()
+    with pytest.raises(ValueError, match="absent or non-regular"):
+        module.validate_head_node_policy(policy_bytes(valid), root=tmp_path)
+
+    (tmp_path / "tests/unit.test.ts").mkdir()
+    with pytest.raises(ValueError, match="absent or non-regular"):
+        module.validate_head_node_policy(policy_bytes(valid), root=tmp_path)
+    (tmp_path / "tests/unit.test.ts").rmdir()
+    (tmp_path / "tests/unit.test.ts").write_text("// restored\n", encoding="utf-8")
+
+    target_file = (tmp_path / "tests/unit.test.ts").resolve()
+    original_is_symlink = Path.is_symlink
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "is_symlink", lambda self: self == target_file or original_is_symlink(self))
+        with pytest.raises(ValueError, match="absent or non-regular"):
+            module.validate_head_node_policy(policy_bytes(valid), root=tmp_path)
+
+    if sys.platform != "win32":
+        (tmp_path / "tests/unit.test.ts").unlink()
+        (tmp_path / "tests/unit.test.ts").symlink_to(tmp_path / "tests/extra.spec.tsx")
+        with pytest.raises(ValueError, match="absent or non-regular"):
+            module.validate_head_node_policy(policy_bytes(valid), root=tmp_path)
+        (tmp_path / "tests/unit.test.ts").unlink()
+        (tmp_path / "tests/unit.test.ts").write_text("// restored\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="absent or non-regular"):
+        module.validate_head_node_policy(
+            policy_bytes(valid),
+            root=tmp_path,
+            head_tree={"tests/a.test.mjs": ("100644", "0" * 40)},
+        )
+
+    with pytest.raises(ValueError, match="absent or non-regular"):
+        module.validate_head_node_policy(
+            policy_bytes(valid),
+            root=tmp_path,
+            head_tree={
+                "tests/a.test.mjs": ("100644", "0" * 40),
+                "tests/unit.test.ts": ("120000", "0" * 40),
+            },
+        )
+
+
+def test_repository_policy_end_to_end_node_policy_lifecycle(target: Target) -> None:
+    materialize_node_tests(target.root)
+    base_no_node = target.commit()
+
+    # Absent in base and head stays green with absent digests.
+    clean_absent = target.compare(base_no_node, base_no_node)
+    assert clean_absent.returncode == 0, clean_absent.stderr
+    summary_absent = json.loads(target.output.read_text(encoding="utf-8"))
+    assert summary_absent["base_node_test_policy_digest"] == summary_absent["head_node_test_policy_digest"]
+
+    # Newly added invalid head policy is rejected.
+    target.write(".github/ci-platform-node-test-policy.json", json.dumps({"version": 1}))
+    bad_first = target.compare(base_no_node, target.commit())
+    assert bad_first.returncode != 0
+    assert "open or unsupported schema" in bad_first.stderr
+
+    # Newly added policy referencing an untracked file present only on disk is rejected.
+    (target.root / "tests/untracked.mjs").write_text("// untracked\n", encoding="utf-8")
+    target.write(
+        ".github/ci-platform-node-test-policy.json",
+        json.dumps({**sample_node_v1_policy(), "test_files": ["tests/a.test.mjs", "tests/untracked.mjs"]}),
+    )
+    target.git("add", ".github/ci-platform-node-test-policy.json")
+    target.git("commit", "--quiet", "-m", "add policy without tracking new test file")
+    untracked_head = target.git("rev-parse", "HEAD")
+    bad_untracked = target.compare(base_no_node, untracked_head)
+    assert bad_untracked.returncode != 0
+    assert "absent or non-regular" in bad_untracked.stderr
+    (target.root / "tests/untracked.mjs").unlink()
+
+    # Newly added valid v1 policy passes.
+    target.write(".github/ci-platform-node-test-policy.json", json.dumps(sample_node_v1_policy()))
+    base_v1 = target.commit()
+    ok_first_v1 = target.compare(base_no_node, base_v1)
+    assert ok_first_v1.returncode == 0, ok_first_v1.stderr
+
+    # Upgrading v1 -> v2 while keeping base test_files and adding tracked vitest_files passes.
+    target.write(".github/ci-platform-node-test-policy.json", json.dumps(sample_node_v2_policy()))
+    base_v2 = target.commit()
+    ok_upgrade = target.compare(base_v1, base_v2)
+    assert ok_upgrade.returncode == 0, ok_upgrade.stderr
+
+    # Expanding v2 (adding test_files + vitest_files + raising minimum) passes.
+    expanded_v2 = {
+        **sample_node_v2_policy(),
+        "test_files": ["tests/a.test.mjs", "tests/b.test.mjs"],
+        "vitest_files": {"tests/unit.test.ts": 4, "tests/extra.spec.tsx": 1},
+    }
+    target.write(".github/ci-platform-node-test-policy.json", json.dumps(expanded_v2))
+    ok_expand = target.compare(base_v2, target.commit())
+    assert ok_expand.returncode == 0, ok_expand.stderr
+
+    # Downgrading v2 -> v1 is rejected.
+    target.write(".github/ci-platform-node-test-policy.json", json.dumps(sample_node_v1_policy()))
+    bad_downgrade = target.compare(base_v2, target.commit())
+    assert bad_downgrade.returncode != 0
+    assert "version downgraded from 2 to 1" in bad_downgrade.stderr
+
+    # Lowering Vitest assertion minimum is rejected.
+    target.write(
+        ".github/ci-platform-node-test-policy.json",
+        json.dumps({**sample_node_v2_policy(), "vitest_files": {"tests/unit.test.ts": 1}}),
+    )
+    bad_min = target.compare(base_v2, target.commit())
+    assert bad_min.returncode != 0
+    assert "assertion minimum decreased from 2 to 1" in bad_min.stderr
+
+    # Oversized head policy blob is rejected by _git_blob.
+    target.write(".github/ci-platform-node-test-policy.json", " " * (256 * 1024 + 1))
+    bad_size = target.compare(base_v2, target.commit())
+    assert bad_size.returncode != 0
+    assert "exceeds the policy size limit" in bad_size.stderr
+
+    # Deleting a referenced test file while keeping policy unchanged is rejected.
+    target.write(".github/ci-platform-node-test-policy.json", json.dumps(sample_node_v2_policy()))
+    (target.root / "tests/unit.test.ts").unlink()
+    bad_missing_file = target.compare(base_v2, target.commit())
+    assert bad_missing_file.returncode != 0
+    assert "absent or non-regular" in bad_missing_file.stderr
+    (target.root / "tests/unit.test.ts").write_text("// restored\n", encoding="utf-8")
+
+    # Removing Node test policy from head when present on base is rejected.
+    (target.root / ".github/ci-platform-node-test-policy.json").unlink()
+    bad_removed = target.compare(base_v2, target.commit())
+    assert bad_removed.returncode != 0
+    assert "Node test policy was removed" in bad_removed.stderr

@@ -8,6 +8,7 @@ import json
 import os
 import pathlib
 import re
+import stat
 import subprocess
 import tomllib
 from collections.abc import Mapping
@@ -20,6 +21,7 @@ from test_policy import (
     parse_policy_bytes,
     validate_test_policy,
 )
+from verify_runtime_evidence import NODE_POLICY_PATH, validate_node_policy
 
 FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 QUALITY_DEBT_PATH = "quality_debt.yml"
@@ -227,6 +229,121 @@ def validate_test_policy_non_regression(
     return canonical_policy_digest(base), canonical_policy_digest(head)
 
 
+def _parse_node_policy_bytes(raw: bytes, name: str) -> dict[str, Any]:
+    if not raw or len(raw) > MAX_POLICY_BYTES:
+        raise ValueError(f"{name} is empty or exceeds the policy size limit")
+
+    def reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        value: dict[str, Any] = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError(f"{name} contains a duplicate JSON key: {key}")
+            value[key] = item
+        return value
+
+    def reject_constant(token: str) -> Any:
+        raise ValueError(f"{name} contains a non-standard JSON constant: {token}")
+
+    try:
+        decoded = raw.decode("utf-8")
+        value = json.loads(
+            decoded,
+            object_pairs_hook=reject_duplicates,
+            parse_constant=reject_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"{name} is not valid UTF-8 JSON") from error
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{name} root must be an object")
+    return validate_node_policy(value)
+
+
+def _canonical_node_policy_digest(policy: Mapping[str, Any]) -> str:
+    payload = (json.dumps(policy, ensure_ascii=True, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _validate_node_policy_files(
+    policy: Mapping[str, Any],
+    root: pathlib.Path,
+    *,
+    tracked_tree: Mapping[str, tuple[str, str]] | None = None,
+) -> None:
+    resolved_root = root.resolve()
+    if not resolved_root.is_dir():
+        raise ValueError("Node test policy repository root is unavailable")
+    missing: list[str] = []
+    for relative in [*policy["test_files"], *policy.get("vitest_files", {})]:
+        if tracked_tree is not None:
+            entry = tracked_tree.get(relative)
+            if entry is None or entry[0] not in {"100644", "100755"}:
+                missing.append(relative)
+                continue
+        path = resolved_root / pathlib.PurePosixPath(relative)
+        try:
+            metadata = path.lstat()
+            resolved = path.resolve(strict=True)
+        except OSError:
+            missing.append(relative)
+            continue
+        if (
+            path != resolved
+            or path.is_symlink()
+            or not stat.S_ISREG(metadata.st_mode)
+            or resolved_root not in resolved.parents
+        ):
+            missing.append(relative)
+    if missing:
+        raise ValueError(f"declared Node test file is absent or non-regular at the candidate head: {missing}")
+
+
+def validate_head_node_policy(
+    head_raw: bytes,
+    *,
+    root: pathlib.Path,
+    head_tree: Mapping[str, tuple[str, str]] | None = None,
+) -> str:
+    head = _parse_node_policy_bytes(head_raw, "head Node test policy")
+    _validate_node_policy_files(head, root, tracked_tree=head_tree)
+    return _canonical_node_policy_digest(head)
+
+
+def validate_node_policy_non_regression(
+    base_raw: bytes,
+    head_raw: bytes,
+    *,
+    root: pathlib.Path,
+    head_tree: Mapping[str, tuple[str, str]] | None = None,
+) -> tuple[str, str]:
+    base = _parse_node_policy_bytes(base_raw, "protected Node test policy")
+    head = _parse_node_policy_bytes(head_raw, "head Node test policy")
+    if head["version"] < base["version"]:
+        raise ValueError(f"Node test policy version downgraded from {base['version']} to {head['version']}")
+    if head["version"] == base["version"] and head["adapter"] != base["adapter"]:
+        raise ValueError(f"Node test policy adapter changed from {base['adapter']} to {head['adapter']}")
+    _set_non_regression(
+        base["test_files"],
+        head["test_files"],
+        field="node_test_policy.test_files",
+    )
+    base_vitest: Mapping[str, int] = base.get("vitest_files", {})
+    head_vitest: Mapping[str, int] = head.get("vitest_files", {})
+    _set_non_regression(
+        sorted(base_vitest),
+        sorted(head_vitest),
+        field="node_test_policy.vitest_files",
+    )
+    for path in sorted(base_vitest):
+        base_min = base_vitest[path]
+        head_min = head_vitest[path]
+        if head_min < base_min:
+            raise ValueError(
+                f"node_test_policy.vitest_files.{path} assertion minimum decreased from {base_min} to {head_min}"
+            )
+    _validate_node_policy_files(head, root, tracked_tree=head_tree)
+    return _canonical_node_policy_digest(base), _canonical_node_policy_digest(head)
+
+
 def _require_at_least(base: float, head: float, field: str) -> None:
     if head + 1e-9 < base:
         raise ValueError(f"{field} decreased from {base:g} to {head:g}")
@@ -347,6 +464,28 @@ def validate_repository_policy(
         root=root,
     )
 
+    base_node = _git_blob(root, base_sha, NODE_POLICY_PATH, required=False)
+    head_node = _git_blob(root, head_sha, NODE_POLICY_PATH, required=False)
+    if base_node is None:
+        base_node_digest = hashlib.sha256(b"absent\n").hexdigest()
+        if head_node is not None:
+            head_node_digest = validate_head_node_policy(
+                head_node,
+                root=root,
+                head_tree=_tree(root, head_sha),
+            )
+        else:
+            head_node_digest = hashlib.sha256(b"absent\n").hexdigest()
+    else:
+        if head_node is None:
+            raise ValueError("Node test policy was removed")
+        base_node_digest, head_node_digest = validate_node_policy_non_regression(
+            base_node,
+            head_node,
+            root=root,
+            head_tree=_tree(root, head_sha),
+        )
+
     base_quality = _git_blob(root, base_sha, QUALITY_DEBT_PATH, required=False)
     head_quality = _git_blob(root, head_sha, QUALITY_DEBT_PATH, required=False)
     if base_quality is None:
@@ -369,6 +508,8 @@ def validate_repository_policy(
         "head_sha": head_sha,
         "base_test_policy_digest": base_test_digest,
         "head_test_policy_digest": head_test_digest,
+        "base_node_test_policy_digest": base_node_digest,
+        "head_node_test_policy_digest": head_node_digest,
         "base_quality_debt_digest": base_quality_digest,
         "head_quality_debt_digest": head_quality_digest,
         "protected_configs": validate_protected_configs(root, base_sha, head_sha),
