@@ -351,3 +351,76 @@ def test_the_original_error_stays_the_result(
     monkeypatch.setattr(details.secrets, "token_hex", lambda _: 1 / 0)
     with pytest.raises(subprocess.CalledProcessError):
         runtime._run_python_plan(plan, target.parent, target, deadline_ns=deadline)
+
+
+def test_read_result_rejects_directory_without_leaking_fd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    details = load_module("failure_details")
+    folder = tmp_path / "result-dir"
+    folder.mkdir()
+    opened: list[int] = []
+    closed: list[int] = []
+    real_open = os.open
+    real_close = os.close
+
+    def track_open(path: object, flags: int, *args: Any) -> int:
+        fd = real_open(path, flags, *args)  # type: ignore[arg-type]
+        opened.append(fd)
+        return fd
+
+    def track_close(fd: int) -> None:
+        closed.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(details.os, "open", track_open)
+    monkeypatch.setattr(details.os, "close", track_close)
+
+    with pytest.raises(ValueError, match="bounded regular file"):
+        details._read_result(folder)
+    assert closed == opened
+
+
+def test_definitions_refuses_non_regular_target_file(tmp_path: Path) -> None:
+    details = load_module("failure_details")
+    folder = tmp_path / "fake.py"
+    folder.mkdir()
+    assert details._definitions(folder) == {}
+    if sys.platform != "win32":
+        import signal
+
+        real = tmp_path / "real.py"
+        real.write_text("def test_hidden(): ...\n", encoding="utf-8")
+        link = tmp_path / "link.py"
+        link.symlink_to(real)
+        pipe = tmp_path / "pipe.py"
+        os.mkfifo(pipe)
+        assert details._definitions(link) == {}
+
+        class _FifoBlockedError(BaseException):
+            pass
+
+        def _timeout(_signum: int, _frame: Any) -> None:
+            raise _FifoBlockedError("FIFO read blocked")
+
+        previous = signal.signal(signal.SIGALRM, _timeout)
+        signal.alarm(5)
+        try:
+            assert details._definitions(pipe) == {}
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
+
+
+def test_read_regular_bytes_rejects_size_change_during_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    details = load_module("failure_details")
+    sample = tmp_path / "sample.xml"
+    sample.write_bytes(b"<a/>")
+    real_fstat = os.fstat
+
+    class StaleStat:
+        def __init__(self, real: os.stat_result) -> None:
+            self.st_mode = real.st_mode
+            self.st_size = 10
+
+    monkeypatch.setattr(details.os, "fstat", lambda fd: StaleStat(real_fstat(fd)))
+    with pytest.raises(ValueError, match="file size changed"):
+        details._read_regular_bytes(sample, 1024)

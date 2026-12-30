@@ -12,6 +12,8 @@ import http.client
 import json
 import os
 import re
+import ssl
+import stat
 import sys
 import urllib.error
 import urllib.request
@@ -25,10 +27,24 @@ SHA = re.compile(r"[0-9a-f]{40}")
 REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}")
 BASE_BRANCH = "main"
 PLATFORM_REPOSITORY = 1319429979
-WORKFLOW_PATH = re.compile(r"\.github/workflows/merge-gate(?:-[a-z]+)*-v1\.yml")
+WORKFLOW_PATHS = frozenset(
+    {
+        ".github/workflows/merge-gate-v1.yml",
+        ".github/workflows/merge-gate-python-v1.yml",
+        ".github/workflows/merge-gate-node-v1.yml",
+        ".github/workflows/merge-gate-powershell-v1.yml",
+        ".github/workflows/merge-gate-critical-ml-v1.yml",
+    }
+)
 MAX_BODY = 262_144
 MAX_PAGES = 10
+MAX_API_BYTES = 10 * 1024 * 1024
 MAX_EVENT_BYTES = 4 * 1024 * 1024
+MAX_JSON_INT_DIGITS = 100
+MAX_TRAILER_LINE = 65_536
+MAX_TRAILER_BYTES = 65_536
+MAX_CHUNK_FRAMING_BYTES = 262_144
+CHUNK_SIZE = re.compile(rb"[0-9A-Fa-f]{1,16}")
 # Codex is the only review provider. See x-first-release in contract/v1.json.
 READERS = ("codex", "threads")
 CODEX_USER = 199175422
@@ -103,8 +119,194 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         del request, file_pointer, code, message, headers, new_url
 
 
+class _StrictHTTPResponse(http.client.HTTPResponse):
+    """Enforce CRLF chunk delimiters, strict hex chunk sizes, and bounded framing/trailers."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._chunk_framing_bytes = 0
+
+    def _consume_framing(self, size: int) -> None:
+        self._chunk_framing_bytes += size
+        if self._chunk_framing_bytes > MAX_CHUNK_FRAMING_BYTES:
+            self.close()
+            raise http.client.LineTooLong("chunk framing")
+
+    def _read_status(self) -> tuple[str, int, str]:
+        fp = self.fp
+        if fp is None:
+            raise http.client.RemoteDisconnected("Remote end closed connection without response")
+        raw = fp.readline(MAX_TRAILER_LINE + 1)
+        if len(raw) > MAX_TRAILER_LINE:
+            self.close()
+            raise http.client.LineTooLong("status line")
+        if not raw:
+            raise http.client.RemoteDisconnected("Remote end closed connection without response")
+        if not raw.endswith(b"\r\n"):
+            self.close()
+            raise http.client.BadStatusLine("malformed status line")
+        line = raw[:-2].decode("iso-8859-1")
+        parts = line.split(" ", 2)
+        if len(parts) < 2 or not parts[0].startswith("HTTP/") or not re.fullmatch(r"[0-9]{3}", parts[1]):
+            self.close()
+            raise http.client.BadStatusLine("malformed status line")
+        version, status, reason = parts[0], int(parts[1]), parts[2] if len(parts) == 3 else ""
+        if 100 <= status < 200:
+            self.close()
+            raise http.client.HTTPException("unsolicited informational HTTP status")
+        return version, status, reason
+
+    def _read_exact(self, count: int) -> bytes:
+        fp = self.fp
+        if fp is None:
+            raise http.client.IncompleteRead(b"")
+        chunks: list[bytes] = []
+        remaining = count
+        while remaining > 0:
+            part = fp.read(remaining)
+            if not part:
+                self.close()
+                raise http.client.IncompleteRead(b"".join(chunks), remaining)
+            chunks.append(part)
+            remaining -= len(part)
+        return b"".join(chunks)
+
+    def _read_next_chunk_size(self) -> int:
+        fp = self.fp
+        if fp is None:
+            raise http.client.IncompleteRead(b"")
+        budget = min(MAX_TRAILER_LINE, MAX_CHUNK_FRAMING_BYTES - self._chunk_framing_bytes)
+        line = fp.readline(max(budget, 0) + 1)
+        if len(line) > MAX_TRAILER_LINE:
+            self.close()
+            raise http.client.LineTooLong("chunk size")
+        self._consume_framing(len(line))
+        if not line.endswith(b"\r\n"):
+            self.close()
+            raise http.client.IncompleteRead(b"")
+        header = line[:-2].split(b";", 1)[0]
+        if not CHUNK_SIZE.fullmatch(header):
+            self.close()
+            raise ValueError("malformed chunk size")
+        return int(header, 16)
+
+    def _get_chunk_left(self) -> int | None:
+        chunk_left = self.chunk_left
+        if not chunk_left:
+            if chunk_left is not None:
+                delimiter = self._read_exact(2)
+                self._consume_framing(len(delimiter))
+                if delimiter != b"\r\n":
+                    self.close()
+                    raise http.client.HTTPException("malformed chunk delimiter")
+            try:
+                chunk_left = self._read_next_chunk_size()
+            except ValueError as error:
+                raise http.client.IncompleteRead(b"") from error
+            if chunk_left == 0:
+                self._read_and_discard_trailer()
+                self.close()
+                chunk_left = None
+            self.chunk_left = chunk_left
+        return chunk_left
+
+    def _read_and_discard_trailer(self) -> None:
+        fp = self.fp
+        if fp is None:
+            raise http.client.IncompleteRead(b"")
+        total = 0
+        while True:
+            trailer_remaining = MAX_TRAILER_BYTES - total
+            framing_remaining = MAX_CHUNK_FRAMING_BYTES - self._chunk_framing_bytes
+            budget = min(trailer_remaining, framing_remaining)
+            line = fp.readline(max(budget, 0) + 1)
+            total += len(line)
+            if total > MAX_TRAILER_BYTES:
+                self.close()
+                raise http.client.LineTooLong("trailer section")
+            self._consume_framing(len(line))
+            if not line or not line.endswith(b"\r\n"):
+                self.close()
+                raise http.client.IncompleteRead(b"")
+            if line == b"\r\n":
+                break
+
+
+class _StrictHTTPSConnection(http.client.HTTPSConnection):
+    response_class = _StrictHTTPResponse
+
+
+class _StrictHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self) -> None:
+        self._tls_context = ssl.create_default_context()
+        super().__init__(context=self._tls_context)
+
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(_StrictHTTPSConnection, req, context=self._tls_context)
+
+
 def _opener() -> urllib.request.OpenerDirector:
-    return urllib.request.build_opener(_NoRedirect)
+    return urllib.request.build_opener(_StrictHTTPSHandler, _NoRedirect)
+
+
+def _bounded_int(text: str) -> int:
+    if len(text.lstrip("-")) > MAX_JSON_INT_DIGITS:
+        raise ValueError("JSON integer exceeds digit limit")
+    return int(text)
+
+
+def _declared_content_length(response: Any) -> int | None:
+    """Validate HTTP framing headers and refuse ambiguous or unsupported transfer encodings."""
+    headers = getattr(response, "headers", None)
+    is_chunked = bool(getattr(response, "chunked", False))
+    if headers is None:
+        if is_chunked:
+            raise EvidenceError("GitHub API response is malformed")
+        return None
+    if getattr(headers, "defects", ()):
+        raise EvidenceError("GitHub API response is malformed")
+    cl_values = headers.get_all("Content-Length") if hasattr(headers, "get_all") else None
+    if cl_values is None:
+        single_cl = headers.get("Content-Length") if hasattr(headers, "get") else None
+        cl_values = [single_cl] if single_cl is not None else []
+    te_values = headers.get_all("Transfer-Encoding") if hasattr(headers, "get_all") else None
+    if te_values is None:
+        single_te = headers.get("Transfer-Encoding") if hasattr(headers, "get") else None
+        te_values = [single_te] if single_te is not None else []
+    if cl_values and (te_values or is_chunked):
+        raise EvidenceError("GitHub API response is malformed")
+    if te_values or is_chunked:
+        if not te_values or not is_chunked:
+            raise EvidenceError("GitHub API response is malformed")
+        te_tokens: list[str] = []
+        for entry in te_values:
+            if not isinstance(entry, str):
+                raise EvidenceError("GitHub API response is malformed")
+            te_tokens.extend(token.strip().lower() for token in entry.split(","))
+        if te_tokens != ["chunked"]:
+            raise EvidenceError("GitHub API response is malformed")
+        return None
+    if not cl_values:
+        return None
+    max_digits = len(str(MAX_API_BYTES))
+    parsed: set[int] = set()
+    for entry in cl_values:
+        if not isinstance(entry, str):
+            raise EvidenceError("GitHub API response is malformed")
+        for token in entry.split(","):
+            text = token.strip()
+            if not re.fullmatch(r"[0-9]+", text):
+                raise EvidenceError("GitHub API response is malformed")
+            significant = text.lstrip("0") or "0"
+            if len(significant) > max_digits:
+                raise EvidenceError("GitHub API response is oversized")
+            parsed.add(int(significant))
+    if len(parsed) != 1:
+        raise EvidenceError("GitHub API response is malformed")
+    declared = next(iter(parsed))
+    if declared > MAX_API_BYTES:
+        raise EvidenceError("GitHub API response is oversized")
+    return declared
 
 
 def api_request(method: str, path: str, *, token: str, payload: Mapping[str, Any] | None = None) -> Any:
@@ -135,7 +337,35 @@ def api_request(method: str, path: str, *, token: str, payload: Mapping[str, Any
             status = getattr(response, "status", None)
             if type(status) is not int or not 200 <= status < 300:
                 raise RuntimeError("GitHub API returned a malformed HTTP status")
-            return json.loads(response.read().decode("utf-8"))
+            declared_length = _declared_content_length(response)
+            chunks: list[bytes] = []
+            total = 0
+            while total <= MAX_API_BYTES:
+                chunk = response.read(min(65_536, MAX_API_BYTES + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            if total > MAX_API_BYTES:
+                raise EvidenceError("GitHub API response is oversized")
+            remaining = getattr(response, "length", None)
+            if (
+                (type(remaining) is int and remaining > 0)
+                or (declared_length is not None and total != declared_length)
+                or (getattr(response, "chunked", False) and hasattr(response, "isclosed") and not response.isclosed())
+            ):
+                raise EvidenceError("GitHub API response is incomplete")
+            raw = b"".join(chunks)
+            try:
+                return json.loads(
+                    raw.decode("utf-8"),
+                    object_pairs_hook=_unique_object("GitHub API response"),
+                    parse_int=_bounded_int,
+                )
+            except EvidenceError:
+                raise
+            except (UnicodeDecodeError, ValueError, RecursionError) as error:
+                raise EvidenceError("GitHub API response is malformed") from error
     except urllib.error.HTTPError as error:
         if 300 <= error.code < 400:
             raise RuntimeError("GitHub API redirect refused") from error
@@ -157,17 +387,66 @@ def _positive(value: Any) -> bool:
     return type(value) is int and value > 0
 
 
-def _json(raw: str, name: str) -> Mapping[str, Any]:
+def _unique_object(name: str) -> Callable[[list[tuple[str, Any]]], dict[str, Any]]:
     def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result = dict(pairs)
         if len(result) != len(pairs):
             raise EvidenceError(f"{name} repeats a field")
         return result
 
+    return unique
+
+
+def _json(raw: str, name: str) -> Mapping[str, Any]:
     try:
-        return _mapping(json.loads(raw, object_pairs_hook=unique), name)
-    except (json.JSONDecodeError, RecursionError) as error:
+        return _mapping(json.loads(raw, object_pairs_hook=_unique_object(name), parse_int=_bounded_int), name)
+    except EvidenceError:
+        raise
+    except (ValueError, RecursionError) as error:
         raise EvidenceError(f"{name} is malformed") from error
+
+
+def _read_event_json(path: Path) -> Any:
+    """Read one bounded regular event payload without following links or blocking on FIFOs."""
+    if not hasattr(os, "O_NOFOLLOW"):
+        try:
+            pre = path.lstat()
+        except OSError as error:
+            raise EvidenceError("event payload is unavailable") from error
+        if path.is_symlink() or not stat.S_ISREG(pre.st_mode):
+            raise EvidenceError("event payload is not a regular file")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as error:
+        raise EvidenceError("event payload is unavailable") from error
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise EvidenceError("event payload is not a regular file")
+        if metadata.st_size > MAX_EVENT_BYTES:
+            raise EvidenceError("event payload is oversized")
+        chunks: list[bytes] = []
+        total = 0
+        while total <= MAX_EVENT_BYTES:
+            chunk = os.read(descriptor, min(65_536, MAX_EVENT_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > MAX_EVENT_BYTES:
+            raise EvidenceError("event payload is oversized")
+        if total != metadata.st_size:
+            raise EvidenceError("event payload changed during read")
+        raw = b"".join(chunks)
+    finally:
+        os.close(descriptor)
+    try:
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object("event"), parse_int=_bounded_int)
+    except EvidenceError:
+        raise
+    except (UnicodeDecodeError, ValueError, RecursionError) as error:
+        raise EvidenceError("event payload is malformed") from error
 
 
 def read_subject(event: Any, environment: Mapping[str, str]) -> Subject:
@@ -193,7 +472,7 @@ def read_subject(event: Any, environment: Mapping[str, str]) -> Subject:
         or not all(re.fullmatch(r"[1-9][0-9]{0,19}", value) for value in (run, attempt))
     ):
         raise EvidenceError("event identity is malformed")
-    if not SHA.fullmatch(workflow_sha) or not WORKFLOW_PATH.fullmatch(workflow_path):
+    if not SHA.fullmatch(workflow_sha) or workflow_path not in WORKFLOW_PATHS:
         raise EvidenceError("platform workflow identity is malformed")
     return Subject(
         name,
@@ -450,16 +729,28 @@ class Reader:
 
     def pages(self, path: str, key: str | None = None) -> list[Mapping[str, Any]]:
         rows: list[Mapping[str, Any]] = []
+        expected_total: int | None = None
         separator = "&" if "?" in path else "?"
         for page in range(1, MAX_PAGES + 2):
             payload = self.get(f"{path}{separator}per_page=100&page={page}")
-            items = _mapping(payload, "API page").get(key) if key else payload
+            if key:
+                page_map = _mapping(payload, "API page")
+                count = page_map.get("total_count")
+                if type(count) is not int or count < 0:
+                    raise EvidenceError("API pages are incomplete")
+                if expected_total is None:
+                    expected_total = count
+                elif count != expected_total:
+                    raise EvidenceError("API pages are incomplete")
+                items = page_map.get(key)
+            else:
+                items = payload
             if not isinstance(items, list) or not all(isinstance(item, Mapping) for item in items):
                 raise EvidenceError("API page is malformed")
             rows.extend(items)
             # A short page does not prove the end of the list. Only an empty one does.
             if not items:
-                if key and payload.get("total_count") != len(rows):
+                if key and expected_total != len(rows):
                     raise EvidenceError("API pages are incomplete")
                 return rows
         raise EvidenceError("API result exceeds the page limit")
@@ -546,9 +837,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         event_path = Path(os.environ["GITHUB_EVENT_PATH"])
-        if event_path.stat().st_size > MAX_EVENT_BYTES:
-            raise EvidenceError("event payload is oversized")
-        subject = read_subject(json.loads(event_path.read_bytes()), os.environ)
+        subject = read_subject(_read_event_json(event_path), os.environ)
         Reader(os.environ.get("GITHUB_TOKEN", "")).run(subject, args.reader)
     except EvidenceError as error:
         print(f"{args.reader} evidence blocked: {error}", file=sys.stderr)

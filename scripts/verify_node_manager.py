@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import errno
 import hashlib
 import io
 import json
@@ -12,8 +13,9 @@ import shutil
 import stat
 import subprocess
 import tarfile
+import zlib
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 # Public npm ECDSA P-256 key checked against the registry and Corepack on 2026-12-14.
 # SHA256:DhQ8wR5APBvFHLF/+Tc+AYvPOdTpcIDqOhxsBHRwC7U
@@ -22,6 +24,7 @@ REGISTRY_KEY = (
     "YCcNGybJZSCJq/fd7Qa8uuAKtdIkUQtQiEKERhAmE5lMMJhP8OkDOa2g=="
 )
 LIMIT = 8 * 1024 * 1024
+MAX_JSON_INT_DIGITS = 100
 
 
 class Pin(NamedTuple):
@@ -88,13 +91,51 @@ def verify_signature(pin: Pin) -> None:
         raise ValueError("invalid registry signature")
 
 
+class _DuplicateKeyError(ValueError):
+    pass
+
+
+def _bounded_int(text: str) -> int:
+    if len(text.lstrip("-")) > MAX_JSON_INT_DIGITS:
+        raise ValueError("package manifest integer exceeds digit limit")
+    return int(text)
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise _DuplicateKeyError("package manifest repeats a JSON key")
+    return result
+
+
 def _read(path: Path) -> bytes:
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= LIMIT:
-        raise ValueError("expected a bounded regular file")
-    with path.open("rb") as stream:
-        data = stream.read(LIMIT + 1)
-    if len(data) != info.st_size:
+    if not hasattr(os, "O_NOFOLLOW"):
+        pre = path.lstat()
+        if path.is_symlink() or not stat.S_ISREG(pre.st_mode):
+            raise ValueError("expected a bounded regular file")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as error:
+        if error.errno in {errno.ELOOP, errno.EISDIR}:
+            raise ValueError("expected a bounded regular file") from error
+        raise
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= LIMIT:
+            raise ValueError("expected a bounded regular file")
+        chunks: list[bytes] = []
+        total = 0
+        while total <= LIMIT:
+            chunk = os.read(descriptor, min(65_536, LIMIT + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        data = b"".join(chunks)
+    finally:
+        os.close(descriptor)
+    if len(data) != info.st_size or len(data) > LIMIT:
         raise ValueError("file size changed")
     return data
 
@@ -107,7 +148,10 @@ def _member(tar: tarfile.TarFile, name: str) -> bytes:
     if stream is None:
         raise ValueError("unreadable archive member")
     with stream:
-        return stream.read(LIMIT + 1)
+        data = stream.read(LIMIT + 1)
+    if len(data) != matches[0].size or len(data) > LIMIT:
+        raise ValueError("archive member size mismatch")
+    return data
 
 
 def yarn_digest(entry: bytes, script: bytes) -> str:
@@ -140,7 +184,16 @@ def verify(
     if pin.integrity != "sha512-" + base64.b64encode(digest).decode("ascii"):
         raise ValueError("archive digest mismatch")
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
-        manifest = json.loads(_member(tar, "package.json"))
+        try:
+            manifest = json.loads(
+                _member(tar, "package.json").decode("utf-8"),
+                object_pairs_hook=_unique_object,
+                parse_int=_bounded_int,
+            )
+        except _DuplicateKeyError:
+            raise
+        except (UnicodeDecodeError, ValueError, RecursionError) as error:
+            raise ValueError("package manifest is malformed") from error
         if (
             not isinstance(manifest, dict)
             or manifest.get("name") != pin.package
@@ -165,7 +218,7 @@ def main() -> None:
     args = parser.parse_args()
     try:
         digest = verify(args.selector, args.source, args.archive, args.script_source, args.script)
-    except (OSError, ValueError, tarfile.TarError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, EOFError, zlib.error, tarfile.TarError, subprocess.SubprocessError) as exc:
         parser.error(str(exc))
     print(f"{args.selector} sha512.{digest}")
 
