@@ -885,3 +885,308 @@ def test_dependency_inventory_uses_both_regular_blob_sides(tmp_path: Path, opera
         expected = {"add": [dest], "copy": [dest, source], "rename": [dest, source]}.get(operation, [source])
         assert paths == sorted(expected)
         assert result["dependabot_scope_digest"]
+
+
+def test_read_event_json_rejects_non_regular_oversized_and_duplicate_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = load_policy()
+    dup = tmp_path / "dup.json"
+    dup.write_text('{"a": 1, "a": 2}', encoding="utf-8")
+    with pytest.raises(ValueError, match="repeats a JSON key"):
+        module._read_event_json(dup)
+
+    huge = tmp_path / "huge-int.json"
+    huge.write_text('{"n":' + "9" * 200 + "}", encoding="utf-8")
+    with pytest.raises(ValueError, match="malformed"):
+        module._read_event_json(huge)
+
+    shrunk = tmp_path / "shrunk.json"
+    shrunk.write_text("{}", encoding="utf-8")
+    real_fstat = os.fstat
+
+    class StaleStat:
+        def __init__(self, real: os.stat_result) -> None:
+            self.st_mode = real.st_mode
+            self.st_size = 16
+
+    monkeypatch.setattr(module.os, "fstat", lambda fd: StaleStat(real_fstat(fd)))
+    with pytest.raises(ValueError, match="changed during read"):
+        module._read_event_json(shrunk)
+    monkeypatch.undo()
+
+    non_obj = tmp_path / "list.json"
+    non_obj.write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError, match="malformed"):
+        module._read_event_json(non_obj)
+
+    folder = tmp_path / "event-dir"
+    folder.mkdir()
+    with pytest.raises(ValueError, match=r"regular file|unavailable"):
+        module._read_event_json(folder)
+
+    big = tmp_path / "big.json"
+    big.write_bytes(b"{" + b" " * 64 + b"}")
+    monkeypatch.setattr(module, "MAX_EVENT_BYTES", 32)
+    with pytest.raises(ValueError, match="oversized"):
+        module._read_event_json(big)
+
+    if sys.platform != "win32":
+        import signal
+
+        real = tmp_path / "real.json"
+        real.write_text("{}", encoding="utf-8")
+        link = tmp_path / "link.json"
+        link.symlink_to(real)
+        pipe = tmp_path / "pipe.json"
+        os.mkfifo(pipe)
+        with pytest.raises(ValueError, match=r"unavailable|regular file"):
+            module._read_event_json(link)
+
+        class _FifoBlockedError(BaseException):
+            pass
+
+        def _timeout(_signum: int, _frame: object) -> None:
+            raise _FifoBlockedError("FIFO read blocked")
+
+        previous = signal.signal(signal.SIGALRM, _timeout)
+        signal.alarm(5)
+        try:
+            with pytest.raises(ValueError, match="regular file"):
+                module._read_event_json(pipe)
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
+
+
+def test_bounded_git_refuses_missing_pipes_without_assert(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_policy()
+
+    class BrokenProcess:
+        stdout = None
+        stderr = None
+        returncode = 0
+        pid = 0
+
+        def poll(self) -> int:
+            return 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    monkeypatch.setattr(module.subprocess, "Popen", lambda *a, **k: BrokenProcess())
+    with pytest.raises(RuntimeError, match="pipes are unavailable"):
+        module._bounded_git(["git", "status"], cwd=tmp_path, timeout=5, stdout_limit=64)
+
+
+@pytest.mark.parametrize("bad_value", ["ok\ninjected=true", "ok\rinjected=true"])
+def test_main_rejects_multiline_github_output_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_value: str
+) -> None:
+    module = load_policy()
+    event = tmp_path / "event.json"
+    event.write_text("{}", encoding="utf-8")
+    output = tmp_path / "github_output"
+    monkeypatch.setattr(
+        module,
+        "evaluate",
+        lambda _ctx: {
+            "head_sha": HEAD_SHA,
+            "base_sha": BASE_SHA,
+            "profile": "python",
+            "concurrency_group": "g",
+            "admitted": False,
+            "blocker": bad_value,
+            "draft": False,
+            "native": False,
+            "deterministic_status": "required",
+            "security_status": "required",
+            "security_extension_status": "required",
+            "coverage_status": "required",
+            "security_reason": "",
+            "coverage_reason": "",
+            "dependabot_scope_digest": "",
+        },
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "merge_gate_policy.py",
+            "--event-path",
+            str(event),
+            "--event-name",
+            "pull_request",
+            "--workflow-repository",
+            "koios-ai/ci-platform",
+            "--workflow-sha",
+            PLATFORM_SHA,
+            "--workflow-ref",
+            f"koios-ai/ci-platform/.github/workflows/merge-gate-python-v1.yml@{PLATFORM_SHA}",
+            "--workflow-file-path",
+            ".github/workflows/merge-gate-python-v1.yml",
+            "--default-profile",
+            "python",
+            "--github-output",
+            str(output),
+        ],
+    )
+    with pytest.raises(ValueError, match="line break"):
+        module.main()
+    assert not output.exists()
+
+
+def test_append_github_output_rejects_non_regular_target(tmp_path: Path) -> None:
+    module = load_policy()
+    folder = tmp_path / "out-dir"
+    folder.mkdir()
+    with pytest.raises(ValueError, match=r"regular file|unavailable"):
+        module._append_github_output(folder, ["ok=true\n"])
+    if sys.platform != "win32":
+        real = tmp_path / "real-out"
+        real.write_text("", encoding="utf-8")
+        link = tmp_path / "link-out"
+        link.symlink_to(real)
+        with pytest.raises(ValueError, match=r"regular file|unavailable"):
+            module._append_github_output(link, ["ok=true\n"])
+        assert real.read_text(encoding="utf-8") == ""
+
+
+def test_append_github_output_without_nofollow_uses_excl_and_verifies_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = load_policy()
+    monkeypatch.delattr(module.os, "O_NOFOLLOW", raising=False)
+    fresh = tmp_path / "fresh_output"
+    seen_flags: list[int] = []
+    real_open = os.open
+
+    def capture_open(path: object, flags: int, *args: object) -> int:
+        seen_flags.append(flags)
+        return real_open(path, flags, *args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(module.os, "open", capture_open)
+    module._append_github_output(fresh, ["created=true\n"])
+    assert seen_flags[-1] & os.O_EXCL
+    assert fresh.read_bytes() == b"created=true\n"
+
+    # Simulate file replacement between preliminary lstat() and os.open().
+    real_fstat = os.fstat
+
+    class ReplacedStat:
+        def __init__(self, real: os.stat_result) -> None:
+            self.st_mode = real.st_mode
+            self.st_dev = real.st_dev
+            self.st_ino = real.st_ino + 1
+            self.st_size = real.st_size
+
+    monkeypatch.setattr(module.os, "fstat", lambda fd: ReplacedStat(real_fstat(fd)))
+    with pytest.raises(ValueError, match="changed during open"):
+        module._append_github_output(fresh, ["after=true\n"])
+    assert fresh.read_bytes() == b"created=true\n"
+
+
+def test_append_github_output_handles_short_writes_and_closes_fd_on_write_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = load_policy()
+    target = tmp_path / "github_output"
+    target.write_bytes(b"")
+    opened: list[int] = []
+    closed: list[int] = []
+    real_open = os.open
+    real_write = os.write
+    real_close = os.close
+
+    def track_open(path: object, flags: int, *args: object) -> int:
+        fd = real_open(path, flags, *args)  # type: ignore[arg-type]
+        opened.append(fd)
+        return fd
+
+    def track_close(fd: int) -> None:
+        closed.append(fd)
+        real_close(fd)
+
+    def short_write(fd: int, data: object) -> int:
+        return real_write(fd, bytes(data)[:2])  # type: ignore[arg-type]
+
+    monkeypatch.setattr(module.os, "open", track_open)
+    monkeypatch.setattr(module.os, "close", track_close)
+    monkeypatch.setattr(module.os, "write", short_write)
+    module._append_github_output(target, ["a=1\n", "beta=two\n"])
+    assert target.read_bytes() == b"a=1\nbeta=two\n"
+    assert closed == opened
+
+    calls = 0
+
+    def zero_after_partial(fd: int, data: object) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return real_write(fd, bytes(data)[:3])  # type: ignore[arg-type]
+        return 0
+
+    monkeypatch.setattr(module.os, "write", zero_after_partial)
+    with pytest.raises(ValueError, match="write failed"):
+        module._append_github_output(target, ["gamma=three\n"])
+    assert closed == opened
+    assert target.read_bytes() == b"a=1\nbeta=two\n"
+
+    calls = 0
+
+    def error_after_partial(fd: int, data: object) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return real_write(fd, bytes(data)[:3])  # type: ignore[arg-type]
+        raise OSError("simulated write error")
+
+    monkeypatch.setattr(module.os, "write", error_after_partial)
+    with pytest.raises(OSError, match="simulated write error"):
+        module._append_github_output(target, ["delta=four\n"])
+    assert closed == opened
+    assert target.read_bytes() == b"a=1\nbeta=two\n"
+
+    if sys.platform != "win32":
+        assert module.fcntl is not None
+        events: list[tuple[str, int]] = []
+        real_flock = module.fcntl.flock
+        real_fstat = os.fstat
+        real_ftruncate = os.ftruncate
+
+        def trace_flock(fd: int, operation: int) -> None:
+            # Simulate another writer appending right before LOCK_EX is granted.
+            with target.open("ab") as concurrent:
+                concurrent.write(b"peer=1\n")
+            events.append(("flock", operation))
+            real_flock(fd, operation)
+
+        def trace_fstat(fd: int) -> os.stat_result:
+            result = real_fstat(fd)
+            events.append(("fstat", result.st_size))
+            return result
+
+        def trace_ftruncate(fd: int, length: int) -> None:
+            events.append(("ftruncate", length))
+            real_ftruncate(fd, length)
+
+        def trace_close(fd: int) -> None:
+            events.append(("close", fd))
+            track_close(fd)
+
+        calls = 0
+        monkeypatch.setattr(module.fcntl, "flock", trace_flock)
+        monkeypatch.setattr(module.os, "fstat", trace_fstat)
+        monkeypatch.setattr(module.os, "ftruncate", trace_ftruncate)
+        monkeypatch.setattr(module.os, "close", trace_close)
+        monkeypatch.setattr(module.os, "write", error_after_partial)
+
+        with pytest.raises(OSError, match="simulated write error"):
+            module._append_github_output(target, ["epsilon=five\n"])
+        expected_after_peer = b"a=1\nbeta=two\npeer=1\n"
+        assert target.read_bytes() == expected_after_peer
+        names = [name for name, _ in events]
+        assert names == ["fstat", "flock", "fstat", "ftruncate", "close"]
+        assert events[1] == ("flock", module.fcntl.LOCK_EX)
+        assert events[2] == ("fstat", len(expected_after_peer))
+        assert events[3] == ("ftruncate", len(expected_after_peer))

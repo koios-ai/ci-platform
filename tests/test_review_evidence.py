@@ -700,3 +700,234 @@ def test_api_request_accepts_only_a_path_on_the_api_host(monkeypatch: pytest.Mon
     with pytest.raises(ValueError, match="not repository-relative"):
         reader.api_request("GET", path, token="ghs_example")
     assert calls.requests == []
+
+
+def test_api_request_rejects_oversized_and_duplicate_key_responses(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(reader, "MAX_API_BYTES", 32)
+    transport(
+        monkeypatch,
+        (200, {}, b'{"pad":"' + b"x" * 40 + b'"}'),
+        (200, {}, b'{"ok":false,"ok":true}'),
+        (200, {}, b"\xff\xfe"),
+        (200, {"Content-Length": "40"}, b"{}"),
+    )
+    with pytest.raises(reader.EvidenceError, match="oversized"):
+        reader.api_request("GET", "/user", token="ghs_example")
+    with pytest.raises(reader.EvidenceError, match="repeats a field"):
+        reader.api_request("GET", "/user", token="ghs_example")
+    with pytest.raises(reader.EvidenceError, match="malformed"):
+        reader.api_request("GET", "/user", token="ghs_example")
+    with pytest.raises(reader.EvidenceError, match="oversized"):
+        reader.api_request("GET", "/user", token="ghs_example")
+
+
+def test_api_request_rejects_truncated_http_framing_and_huge_json_int(monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.client
+
+    assert any(isinstance(handler, reader._StrictHTTPSHandler) for handler in reader._opener().handlers)
+
+    class FakeSocket:
+        def __init__(self, payload: bytes) -> None:
+            self._buf = io.BytesIO(payload)
+
+        def makefile(self, _mode: str) -> io.BytesIO:
+            return self._buf
+
+    def serve(wire: bytes) -> None:
+        class Opener:
+            def open(self, request: urllib.request.Request, timeout: int) -> http.client.HTTPResponse:
+                del timeout
+                response = reader._StrictHTTPResponse(FakeSocket(wire))  # type: ignore[arg-type]
+                response.begin()
+                response.geturl = lambda: request.full_url  # type: ignore[attr-defined]
+                return response
+
+        monkeypatch.setattr(reader, "_opener", Opener)
+
+    serve(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n")
+    assert reader.api_request("GET", "/user", token="ghs_example") == {}
+
+    serve(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{}")
+    with pytest.raises(reader.EvidenceError, match="incomplete"):
+        reader.api_request("GET", "/user", token="ghs_example")
+
+    serve(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n")
+    with pytest.raises(RuntimeError, match="request failed"):
+        reader.api_request("GET", "/user", token="ghs_example")
+
+    # Premature EOF immediately after final zero-sized chunk header (missing trailer CRLF terminator).
+    serve(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n")
+    with pytest.raises(RuntimeError, match="request failed"):
+        reader.api_request("GET", "/user", token="ghs_example")
+
+    # Malformed chunk delimiter (non-CRLF bytes after chunk data) and bare-LF chunk/trailer termination.
+    serve(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}XX0\r\n\r\n")
+    with pytest.raises(RuntimeError, match="request failed"):
+        reader.api_request("GET", "/user", token="ghs_example")
+
+    serve(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\n{}\r\n0\r\n\r\n")
+    with pytest.raises(RuntimeError, match="request failed"):
+        reader.api_request("GET", "/user", token="ghs_example")
+
+    serve(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\n")
+    with pytest.raises(RuntimeError, match="request failed"):
+        reader.api_request("GET", "/user", token="ghs_example")
+
+    # Excessive cumulative trailer size across many small trailer lines.
+    monkeypatch.setattr(reader, "MAX_TRAILER_BYTES", 32)
+    serve(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n" + b"X-T: 12345\r\n" * 4 + b"\r\n")
+    with pytest.raises(RuntimeError, match="request failed"):
+        reader.api_request("GET", "/user", token="ghs_example")
+    monkeypatch.setattr(reader, "MAX_TRAILER_BYTES", 65_536)
+
+    # Excessive cumulative chunk-framing overhead across individually valid chunks with extensions.
+    monkeypatch.setattr(reader, "MAX_CHUNK_FRAMING_BYTES", 48)
+    serve(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        b"1;ext=aaaaaaaaaaaa\r\n{\r\n"
+        b"1;ext=bbbbbbbbbbbb\r\n}\r\n"
+        b"0;ext=cccccccccccc\r\n\r\n"
+    )
+    with pytest.raises(RuntimeError, match="request failed"):
+        reader.api_request("GET", "/user", token="ghs_example")
+    monkeypatch.setattr(reader, "MAX_CHUNK_FRAMING_BYTES", 262_144)
+
+    # Malformed HTTP header section (email.parser records header defects and drops subsequent framing headers).
+    serve(b"HTTP/1.1 200 OK\r\nBadHeaderLineWithoutColon\r\nContent-Length: 20\r\n\r\n{}")
+    with pytest.raises(reader.EvidenceError, match="malformed"):
+        reader.api_request("GET", "/user", token="ghs_example")
+
+    # Repeated or unsolicited 100 Continue informational responses fail closed immediately.
+    serve(b"HTTP/1.1 100 Continue\r\n\r\n" * 3 + b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+    with pytest.raises(RuntimeError, match="request failed"):
+        reader.api_request("GET", "/user", token="ghs_example")
+
+    serve(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n{}")
+    with pytest.raises(reader.EvidenceError, match="malformed"):
+        reader.api_request("GET", "/user", token="ghs_example")
+
+    serve(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n")
+    with pytest.raises(reader.EvidenceError, match="malformed"):
+        reader.api_request("GET", "/user", token="ghs_example")
+
+    serve(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n")
+    with pytest.raises(reader.EvidenceError, match="malformed"):
+        reader.api_request("GET", "/user", token="ghs_example")
+
+    serve(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}")
+    with pytest.raises(reader.EvidenceError, match="malformed"):
+        reader.api_request("GET", "/user", token="ghs_example")
+
+    serve(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n2\r\n{}\r\n0\r\n\r\n")
+    with pytest.raises(reader.EvidenceError, match="malformed"):
+        reader.api_request("GET", "/user", token="ghs_example")
+
+    serve(b"HTTP/1.1 200 OK\r\nContent-Length: " + b"9" * 5_000 + b"\r\n\r\n{}")
+    with pytest.raises(reader.EvidenceError, match="oversized"):
+        reader.api_request("GET", "/user", token="ghs_example")
+
+    # 200 digits is well below Python's default int_max_str_digits (4300), proving explicit parse_int enforcement.
+    huge_int = b'{"n":' + b"9" * 200 + b"}"
+    serve(b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(huge_int)).encode() + b"\r\n\r\n" + huge_int)
+    with pytest.raises(reader.EvidenceError, match="malformed"):
+        reader.api_request("GET", "/user", token="ghs_example")
+    with pytest.raises(reader.EvidenceError, match="malformed"):
+        reader._json(huge_int.decode("utf-8"), "state")
+
+
+def test_workflow_path_is_closed_to_known_merge_gate_profiles() -> None:
+    for path in (
+        ".github/workflows/merge-gate-v1.yml",
+        ".github/workflows/merge-gate-python-v1.yml",
+        ".github/workflows/merge-gate-node-v1.yml",
+        ".github/workflows/merge-gate-powershell-v1.yml",
+        ".github/workflows/merge-gate-critical-ml-v1.yml",
+    ):
+        assert reader.read_subject(EVENT, {**ENVIRONMENT, "PLATFORM_WORKFLOW_PATH": path}).workflow_path == path
+    for path in (
+        ".github/workflows/merge-gate-custom-v1.yml",
+        ".github/workflows/merge-gate-python-extra-v1.yml",
+    ):
+        with pytest.raises(reader.EvidenceError, match="platform workflow identity"):
+            reader.read_subject(EVENT, {**ENVIRONMENT, "PLATFORM_WORKFLOW_PATH": path})
+
+
+def test_pages_rejects_boolean_and_inconsistent_total_count() -> None:
+    for replies in (
+        [{"total_count": True, "workflow_runs": [{"id": 1}]}, {"total_count": 1, "workflow_runs": []}],
+        [{"total_count": 1, "workflow_runs": [{"id": 1}]}, {"total_count": True, "workflow_runs": []}],
+        [{"total_count": 2, "workflow_runs": [{"id": 1}]}, {"total_count": 1, "workflow_runs": []}],
+        [{"total_count": -1, "workflow_runs": []}],
+    ):
+        queue = list(replies)
+        api = reader.Reader("ghs_example", request=lambda _m, _p, _b, q=queue: q.pop(0))
+        with pytest.raises(reader.EvidenceError, match="incomplete"):
+            api.pages("/repos/example/repository/actions/runs", "workflow_runs")
+
+
+def test_read_event_json_rejects_oversized_duplicate_and_non_regular(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    dup = tmp_path / "dup.json"
+    dup.write_text('{"a": 1, "a": 2}', encoding="utf-8")
+    with pytest.raises(reader.EvidenceError, match="repeats a field"):
+        reader._read_event_json(dup)
+
+    huge = tmp_path / "huge-int.json"
+    huge.write_text('{"n":' + "9" * 200 + "}", encoding="utf-8")
+    with pytest.raises(reader.EvidenceError, match="malformed"):
+        reader._read_event_json(huge)
+
+    shrunk = tmp_path / "shrunk.json"
+    shrunk.write_text("{}", encoding="utf-8")
+    real_fstat = os.fstat
+
+    class StaleStat:
+        def __init__(self, real: os.stat_result) -> None:
+            self.st_mode = real.st_mode
+            self.st_size = 16
+
+    monkeypatch.setattr(reader.os, "fstat", lambda fd: StaleStat(real_fstat(fd)))
+    with pytest.raises(reader.EvidenceError, match="changed during read"):
+        reader._read_event_json(shrunk)
+    monkeypatch.undo()
+
+    big = tmp_path / "big.json"
+    big.write_bytes(b"{" + b" " * 64 + b"}")
+    monkeypatch.setattr(reader, "MAX_EVENT_BYTES", 32)
+    with pytest.raises(reader.EvidenceError, match="oversized"):
+        reader._read_event_json(big)
+
+    folder = tmp_path / "event-dir"
+    folder.mkdir()
+    with pytest.raises(reader.EvidenceError, match=r"regular file|unavailable"):
+        reader._read_event_json(folder)
+
+    if sys.platform != "win32":
+        import signal
+
+        real = tmp_path / "real.json"
+        real.write_text("{}", encoding="utf-8")
+        link = tmp_path / "link.json"
+        link.symlink_to(real)
+        pipe = tmp_path / "pipe.json"
+        os.mkfifo(pipe)
+        with pytest.raises(reader.EvidenceError, match=r"unavailable|regular file"):
+            reader._read_event_json(link)
+
+        class _FifoBlockedError(BaseException):
+            pass
+
+        def _timeout(_signum: int, _frame: Any) -> None:
+            raise _FifoBlockedError("FIFO read blocked")
+
+        previous = signal.signal(signal.SIGALRM, _timeout)
+        signal.alarm(5)
+        try:
+            with pytest.raises(reader.EvidenceError, match="regular file"):
+                reader._read_event_json(pipe)
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)

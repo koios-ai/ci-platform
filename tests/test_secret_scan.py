@@ -169,3 +169,145 @@ def test_secret_scan_rejects_relative_and_absolute_file_symlinks(
             expected_config_sha256=digest,
             paths=[link],
         )
+
+
+def test_load_config_rejects_oversized_duplicate_keys_and_non_regular(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    module = load_scanner()
+    dup = tmp_path / "dup.json"
+    dup.write_text(
+        '{"schema_version":1,"schema_version":1,"tool_version":"1.0.0","max_file_bytes":128,"patterns":[]}',
+        encoding="utf-8",
+    )
+    digest = hashlib.sha256(b"{}").hexdigest()
+    with pytest.raises(ValueError, match="repeats a JSON key"):
+        module.load_config(dup, digest)
+
+    huge = tmp_path / "huge-int.json"
+    huge.write_text('{"schema_version":' + "9" * 200 + "}", encoding="utf-8")
+    with pytest.raises(ValueError, match="malformed"):
+        module.load_config(huge, digest)
+
+    shrunk = tmp_path / "shrunk.json"
+    shrunk.write_text("{}", encoding="utf-8")
+    real_fstat = os.fstat
+
+    class StaleStat:
+        def __init__(self, real: os.stat_result) -> None:
+            self.st_mode = real.st_mode
+            self.st_size = 16
+
+    monkeypatch.setattr(module.os, "fstat", lambda fd: StaleStat(real_fstat(fd)))
+    with pytest.raises(ValueError, match="changed during read"):
+        module.load_config(shrunk, digest)
+    monkeypatch.undo()
+
+    folder = tmp_path / "cfg-dir"
+    folder.mkdir()
+    with pytest.raises(ValueError, match=r"non-symlink|unavailable"):
+        module.load_config(folder, digest)
+
+    big = tmp_path / "big.json"
+    big.write_bytes(b"{" + b" " * 128 + b"}")
+    monkeypatch.setattr(module, "MAX_CONFIG_BYTES", 32)
+    with pytest.raises(ValueError, match="oversized"):
+        module.load_config(big, digest)
+    monkeypatch.undo()
+
+    for field, bad_value, message in (
+        ("schema_version", True, "unsupported"),
+        ("max_file_bytes", True, "max_file_bytes"),
+    ):
+        payload = {
+            "schema_version": 1,
+            "tool_version": "1.0.0",
+            "max_file_bytes": 128,
+            "patterns": [{"name": "sample", "regex": "TOKEN_[A-Z]{8}"}],
+        }
+        payload[field] = bad_value
+        cfg = tmp_path / f"bool-{field}.json"
+        cfg.write_text(json.dumps(payload), encoding="utf-8")
+        cfg_digest = module.canonical_config_sha256(payload)
+        with pytest.raises(ValueError, match=message):
+            module.load_config(cfg, cfg_digest)
+
+
+def test_scan_rejects_directory_traversal_parent_symlink_and_growing_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import sys
+
+    module = load_scanner()
+    root = tmp_path / "checkout"
+    root.mkdir()
+    config = tmp_path / "config.json"
+    digest = write_config(config, max_file_bytes=64)
+
+    subdir = root / "folder"
+    subdir.mkdir()
+    with pytest.raises(ValueError, match="non-symlink"):
+        module.scan(root, config=config, expected_config_sha256=digest, paths=[subdir])
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text("TOKEN_ABCDEFGH", encoding="utf-8")
+    with pytest.raises(ValueError, match="escapes repository root"):
+        module.scan(root, config=config, expected_config_sha256=digest, paths=[Path("folder/../../outside.txt")])
+
+    if sys.platform != "win32":
+        import signal
+
+        outside_dir = tmp_path / "outside_dir"
+        outside_dir.mkdir()
+        (outside_dir / "leak.txt").write_text("TOKEN_ABCDEFGH", encoding="utf-8")
+        (root / "linked_dir").symlink_to(outside_dir)
+        with pytest.raises(ValueError, match="escapes repository root"):
+            module.scan(root, config=config, expected_config_sha256=digest, paths=[Path("linked_dir/leak.txt")])
+        pipe = root / "fifo.txt"
+        os.mkfifo(pipe)
+
+        class _FifoBlockedError(BaseException):
+            pass
+
+        def _timeout(_signum: int, _frame: object) -> None:
+            raise _FifoBlockedError("FIFO read blocked")
+
+        previous = signal.signal(signal.SIGALRM, _timeout)
+        signal.alarm(5)
+        try:
+            with pytest.raises(ValueError, match="non-symlink"):
+                module.scan(root, config=config, expected_config_sha256=digest, paths=[pipe])
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
+
+    growing = root / "growing.txt"
+    growing.write_bytes(b"a" * 65)
+    real_fstat = os.fstat
+    config_stat = os.stat(config)
+
+    class SmallStat:
+        def __init__(self, real: os.stat_result) -> None:
+            self.st_mode = real.st_mode
+            self.st_dev = real.st_dev
+            self.st_ino = real.st_ino
+            self.st_size = 10
+
+    def fake_fstat(fd: int) -> object:
+        real = real_fstat(fd)
+        if (real.st_dev, real.st_ino) == (config_stat.st_dev, config_stat.st_ino):
+            return real
+        return SmallStat(real)
+
+    monkeypatch.setattr(module.os, "fstat", fake_fstat)
+    assert module.scan(root, config=config, expected_config_sha256=digest, paths=[growing]) == [
+        ("growing.txt", "oversize-unscanned")
+    ]
+
+    shrunk = root / "shrunk.txt"
+    shrunk.write_bytes(b"abc")
+    with pytest.raises(ValueError, match="changed during scan"):
+        module.scan(root, config=config, expected_config_sha256=digest, paths=[shrunk])

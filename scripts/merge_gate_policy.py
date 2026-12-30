@@ -3,18 +3,29 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 from queue import Empty, Queue
+from types import ModuleType
 from typing import Any, BinaryIO
+
+fcntl: ModuleType | None
+if sys.platform != "win32":
+    import fcntl as _fcntl
+
+    fcntl = _fcntl
+else:
+    fcntl = None
 
 PROFILES = {"baseline", "python", "node", "powershell", "critical-ml"}
 PROFILE_WORKFLOWS = {
@@ -31,6 +42,8 @@ WORKFLOW_REPOSITORY = "koios-ai/ci-platform"
 WORKFLOW_BRANCH = re.compile(r"refs/heads/[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}")
 MAX_CHANGED_PATHS = 5_000
 MAX_DIFF_BYTES = 2_000_000
+MAX_EVENT_BYTES = 4 * 1024 * 1024
+MAX_JSON_INT_DIGITS = 100
 MAX_GIT_DIAGNOSTIC_BYTES = 8_192
 DEPENDABOT_USER = {
     "login": "dependabot[bot]",
@@ -333,7 +346,8 @@ def _bounded_git(
         start_new_session=sys.platform != "win32",
     )
     try:
-        assert process.stdout is not None and process.stderr is not None
+        if process.stdout is None or process.stderr is None:
+            raise RuntimeError("Git subprocess pipes are unavailable")
         results: Queue[tuple[str, bytes | OSError]] = Queue()
 
         def drain(stream: BinaryIO, name: str, limit: int) -> None:
@@ -504,6 +518,126 @@ def _diff_paths(target_root: Path, merge_base: str, head: str, *, dependency_onl
     return sorted(seen)
 
 
+def _read_event_json(path: Path) -> dict[str, Any]:
+    """Read one bounded regular event payload without following links or duplicate keys."""
+    if not hasattr(os, "O_NOFOLLOW"):
+        try:
+            pre = path.lstat()
+        except OSError as error:
+            raise ValueError("event payload is unavailable") from error
+        if path.is_symlink() or not stat.S_ISREG(pre.st_mode):
+            raise ValueError("event payload is not a regular file")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as error:
+        raise ValueError("event payload is unavailable") from error
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ValueError("event payload is not a regular file")
+        if metadata.st_size > MAX_EVENT_BYTES:
+            raise ValueError("event payload is oversized")
+        chunks: list[bytes] = []
+        total = 0
+        while total <= MAX_EVENT_BYTES:
+            chunk = os.read(descriptor, min(65_536, MAX_EVENT_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > MAX_EVENT_BYTES:
+            raise ValueError("event payload is oversized")
+        if total != metadata.st_size:
+            raise ValueError("event payload changed during read")
+        raw = b"".join(chunks)
+    finally:
+        os.close(descriptor)
+
+    class _DuplicateKeyError(ValueError):
+        pass
+
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise _DuplicateKeyError("event payload repeats a JSON key")
+        return result
+
+    def bounded_int(text: str) -> int:
+        if len(text.lstrip("-")) > MAX_JSON_INT_DIGITS:
+            raise ValueError("event payload integer exceeds digit limit")
+        return int(text)
+
+    try:
+        parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_int=bounded_int)
+    except _DuplicateKeyError:
+        raise
+    except (UnicodeDecodeError, ValueError, RecursionError) as error:
+        raise ValueError("event payload is malformed") from error
+    return _mapping(parsed, "event")
+
+
+def _append_github_output(path: Path, lines: list[str]) -> None:
+    """Append validated output lines to one regular non-symlink step-private file.
+
+    On POSIX runners, O_NOFOLLOW refuses symlink races atomically and an exclusive
+    advisory flock serializes stat, append, and rollback truncation against cooperating
+    writers. On platforms without O_NOFOLLOW, new files use O_CREAT | O_EXCL and existing
+    files verify (st_dev, st_ino) against preliminary lstat metadata (best-effort on a
+    platform lacking kernel O_NOFOLLOW), assuming single-writer step ownership.
+    """
+    pre: os.stat_result | None = None
+    has_nofollow = hasattr(os, "O_NOFOLLOW")
+    if not has_nofollow:
+        try:
+            pre = path.lstat()
+        except FileNotFoundError:
+            pre = None
+        except OSError as error:
+            raise ValueError("merge-gate output path is unavailable") from error
+        if pre is not None and (path.is_symlink() or not stat.S_ISREG(pre.st_mode)):
+            raise ValueError("merge-gate output path is not a regular file")
+    flags = (
+        os.O_WRONLY
+        | os.O_APPEND
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    if has_nofollow:
+        flags |= os.O_CREAT
+    elif pre is None:
+        flags |= os.O_CREAT | os.O_EXCL
+    try:
+        descriptor = os.open(path, flags, 0o600)
+    except OSError as error:
+        raise ValueError("merge-gate output path is unavailable") from error
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ValueError("merge-gate output path is not a regular file")
+        if pre is not None and (metadata.st_dev, metadata.st_ino) != (pre.st_dev, pre.st_ino):
+            raise ValueError("merge-gate output path changed during open")
+        if fcntl is not None:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            metadata = os.fstat(descriptor)
+        original_size = metadata.st_size
+        encoded = "".join(lines).encode("utf-8")
+        view = memoryview(encoded)
+        try:
+            while view:
+                written = os.write(descriptor, view)
+                if written <= 0:
+                    raise ValueError("merge-gate output write failed")
+                view = view[written:]
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.ftruncate(descriptor, original_size)
+            raise
+    finally:
+        os.close(descriptor)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--event-path", type=Path, required=True)
@@ -516,7 +650,7 @@ def main() -> int:
     parser.add_argument("--target-root", type=Path)
     parser.add_argument("--github-output", type=Path, required=True)
     args = parser.parse_args()
-    event = json.loads(args.event_path.read_text(encoding="utf-8"))
+    event = _read_event_json(args.event_path)
     context = {
         "event_name": args.event_name,
         "runtime": {
@@ -569,12 +703,19 @@ def main() -> int:
         "coverage_reason",
         "dependabot_scope_digest",
     )
-    with args.github_output.open("a", encoding="utf-8", newline="\n") as output:
-        for key in keys:
-            value = result[key]
-            if isinstance(value, bool):
-                value = str(value).lower()
-            output.write(f"{key}={value}\n")
+    lines: list[str] = []
+    for key in keys:
+        value = result[key]
+        if isinstance(value, bool):
+            text = str(value).lower()
+        elif isinstance(value, str):
+            text = value
+        else:
+            raise ValueError(f"merge-gate output field {key} is malformed")
+        if "\n" in text or "\r" in text:
+            raise ValueError(f"merge-gate output field {key} contains a line break")
+        lines.append(f"{key}={text}\n")
+    _append_github_output(args.github_output, lines)
     return 0
 
 

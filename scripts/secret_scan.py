@@ -3,15 +3,76 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
+import os
 import re
 import stat
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
+MAX_CONFIG_BYTES = 256 * 1024
+MAX_JSON_INT_DIGITS = 100
+
+
+class _DuplicateKeyError(ValueError):
+    pass
+
+
+def _bounded_int(text: str) -> int:
+    if len(text.lstrip("-")) > MAX_JSON_INT_DIGITS:
+        raise ValueError("secret-scan config integer exceeds digit limit")
+    return int(text)
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise _DuplicateKeyError("secret-scan config repeats a JSON key")
+    return result
+
+
+def _read_regular_file(path: Path, limit: int, *, label: str) -> bytes:
+    """Read one bounded regular file without following symlinks or blocking on FIFOs."""
+    if not hasattr(os, "O_NOFOLLOW"):
+        try:
+            pre = path.lstat()
+        except OSError as error:
+            raise ValueError(f"{label} is unavailable") from error
+        if path.is_symlink() or not stat.S_ISREG(pre.st_mode):
+            raise ValueError(f"{label} is not a regular non-symlink file")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as error:
+        if error.errno in {errno.ELOOP, errno.EISDIR}:
+            raise ValueError(f"{label} is not a regular non-symlink file") from error
+        raise ValueError(f"{label} is unavailable") from error
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ValueError(f"{label} is not a regular non-symlink file")
+        if metadata.st_size > limit:
+            raise ValueError(f"{label} is oversized")
+        chunks: list[bytes] = []
+        total = 0
+        while total <= limit:
+            chunk = os.read(descriptor, min(65_536, limit + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > limit:
+            raise ValueError(f"{label} is oversized")
+        if total != metadata.st_size:
+            raise ValueError(f"{label} changed during read")
+        return b"".join(chunks)
+    finally:
+        os.close(descriptor)
 
 
 def canonical_config_sha256(value: object) -> str:
@@ -22,8 +83,13 @@ def canonical_config_sha256(value: object) -> str:
 def load_config(path: Path, expected_sha256: str) -> tuple[int, list[tuple[str, re.Pattern[str]]]]:
     if not SHA256.fullmatch(expected_sha256):
         raise ValueError("expected secret-scan config SHA-256 is malformed")
-    payload = path.read_bytes()
-    value = json.loads(payload)
+    payload = _read_regular_file(path, MAX_CONFIG_BYTES, label="secret-scan config")
+    try:
+        value = json.loads(payload.decode("utf-8"), object_pairs_hook=_unique_object, parse_int=_bounded_int)
+    except _DuplicateKeyError:
+        raise
+    except (UnicodeDecodeError, ValueError, RecursionError) as error:
+        raise ValueError("secret-scan config is malformed") from error
     if canonical_config_sha256(value) != expected_sha256:
         raise ValueError("secret-scan canonical config digest does not match the pinned contract")
     if not isinstance(value, dict) or set(value) != {
@@ -33,10 +99,10 @@ def load_config(path: Path, expected_sha256: str) -> tuple[int, list[tuple[str, 
         "patterns",
     }:
         raise ValueError("secret-scan config shape is invalid")
-    if value["schema_version"] != 1 or value["tool_version"] != "1.0.0":
+    if type(value["schema_version"]) is not int or value["schema_version"] != 1 or value["tool_version"] != "1.0.0":
         raise ValueError("secret-scan tool/config version is unsupported")
     max_bytes = value["max_file_bytes"]
-    if not isinstance(max_bytes, int) or not 1 <= max_bytes <= 10_000_000:
+    if type(max_bytes) is not int or not 1 <= max_bytes <= 10_000_000:
         raise ValueError("secret-scan max_file_bytes is invalid")
     patterns = value["patterns"]
     if not isinstance(patterns, list) or not patterns:
@@ -78,6 +144,51 @@ def _lossless_content_views(content: bytes) -> tuple[str, ...]:
     return tuple(views)
 
 
+def _open_under_root(root: Path, relative_path: Path, open_flags: int) -> int:
+    """Open one target path beneath root without traversing symlinked parents."""
+    if not relative_path.parts:
+        raise ValueError("secret-scan path is not a regular non-symlink file")
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if o_directory and o_nofollow:
+        dir_flags = os.O_RDONLY | o_directory | o_nofollow
+        try:
+            dir_fd = os.open(root, os.O_RDONLY | o_directory)
+        except OSError as error:
+            raise ValueError("secret-scan path is unavailable or escapes repository root") from error
+        try:
+            for part in relative_path.parts[:-1]:
+                try:
+                    next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+                except OSError as error:
+                    if error.errno == errno.ELOOP:
+                        raise ValueError("secret-scan path escapes repository root") from error
+                    raise ValueError("secret-scan path is unavailable or escapes repository root") from error
+                os.close(dir_fd)
+                dir_fd = next_fd
+            try:
+                return os.open(relative_path.parts[-1], open_flags, dir_fd=dir_fd)
+            except OSError as error:
+                if error.errno in {errno.ELOOP, errno.EISDIR}:
+                    raise ValueError("secret-scan path is not a regular non-symlink file") from error
+                raise ValueError("secret-scan path is unavailable or escapes repository root") from error
+        finally:
+            os.close(dir_fd)
+    lexical = root / relative_path
+    try:
+        pre = lexical.lstat()
+    except OSError as error:
+        raise ValueError("secret-scan path is unavailable or escapes repository root") from error
+    if not stat.S_ISREG(pre.st_mode):
+        raise ValueError("secret-scan path is not a regular non-symlink file")
+    try:
+        return os.open(lexical, open_flags)
+    except OSError as error:
+        if error.errno in {errno.ELOOP, errno.EISDIR}:
+            raise ValueError("secret-scan path is not a regular non-symlink file") from error
+        raise ValueError("secret-scan path is unavailable or escapes repository root") from error
+
+
 def scan(
     root: Path,
     *,
@@ -90,25 +201,59 @@ def scan(
     max_bytes, patterns = load_config(config, expected_config_sha256)
     candidates = paths if paths is not None else _tracked_paths(root)
     findings: list[tuple[str, str]] = []
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     for candidate in candidates:
         lexical = candidate if candidate.is_absolute() else root / candidate
         try:
-            lexical.relative_to(root)
-            metadata = lexical.lstat()
-        except (OSError, ValueError) as error:
+            relative_path = lexical.relative_to(root)
+        except ValueError as error:
             raise ValueError("secret-scan path is unavailable or escapes repository root") from error
-        if lexical.is_symlink() or not stat.S_ISREG(metadata.st_mode):
-            raise ValueError("secret-scan path is not a regular non-symlink file")
-        path = lexical.resolve(strict=True)
-        if root != path and root not in path.parents:
+        if ".." in relative_path.parts:
             raise ValueError("secret-scan path escapes repository root")
-        relative = lexical.relative_to(root).as_posix()
-        if metadata.st_size > max_bytes:
-            findings.append((relative, "oversize-unscanned"))
-            continue
-        content_views = _lossless_content_views(path.read_bytes())
+        parent = root
+        for part in relative_path.parts[:-1]:
+            parent = parent / part
+            if parent.is_symlink():
+                raise ValueError("secret-scan path escapes repository root")
+        if lexical.is_symlink():
+            raise ValueError("secret-scan path is not a regular non-symlink file")
+        descriptor = _open_under_root(root, relative_path, open_flags)
+        try:
+            metadata = os.fstat(descriptor)
+            if not stat.S_ISREG(metadata.st_mode):
+                raise ValueError("secret-scan path is not a regular non-symlink file")
+            try:
+                path = lexical.resolve(strict=True)
+                resolved_stat = os.stat(path)
+            except OSError as error:
+                raise ValueError("secret-scan path is unavailable or escapes repository root") from error
+            if root != path and root not in path.parents:
+                raise ValueError("secret-scan path escapes repository root")
+            if (resolved_stat.st_dev, resolved_stat.st_ino) != (metadata.st_dev, metadata.st_ino):
+                raise ValueError("secret-scan path changed during scan")
+            relative = lexical.relative_to(root).as_posix()
+            if metadata.st_size > max_bytes:
+                findings.append((relative, "oversize-unscanned"))
+                continue
+            chunks: list[bytes] = []
+            total = 0
+            while total <= max_bytes:
+                chunk = os.read(descriptor, min(65_536, max_bytes + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            if total > max_bytes:
+                findings.append((relative, "oversize-unscanned"))
+                continue
+            if total != metadata.st_size:
+                raise ValueError("secret-scan path changed during scan")
+            content = b"".join(chunks)
+        finally:
+            os.close(descriptor)
+        content_views = _lossless_content_views(content)
         for name, pattern in patterns:
-            if any(pattern.search(content) for content in content_views):
+            if any(pattern.search(view) for view in content_views):
                 findings.append((relative, name))
     return findings
 

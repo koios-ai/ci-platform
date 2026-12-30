@@ -43,20 +43,50 @@ class _NoDoctype(ET.TreeBuilder):
         raise ValueError("result file declares a document type")
 
 
-def _read_result(path: pathlib.Path) -> ET.Element | None:
+def _read_regular_bytes(path: pathlib.Path, limit: int) -> bytes | None:
     """Read one bounded regular file. A link or a pipe can neither redirect nor block it."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    if not hasattr(os, "O_NOFOLLOW"):
+        try:
+            pre = path.lstat()
+        except FileNotFoundError:
+            return None
+        except OSError as error:
+            raise ValueError("file is not a bounded regular file") from error
+        if path.is_symlink() or not stat.S_ISREG(pre.st_mode):
+            raise ValueError("file is not a bounded regular file")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     try:
         descriptor = os.open(path, flags)
     except FileNotFoundError:
         return None
-    with os.fdopen(descriptor, "rb") as stream:
-        metadata = os.fstat(stream.fileno())
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > MAX_RESULT_BYTES:
-            raise ValueError("result file is not a bounded regular file")
-        raw = stream.read(MAX_RESULT_BYTES + 1)
-    if len(raw) > MAX_RESULT_BYTES:
-        raise ValueError("result file is too large")
+    except OSError as error:
+        raise ValueError("file is not a bounded regular file") from error
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > limit:
+            raise ValueError("file is not a bounded regular file")
+        chunks: list[bytes] = []
+        total = 0
+        while total <= limit:
+            chunk = os.read(descriptor, min(65_536, limit + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > limit:
+            raise ValueError("file is too large")
+        if total != metadata.st_size:
+            raise ValueError("file size changed")
+        return b"".join(chunks)
+    finally:
+        os.close(descriptor)
+
+
+def _read_result(path: pathlib.Path) -> ET.Element | None:
+    """Read one bounded regular XML result file without following links or pipes."""
+    raw = _read_regular_bytes(path, MAX_RESULT_BYTES)
+    if raw is None:
+        return None
     return ET.fromstring(raw, parser=ET.XMLParser(target=_NoDoctype()))  # nosec B314 # bounded file, document types refused
 
 
@@ -115,9 +145,8 @@ def _definitions(path: pathlib.Path) -> dict[str, list[str]]:
     Only such names are shown, so a run cannot spell out other text.
     """
     try:
-        with path.open("rb") as stream:
-            source = stream.read(MAX_SOURCE_BYTES + 1)
-        if len(source) > MAX_SOURCE_BYTES:
+        source = _read_regular_bytes(path, MAX_SOURCE_BYTES)
+        if source is None:
             return {}
         # The parser gets the bytes, so it applies the encoding that the file declares.
         # Its warnings may include source text. Keep the report limited to names.
