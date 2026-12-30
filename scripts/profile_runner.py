@@ -6,6 +6,7 @@ import argparse
 import importlib.metadata
 import importlib.util
 import json
+import os
 import re
 import stat
 import subprocess
@@ -13,6 +14,7 @@ import sys
 import tomllib
 from collections.abc import Callable
 from pathlib import Path
+from types import ModuleType
 
 import yaml
 
@@ -158,11 +160,98 @@ def _node_plan(root: Path, lane: str, *, platform_root: Path | None, base_sha: s
     ]
 
 
-def _powershell_plan(root: Path, lane: str) -> list[list[str]]:
+def _runtime_verifier() -> ModuleType:
+    """Load the immutable sibling runtime verifier without touching target paths."""
+    reader = Path(__file__).resolve().with_name("verify_runtime_evidence.py")
+    spec = importlib.util.spec_from_file_location("_ci_runtime_verifier", reader)
+    if spec is None or spec.loader is None:
+        raise ValueError("immutable platform runtime verifier is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _lstat_non_reparse(path: Path, *, label: str) -> os.stat_result:
+    """Return lstat metadata and reject symlinks, Windows junctions, and reparse points."""
+    try:
+        info = path.lstat()
+    except OSError as error:
+        raise ValueError(f"PowerShell test path is unreadable: {label}") from error
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    is_reparse = bool(reparse_flag and (getattr(info, "st_file_attributes", 0) & reparse_flag))
+    is_junction = bool(hasattr(path, "is_junction") and path.is_junction())
+    if stat.S_ISLNK(info.st_mode) or path.is_symlink() or is_junction or is_reparse:
+        raise ValueError(f"PowerShell tests tree requires non-symlink, non-junction entries: {label}")
+    return info
+
+
+def _powershell_plan(
+    root: Path,
+    lane: str,
+    *,
+    base_sha: str | None = None,
+    head_sha: str | None = None,
+) -> list[list[str]]:
     if lane != "deterministic":
         raise ValueError(f"PowerShell {lane} is explicitly not applicable")
-    if not list(root.glob("tests/**/*.Tests.ps1")):
-        raise ValueError("PowerShell profile requires a Pester *.Tests.ps1 file")
+    if base_sha is not None or head_sha is not None:
+        if base_sha is None or head_sha is None:
+            raise ValueError("PowerShell deterministic inventory requires both base_sha and head_sha")
+        inventory = _runtime_verifier().pester_inventory(root, base_sha, head_sha)
+        for relative in inventory:
+            _regular_target_file(root, relative)
+        return []
+    try:
+        test_roots = [entry for entry in root.iterdir() if entry.name.casefold() == "tests"]
+    except OSError as error:
+        raise ValueError("PowerShell repository root is unreadable") from error
+    if len(test_roots) != 1 or test_roots[0].name != "tests":
+        raise ValueError("PowerShell profile requires a Pester *.Tests.ps1 file under tests/")
+    tests_dir = test_roots[0]
+    root_info = _lstat_non_reparse(tests_dir, label="tests")
+    if not stat.S_ISDIR(root_info.st_mode):
+        raise ValueError("PowerShell profile requires a Pester *.Tests.ps1 file under tests/")
+    canonical = re.compile(r"^tests/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+\.Tests\.ps1$")
+    pending: list[Path] = [tests_dir]
+    candidates: list[str] = []
+    seen_folded: set[str] = set()
+    while pending:
+        current = pending.pop()
+        try:
+            entries = current.iterdir()
+        except OSError as error:
+            raise ValueError(
+                f"PowerShell tests directory is unreadable: {current.relative_to(root).as_posix()}"
+            ) from error
+        while True:
+            try:
+                entry = next(entries)
+            except StopIteration:
+                break
+            except OSError as error:
+                raise ValueError(
+                    f"PowerShell tests directory is unreadable: {current.relative_to(root).as_posix()}"
+                ) from error
+            relative = entry.relative_to(root).as_posix()
+            info = _lstat_non_reparse(entry, label=relative)
+            if stat.S_ISDIR(info.st_mode):
+                if entry.name.casefold().endswith(".tests.ps1"):
+                    raise ValueError(f"unsupported Pester test path: {relative}")
+                pending.append(entry)
+                continue
+            if entry.name.casefold().endswith(".tests.ps1"):
+                if len(candidates) >= 512:
+                    raise ValueError("PowerShell profile requires a bounded non-empty Pester *.Tests.ps1 inventory")
+                _regular_target_file(root, relative)
+                if len(relative) > 512 or not canonical.fullmatch(relative):
+                    raise ValueError(f"unsupported Pester test path: {relative}")
+                folded = relative.casefold()
+                if folded in seen_folded:
+                    raise ValueError("PowerShell Pester inventory has a case-insensitive path collision")
+                seen_folded.add(folded)
+                candidates.append(relative)
+    if not candidates:
+        raise ValueError("PowerShell profile requires a bounded non-empty Pester *.Tests.ps1 inventory")
     return []
 
 
@@ -326,7 +415,8 @@ def _python_plan(
         exceptions = platform_root / "scripts" / "security_exceptions.py"
         if not exceptions.is_file():
             raise ValueError("immutable platform exception check is missing")
-        assert base_sha is not None
+        if base_sha is None:
+            raise ValueError("Python security lane requires protected-base SHA")
         commands.append([sys.executable, "-I", "-B", str(exceptions), "--base-sha", base_sha])
         commands.append(_python_module(platform_root, *scan, "-x", "./.git/", "-s", "B101"))
         commands.append(_python_module(platform_root, *scan, "-x", ",".join(["./.git/", *test_roots]), "-t", "B101"))
@@ -394,7 +484,7 @@ def plan(
     if profile == "powershell":
         if lane == "security":
             return common_security
-        return _powershell_plan(root, lane)
+        return _powershell_plan(root, lane, base_sha=base_sha, head_sha=head_sha)
     if profile in PYTHON_PROFILES:
         return common_security + _python_plan(
             profile,

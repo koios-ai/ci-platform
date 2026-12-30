@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import ctypes
+import errno
 import hashlib
 import importlib.util
 import io
@@ -16,9 +18,11 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import urllib.parse
 import zipfile
+import zlib
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from time import monotonic_ns
@@ -270,22 +274,133 @@ def _bounded_workspace(profile: str) -> Iterator[pathlib.Path]:
                 path.rmdir()
 
 
+def _read_regular_file_bounded(
+    path: pathlib.Path,
+    *,
+    max_bytes: int,
+    exact_bytes: int | None = None,
+    require_single_link: bool = False,
+    error_message: str,
+) -> bytes:
+    """Read a bounded regular non-symlink file from one opened descriptor.
+
+    Uses kernel-enforced O_NOFOLLOW on POSIX (where execute() runs); on platforms
+    without O_NOFOLLOW (e.g. Windows unit tests), verifies pre-open lstat()
+    non-symlink regular status and post-open (st_dev, st_ino) identity match.
+    """
+    if max_bytes < 0 or (exact_bytes is not None and (exact_bytes < 0 or exact_bytes > max_bytes)):
+        raise ValueError(error_message)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    lstat_before: os.stat_result | None = None
+    try:
+        if not hasattr(os, "O_NOFOLLOW"):
+            if path.is_symlink():
+                raise ValueError(error_message)
+            lstat_before = path.lstat()
+            if not stat.S_ISREG(lstat_before.st_mode):
+                raise ValueError(error_message)
+        descriptor = os.open(path, flags)
+    except OSError as error:
+        raise ValueError(error_message) from error
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(error_message)
+        if lstat_before is not None and (
+            info.st_ino == 0 or (info.st_dev, info.st_ino) != (lstat_before.st_dev, lstat_before.st_ino)
+        ):
+            raise ValueError(error_message)
+        if require_single_link and info.st_nlink != 1:
+            raise ValueError(error_message)
+        if exact_bytes is not None and info.st_size != exact_bytes:
+            raise ValueError(error_message)
+        if info.st_size > max_bytes:
+            raise ValueError(error_message)
+        limit = exact_bytes if exact_bytes is not None else max_bytes
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(descriptor, min(65_536, limit + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > limit:
+                raise ValueError(error_message)
+        data = b"".join(chunks)
+        if exact_bytes is not None and len(data) != exact_bytes:
+            raise ValueError(error_message)
+        return data
+    except OSError as error:
+        raise ValueError(error_message) from error
+    finally:
+        os.close(descriptor)
+
+
+_AT_FDCWD = -100
+_RENAME_NOREPLACE = 1
+
+
+def _publish_directory_exclusive(staged: pathlib.Path, destination: pathlib.Path, *, error_message: str) -> None:
+    """Atomically publish staged into destination without replacing any existing entry."""
+    if sys.platform == "linux":
+        libc = ctypes.CDLL(None, use_errno=True)
+        renameat2 = libc.renameat2
+        renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        renameat2.restype = ctypes.c_int
+        if renameat2(_AT_FDCWD, os.fsencode(staged), _AT_FDCWD, os.fsencode(destination), _RENAME_NOREPLACE) != 0:
+            err = ctypes.get_errno()
+            if err in {errno.EEXIST, errno.ENOTEMPTY}:
+                raise ValueError(error_message)
+            raise OSError(err, os.strerror(err), str(staged), None, str(destination))
+        return
+    if sys.platform == "win32":
+        try:
+            os.rename(staged, destination)
+        except FileExistsError as error:
+            raise ValueError(error_message) from error
+        return
+    raise ValueError("exclusive atomic directory publication requires Linux renameat2 or Windows MoveFileEx")
+
+
 def _extract_payload(source: pathlib.Path, destination: pathlib.Path, files: set[str], verifier: ModuleType) -> None:
     """Copy only bounded data into an unmounted directory after the last container exits."""
     verifier.validate_bundle(source, files)
-    if (source / "runtime-attestation.json").exists():
+    attestation = source / "runtime-attestation.json"
+    if attestation.exists() or attestation.is_symlink():
         raise ValueError("runtime scratch cannot supply an attestation")
-    destination.mkdir(mode=0o700)
+    extracted: dict[str, bytes] = {}
     total = 0
     for name in sorted(files):
-        with (source / name).open("rb") as stream:
-            data = stream.read(verifier.MAX_FILE_BYTES + 1)
-        total += len(data)
-        if len(data) > verifier.MAX_FILE_BYTES or total > verifier.MAX_BUNDLE_BYTES:
+        remaining = verifier.MAX_BUNDLE_BYTES - total
+        if remaining < 0:
             raise ValueError("runtime extraction exceeded the evidence limit")
-        with (destination / name).open("xb") as output:
-            output.write(data)
-    verifier.validate_bundle(destination, files)
+        data = _read_regular_file_bounded(
+            source / name,
+            max_bytes=min(verifier.MAX_FILE_BYTES, remaining),
+            require_single_link=True,
+            error_message="runtime extraction exceeded the evidence limit or found a non-regular file",
+        )
+        total += len(data)
+        extracted[name] = data
+    if destination.exists() or destination.is_symlink():
+        raise ValueError("runtime extraction destination already exists")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    staged = pathlib.Path(tempfile.mkdtemp(prefix=f".{destination.name}-", dir=destination.parent))
+    try:
+        staged.chmod(0o700)
+        for name, data in extracted.items():
+            with (staged / name).open("xb") as output:
+                output.write(data)
+        verifier.validate_bundle(staged, files)
+        _publish_directory_exclusive(
+            staged,
+            destination,
+            error_message="runtime extraction destination already exists",
+        )
+    except BaseException:
+        shutil.rmtree(staged, ignore_errors=True)
+        raise
 
 
 def _prepare_writable(path: pathlib.Path) -> pathlib.Path:
@@ -605,6 +720,26 @@ def _test_policy_module() -> ModuleType:
     spec = importlib.util.spec_from_file_location("_ci_runtime_test_policy", path)
     if spec is None or spec.loader is None:
         raise ValueError("test policy module is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _node_manager_module() -> ModuleType:
+    path = pathlib.Path(__file__).with_name("verify_node_manager.py")
+    spec = importlib.util.spec_from_file_location("_ci_node_manager", path)
+    if spec is None or spec.loader is None:
+        raise ValueError("Node manager verifier is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _pnpm_workspace_module() -> ModuleType:
+    path = pathlib.Path(__file__).with_name("verify_pnpm_workspace.py")
+    spec = importlib.util.spec_from_file_location("_ci_pnpm_workspace", path)
+    if spec is None or spec.loader is None:
+        raise ValueError("pnpm workspace verifier is unavailable")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -1117,7 +1252,85 @@ def _is_yarn_registry_resolution(value: str) -> bool:
     return bool(separator and _is_npm_package_name(package) and _is_node_registry_spec(spec))
 
 
-def _validate_text_lock_structure(value: Any, manager: str, *, path: tuple[str, ...] = (), depth: int = 0) -> None:
+def _is_yarn_root_workspace_identity(value: str) -> bool:
+    package, separator, suffix = value.rpartition("@workspace:")
+    return bool(separator and suffix == "." and _is_npm_package_name(package))
+
+
+def _is_yarn_dependency_range(value: str) -> bool:
+    if value.startswith("npm:"):
+        rest = value.removeprefix("npm:")
+        if _is_node_registry_spec(rest):
+            return True
+        package, separator, spec = rest.rpartition("@")
+        return bool(separator and _is_npm_package_name(package) and _is_node_registry_spec(spec))
+    return _is_node_registry_spec(value)
+
+
+def _validate_yarn_root_workspace(
+    value: Mapping[str, Any],
+    target: pathlib.Path,
+    lowered_text: str,
+) -> str | None:
+    """Allow Yarn 4's single root @workspace:. identity while rejecting any other workspace: reference."""
+    ws_keys = [key for key in value if isinstance(key, str) and "workspace:" in key.lower()]
+    if not ws_keys:
+        if "workspace:" in lowered_text:
+            raise ValueError("Node lockfile contains a non-registry dependency source")
+        return None
+    if len(ws_keys) != 1 or not _is_yarn_root_workspace_identity(ws_keys[0]):
+        raise ValueError("Node lockfile contains a non-registry dependency source")
+    root_ws_key = ws_keys[0]
+    entry = value[root_ws_key]
+    if (
+        not isinstance(entry, Mapping)
+        or entry.get("resolution") != root_ws_key
+        or entry.get("version") != "0.0.0-use.local"
+        or entry.get("linkType") != "soft"
+    ):
+        raise ValueError("Node lockfile contains a non-registry dependency source")
+    pkg_file = target / "package.json"
+    if pkg_file.exists() or pkg_file.is_symlink():
+        try:
+            package = json.loads(
+                _regular_target_file(target, "package.json").read_text(encoding="utf-8"),
+                object_pairs_hook=_object_without_duplicates,
+            )
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+            raise ValueError("Node package.json is unavailable or malformed") from error
+        if not isinstance(package, Mapping) or "workspaces" in package:
+            raise ValueError("Node Yarn workspaces are unsupported")
+        if "name" in package:
+            pkg_name = package["name"]
+            if not isinstance(pkg_name, str) or not pkg_name or root_ws_key != f"{pkg_name}@workspace:.":
+                raise ValueError("Node lockfile root workspace identity does not match package.json name")
+    for group in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
+        if group not in entry:
+            continue
+        deps = entry[group]
+        if not isinstance(deps, Mapping):
+            raise ValueError("Node lockfile contains a non-registry dependency source")
+        for dep_name, dep_spec in deps.items():
+            if (
+                not isinstance(dep_name, str)
+                or not _is_npm_package_name(dep_name)
+                or not isinstance(dep_spec, str)
+                or not _is_yarn_dependency_range(dep_spec)
+            ):
+                raise ValueError("Node lockfile contains a non-registry dependency source")
+    if lowered_text.count("workspace:") != 2:
+        raise ValueError("Node lockfile contains a non-registry dependency source")
+    return root_ws_key
+
+
+def _validate_text_lock_structure(
+    value: Any,
+    manager: str,
+    *,
+    path: tuple[str, ...] = (),
+    depth: int = 0,
+    yarn_root_workspace: str | None = None,
+) -> None:
     if depth > 32:
         raise ValueError("Node lockfile exceeds the structural depth limit")
     if isinstance(value, Mapping):
@@ -1126,6 +1339,10 @@ def _validate_text_lock_structure(value: Any, manager: str, *, path: tuple[str, 
         for key, child in value.items():
             if not isinstance(key, str) or not key or len(key) > 1_000:
                 raise ValueError("Node lockfile contains an invalid structural key")
+            if "workspace:" in key.lower() and not (
+                manager == "yarn" and yarn_root_workspace is not None and not path and key == yarn_root_workspace
+            ):
+                raise ValueError("Node lockfile contains a non-registry dependency source")
             lowered = key.lower()
             if lowered in {"overrides", "resolutions"}:
                 try:
@@ -1137,7 +1354,12 @@ def _validate_text_lock_structure(value: Any, manager: str, *, path: tuple[str, 
                     raise ValueError("Node lockfile contains a non-registry dependency source")
             elif lowered == "resolution":
                 if manager == "yarn":
-                    if not isinstance(child, str) or not _is_yarn_registry_resolution(child):
+                    is_root_ws = (
+                        yarn_root_workspace is not None
+                        and path == (yarn_root_workspace,)
+                        and child == yarn_root_workspace
+                    )
+                    if not is_root_ws and (not isinstance(child, str) or not _is_yarn_registry_resolution(child)):
                         raise ValueError("Node lockfile contains a non-registry dependency resolution")
                 elif isinstance(child, str):
                     if not _is_npm_registry_artifact_url(child):
@@ -1148,15 +1370,36 @@ def _validate_text_lock_structure(value: Any, manager: str, *, path: tuple[str, 
                 raise ValueError("Node lockfile contains a non-registry dependency spec")
             elif lowered == "integrity" and (not isinstance(child, str) or not _is_canonical_sha512_sri(child)):
                 raise ValueError("Node lockfile package integrity is not one canonical sha512 SRI")
-            _validate_text_lock_structure(child, manager, path=(*path, key), depth=depth + 1)
+            _validate_text_lock_structure(
+                child,
+                manager,
+                path=(*path, key),
+                depth=depth + 1,
+                yarn_root_workspace=yarn_root_workspace,
+            )
         return
     if isinstance(value, list):
         if len(value) > 100_000:
             raise ValueError("Node lockfile sequence is oversized")
         for child in value:
-            _validate_text_lock_structure(child, manager, path=path, depth=depth + 1)
+            _validate_text_lock_structure(
+                child,
+                manager,
+                path=path,
+                depth=depth + 1,
+                yarn_root_workspace=yarn_root_workspace,
+            )
         return
-    if value is not None and not isinstance(value, (str, int, float, bool)):
+    if isinstance(value, str):
+        if "workspace:" in value.lower() and not (
+            manager == "yarn"
+            and yarn_root_workspace is not None
+            and path == (yarn_root_workspace, "resolution")
+            and value == yarn_root_workspace
+        ):
+            raise ValueError("Node lockfile contains a non-registry dependency source")
+        return
+    if value is not None and not isinstance(value, (int, float, bool)):
         raise ValueError("Node lockfile contains an unsupported YAML value")
 
 
@@ -1194,15 +1437,18 @@ def _validate_node_lock(target: pathlib.Path, lock: str) -> None:
         raise ValueError("Node lockfile is not bounded valid UTF-8 YAML") from error
     lowered = text.lower()
     if re.search(
-        r"(?:git\+|git@|ssh:|file:|link:|workspace:|github:|gitlab:|bitbucket:|github\.com|gitlab\.com|bitbucket\.org|codeload\.)",
+        r"(?:git\+|git@|ssh:|file:|link:|github:|gitlab:|bitbucket:|github\.com|gitlab\.com|bitbucket\.org|codeload\.)",
         lowered,
     ):
+        raise ValueError("Node lockfile contains a non-registry dependency source")
+    if lock != "yarn.lock" and "workspace:" in lowered:
         raise ValueError("Node lockfile contains a non-registry dependency source")
     for url in re.findall(r"https?://[^\s\"']+", text):
         if not _is_npm_registry_url(url.rstrip(",)]}")):
             raise ValueError("Node lockfile contains a non-registry dependency URL")
     if not isinstance(value, Mapping):
         raise ValueError("Node lockfile YAML root must be an object")
+    yarn_root_workspace: str | None = None
     if lock == "pnpm-lock.yaml":
         if value.get("lockfileVersion") != "9.0":
             raise ValueError("Node pnpm lockfile must use the supported format 9.0")
@@ -1212,7 +1458,8 @@ def _validate_node_lock(target: pathlib.Path, lock: str) -> None:
         if not isinstance(metadata, Mapping) or metadata.get("version") != 8:
             raise ValueError("Node Yarn lockfile must use the supported metadata version 8")
         manager = "yarn"
-    _validate_text_lock_structure(value, manager)
+        yarn_root_workspace = _validate_yarn_root_workspace(value, target, lowered)
+    _validate_text_lock_structure(value, manager, yarn_root_workspace=yarn_root_workspace)
 
 
 def _materialize_node_build(target: pathlib.Path, directory: pathlib.Path, lock: str) -> None:
@@ -1296,6 +1543,466 @@ def _node_output(storage: pathlib.Path) -> pathlib.Path:
     return output
 
 
+def _node_manager_selection(target: pathlib.Path) -> tuple[str, str, str]:
+    """Read only the bounded root packageManager and single lockfile identity."""
+    try:
+        package = json.loads(
+            _regular_target_file(target, "package.json").read_text(encoding="utf-8"),
+            object_pairs_hook=_object_without_duplicates,
+        )
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+        raise ValueError("Node package.json is unavailable or malformed") from error
+    locks = [name for name in NODE_LOCKS if (target / name).exists() or (target / name).is_symlink()]
+    if not isinstance(package, Mapping) or len(locks) != 1:
+        raise ValueError("Node runtime requires exactly one supported lockfile")
+    manager = NODE_LOCKS[locks[0]]
+    declaration = f"{manager}@{NODE_MANAGERS[manager]}"
+    if package.get("packageManager") != declaration:
+        raise ValueError(f"Node runtime requires exact packageManager {declaration}")
+    return manager, locks[0], declaration
+
+
+# Measured against the pinned manager tarballs (pnpm@10.4.1: 1,214 files / 18.8 MiB unpacked;
+# pnpm@11.25.0: 455 files / 20.3 MiB unpacked; yarn@4.7.0: 5 files / 2.8 MiB unpacked).
+NODE_MANAGER_MAX_FILES = 2_048
+NODE_MANAGER_MAX_EXTRACTED_BYTES = 32 * 1024 * 1024
+
+
+def _make_world_readable_tree(root: pathlib.Path) -> None:
+    """Ensure staged read-only container mount trees are traversable by UID 65532."""
+    if sys.platform != "linux":
+        return
+    root.chmod(0o755)
+    for current, dirs, files in os.walk(root):
+        current_path = pathlib.Path(current)
+        for directory in dirs:
+            (current_path / directory).chmod(0o755)
+        for filename in files:
+            (current_path / filename).chmod(0o644)
+
+
+def _stage_node_manager(
+    selector: str,
+    archive: pathlib.Path,
+    destination: pathlib.Path,
+    *,
+    script: pathlib.Path | None = None,
+) -> tuple[pathlib.Path, str, str, str]:
+    """Verify and unpack a signed Node package manager offline without Corepack."""
+    manager_verifier = _node_manager_module()
+    pin = manager_verifier.PINS.get(selector)
+    if pin is None:
+        raise ValueError("unsupported exact manager selector")
+    basename = pin.package.split("/")[-1]
+    source = f"https://registry.npmjs.org/{pin.package}/-/{basename}-{pin.version}.tgz"
+    script_source: str | None = None
+    if pin.manager == "yarn":
+        if script is None:
+            raise ValueError("expected the exact Yarn script source and file")
+        script_source = f"https://repo.yarnpkg.com/{pin.version}/packages/yarnpkg-cli/bin/yarn.js"
+    elif script is not None:
+        raise ValueError("unexpected separate executable")
+
+    archive_bytes = _read_regular_file_bounded(
+        archive,
+        max_bytes=manager_verifier.LIMIT,
+        require_single_link=True,
+        error_message="invalid Node manager archive",
+    )
+    if not archive_bytes:
+        raise ValueError("invalid Node manager archive")
+    script_bytes: bytes | None = None
+    if script is not None:
+        script_bytes = _read_regular_file_bounded(
+            script,
+            max_bytes=manager_verifier.LIMIT,
+            require_single_link=True,
+            error_message="invalid Node manager script",
+        )
+        if not script_bytes:
+            raise ValueError("invalid Node manager script")
+
+    # Verify the immutable bytes read once above so the source path cannot race extraction.
+    with tempfile.TemporaryDirectory(prefix="verify-node-mgr-") as temp_dir:
+        temp_root = pathlib.Path(temp_dir)
+        staged_archive = temp_root / "archive.tgz"
+        staged_archive.write_bytes(archive_bytes)
+        staged_script: pathlib.Path | None = None
+        if script_bytes is not None:
+            staged_script = temp_root / "manager.js"
+            staged_script.write_bytes(script_bytes)
+        try:
+            manager_verifier.verify(selector, source, staged_archive, script_source, staged_script)
+        except (
+            OSError,
+            tarfile.TarError,
+            EOFError,
+            zlib.error,
+            json.JSONDecodeError,
+            subprocess.SubprocessError,
+        ) as error:
+            raise ValueError("Node manager archive verification failed") from error
+
+    if destination.exists() or destination.is_symlink():
+        raise ValueError("Node manager staging destination already exists")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    staged = pathlib.Path(tempfile.mkdtemp(prefix=f".{destination.name}-", dir=destination.parent))
+    try:
+        staged.chmod(0o755)
+        with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tar:
+            if pin.manager == "yarn":
+                if script_bytes is None:
+                    raise ValueError("expected the exact Yarn script source and file")
+                manifest_bytes = manager_verifier._member(tar, "package.json")
+                with (staged / "package.json").open("xb") as output:
+                    output.write(manifest_bytes)
+                entry_dest = staged / pathlib.PurePosixPath(pin.entry)
+                entry_dest.parent.mkdir(parents=True, exist_ok=True)
+                with entry_dest.open("xb") as output:
+                    output.write(script_bytes)
+            else:
+                seen_paths: set[str] = set()
+                extracted_files = 0
+                extracted_bytes = 0
+                for member in tar.getmembers():
+                    raw_name = member.name
+                    if raw_name in {"package", "package/"} and member.isdir():
+                        continue
+                    if (
+                        not raw_name.startswith("package/")
+                        or "\\" in raw_name
+                        or "\0" in raw_name
+                        or (raw_name.endswith("/") and not member.isdir())
+                    ):
+                        raise ValueError("Node manager archive contains an unsafe member path")
+                    relative = raw_name.removeprefix("package/")
+                    if member.isdir():
+                        relative = relative.rstrip("/")
+                        if not relative:
+                            continue
+                    parts = relative.split("/")
+                    if len(relative) > 256 or any(part in {"", ".", ".."} for part in parts):
+                        raise ValueError("Node manager archive contains an unsafe member path")
+                    if member.isdir():
+                        continue
+                    if not member.isfile():
+                        raise ValueError("Node manager archive contains a non-regular entry")
+                    lowered = relative.casefold()
+                    if lowered in seen_paths:
+                        raise ValueError("Node manager archive contains duplicate member paths")
+                    seen_paths.add(lowered)
+                    extracted_files += 1
+                    if extracted_files > NODE_MANAGER_MAX_FILES:
+                        raise ValueError("Node manager archive exceeds member count limit")
+                    if member.size < 0 or member.size > NODE_MANAGER_MAX_EXTRACTED_BYTES:
+                        raise ValueError("Node manager archive member exceeds size limit")
+                    extracted_bytes += member.size
+                    if extracted_bytes > NODE_MANAGER_MAX_EXTRACTED_BYTES:
+                        raise ValueError("Node manager archive exceeds extracted size limit")
+                    stream = tar.extractfile(member)
+                    if stream is None:
+                        raise ValueError("Node manager archive member is unreadable")
+                    with stream:
+                        payload = stream.read(member.size + 1)
+                    if len(payload) != member.size:
+                        raise ValueError("Node manager archive member size mismatch")
+                    dest_path = staged / pathlib.PurePosixPath(relative)
+                    dest_path.parent.mkdir(parents=True, exist_ok=True)
+                    with dest_path.open("xb") as output:
+                        output.write(payload)
+        entry_file = staged / pathlib.PurePosixPath(pin.entry)
+        if not (staged / "package.json").is_file() or not entry_file.is_file():
+            raise ValueError("Node manager staged payload is missing required entry files")
+        _make_world_readable_tree(staged)
+        _publish_directory_exclusive(
+            staged,
+            destination,
+            error_message="Node manager staging destination already exists",
+        )
+    except BaseException:
+        shutil.rmtree(staged, ignore_errors=True)
+        raise
+    return destination, f"/opt/ci-node-manager/{pin.entry}", pin.package, pin.version
+
+
+def _staged_node_manager_verification(expected_package: str, expected_version: str, expected_entry: str) -> list[str]:
+    script = (
+        "const fs=require('node:fs');"
+        "const p='/opt/ci-node-manager/package.json';"
+        "const m=JSON.parse(fs.readFileSync(p,'utf8'));"
+        f"if(m.name!=={json.dumps(expected_package)}||m.version!=={json.dumps(expected_version)}"
+        f"||!fs.statSync({json.dumps(expected_entry)}).isFile())"
+        "{process.stderr.write('unexpected staged Node manager\\n');process.exit(86)}"
+    )
+    return ["node", "-e", script]
+
+
+def _check_pnpm_vitest_pin(lock: Mapping[str, Any]) -> None:
+    packages = lock.get("packages")
+    if not isinstance(packages, Mapping):
+        raise ValueError("Vitest does not match the platform release and integrity pin")
+    expected_key = f"vitest@{VITEST_VERSION}"
+    vitest_keys = [key for key in packages if isinstance(key, str) and key.startswith("vitest@")]
+    if vitest_keys != [expected_key]:
+        raise ValueError("Vitest does not match the platform release and integrity pin")
+    entry = packages[expected_key]
+    resolution = entry.get("resolution") if isinstance(entry, Mapping) else None
+    if not isinstance(resolution, Mapping) or resolution.get("integrity") != VITEST_INTEGRITY:
+        raise ValueError("Vitest does not match the platform release and integrity pin")
+    importers = lock.get("importers")
+    if not isinstance(importers, Mapping):
+        raise ValueError("Vitest does not match the platform release and integrity pin")
+    root_importer = importers.get(".")
+    if not isinstance(root_importer, Mapping):
+        raise ValueError("Vitest does not match the platform release and integrity pin")
+    workspace_verifier = _pnpm_workspace_module()
+    root_bound = False
+    for importer_name, importer in importers.items():
+        if not isinstance(importer, Mapping):
+            continue
+        for group in ("dependencies", "devDependencies", "optionalDependencies"):
+            section = importer.get(group)
+            if not isinstance(section, Mapping) or "vitest" not in section:
+                continue
+            dep = section["vitest"]
+            version = dep.get("version") if isinstance(dep, Mapping) else None
+            if not isinstance(version, str):
+                raise ValueError("Vitest does not match the platform release and integrity pin")
+            try:
+                release = workspace_verifier._release(version)
+            except ValueError as error:
+                raise ValueError("Vitest does not match the platform release and integrity pin") from error
+            if release != VITEST_VERSION:
+                raise ValueError("Vitest does not match the platform release and integrity pin")
+            if importer_name == ".":
+                root_bound = True
+    if not root_bound:
+        raise ValueError("Vitest does not match the platform release and integrity pin")
+
+
+def _has_committed_entry(target: pathlib.Path, revision: str | None, relative: str) -> bool:
+    """Return True if revision exists in Git and contains relative; fail closed on Git error."""
+    if revision is None:
+        return False
+    if not FULL_SHA.fullmatch(revision):
+        raise ValueError("protected Git revision is malformed")
+    if not (target / ".git").exists():
+        raise ValueError(f"protected Git tree check requires repository metadata for {relative}")
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
+    try:
+        output = subprocess.check_output(
+            ["git", "--no-replace-objects", "-C", str(target), "ls-tree", "-z", revision, "--", relative],
+            env=env,
+            stderr=subprocess.PIPE,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError(f"protected Git tree check failed for {relative}") from error
+    return bool(output)
+
+
+def _validate_and_stage_pnpm_workspace(
+    target: pathlib.Path,
+    directory: pathlib.Path,
+    *,
+    base_sha: str,
+    head_sha: str | None,
+    expected_manager: str,
+) -> tuple[dict[str, Any], tuple[str, ...]]:
+    """Validate and stage a pnpm workspace strictly through verify_pnpm_workspace."""
+    if head_sha is None or not FULL_SHA.fullmatch(head_sha):
+        raise ValueError("pnpm workspace runtime requires exact head_sha")
+    if not FULL_SHA.fullmatch(base_sha):
+        raise ValueError("pnpm workspace runtime requires exact base_sha")
+    for forbidden in (".pnpmfile.cjs", ".pnpmfile.mjs", "pnpmfile.js"):
+        if (target / forbidden).exists() or (target / forbidden).is_symlink():
+            raise ValueError("unsupported package hook")
+    workspace_verifier = _pnpm_workspace_module()
+    try:
+        candidate = workspace_verifier.snapshot(target, head_sha, include_patches=True)
+        root_package = json.loads(
+            candidate["package.json"].decode("utf-8"),
+            object_pairs_hook=_object_without_duplicates,
+        )
+        if not isinstance(root_package, Mapping) or root_package.get("packageManager") != expected_manager:
+            raise ValueError(f"Node runtime requires exact packageManager {expected_manager}")
+        workspace_verifier.compare(candidate)
+        lock_doc = workspace_verifier._yaml(candidate["pnpm-lock.yaml"])
+        workspace_verifier.dependency_graph(lock_doc)
+        if base_sha == head_sha:
+            workspace_verifier.compare_patches(candidate, candidate)
+        else:
+            base_snapshot = workspace_verifier.snapshot(target, base_sha, include_patches=True)
+            workspace_verifier.compare(base_snapshot)
+            workspace_verifier.compare_patches(base_snapshot, candidate)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, yaml.YAMLError, subprocess.SubprocessError) as error:
+        raise ValueError("pnpm workspace verification failed") from error
+
+    for relative, expected_bytes in sorted(candidate.items()):
+        live_path = _regular_target_file(target, relative)
+        live_bytes = _read_regular_file_bounded(
+            live_path,
+            max_bytes=len(expected_bytes),
+            exact_bytes=len(expected_bytes),
+            error_message=f"pnpm workspace working tree differs from committed head: {relative}",
+        )
+        if live_bytes != expected_bytes:
+            raise ValueError(f"pnpm workspace working tree differs from committed head: {relative}")
+
+    _prepare_writable(directory)
+    staged_files: dict[str, bytes] = {}
+    member_dirs: set[pathlib.Path] = set()
+    member_rels: list[str] = []
+    for relative, raw in sorted(candidate.items()):
+        dest = directory / pathlib.PurePosixPath(relative)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with dest.open("xb") as output:
+            output.write(raw)
+        if pathlib.PurePosixPath(relative).name == "package.json" and dest.parent != directory:
+            member_rel = pathlib.PurePosixPath(relative).parent.as_posix()
+            if any(
+                part == "node_modules" or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", part)
+                for part in pathlib.PurePosixPath(member_rel).parts
+            ):
+                raise ValueError(f"unsupported pnpm workspace member path: {member_rel}")
+            member_target_nm = target / pathlib.PurePosixPath(member_rel) / "node_modules"
+            if member_target_nm.exists() or member_target_nm.is_symlink():
+                raise ValueError(f"pnpm workspace member cannot ship pre-existing node_modules: {member_rel}")
+            member_rels.append(member_rel)
+            member_nm = dest.parent / "node_modules"
+            member_nm.mkdir(exist_ok=True)
+            member_dirs.add(member_nm)
+            current_dir = dest.parent
+            while current_dir != directory:
+                member_dirs.add(current_dir)
+                current_dir = current_dir.parent
+        staged_files[relative] = dest.read_bytes()
+    root_nm = directory / "node_modules"
+    root_nm.mkdir(exist_ok=True)
+    member_dirs.add(root_nm)
+    if sys.platform == "linux":
+        for member_dir in sorted(member_dirs):
+            member_dir.chmod(0o777)
+        for current, dirs, files in os.walk(directory):
+            current_path = pathlib.Path(current)
+            for subdir in dirs:
+                subpath = current_path / subdir
+                if subpath not in member_dirs:
+                    subpath.chmod(0o755)
+            for filename in files:
+                (current_path / filename).chmod(0o644)
+    if staged_files != candidate:
+        raise ValueError("pnpm workspace staged files drifted from verified snapshot")
+    workspace_verifier.compare(staged_files)
+    staged_lock = workspace_verifier._yaml(staged_files["pnpm-lock.yaml"])
+    workspace_verifier.dependency_graph(staged_lock)
+    return staged_lock, tuple(sorted(member_rels))
+
+
+NODE_TEST_TARGET_MAX_FILES = 65_536
+NODE_TEST_TARGET_MAX_BYTES = 512 * 1024 * 1024
+
+
+def _stage_node_test_target(
+    target: pathlib.Path,
+    destination: pathlib.Path,
+    member_rels: Sequence[str] = (),
+) -> pathlib.Path:
+    """Prepare a disposable read-only target view with empty mount points for offline Node tests."""
+    if destination.exists() or destination.is_symlink():
+        raise ValueError("Node test target destination already exists")
+    root_nm = target / "node_modules"
+    if root_nm.exists() or root_nm.is_symlink():
+        raise ValueError("Node runtime cannot ship pre-existing root node_modules")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    staged = pathlib.Path(tempfile.mkdtemp(prefix=f".{destination.name}-", dir=destination.parent))
+    try:
+        copied_files = 0
+        copied_bytes = 0
+        executable_files: list[pathlib.Path] = []
+        pending: list[pathlib.Path] = [target]
+        while pending:
+            current = pending.pop()
+            try:
+                entries = list(current.iterdir())
+            except OSError as error:
+                raise ValueError("Node target tree is unreadable") from error
+            for entry in entries:
+                rel_path = entry.relative_to(target)
+                if rel_path.parts == (".git",):
+                    continue
+                if entry.name.casefold() == "node_modules":
+                    raise ValueError(f"Node target cannot ship pre-existing node_modules: {rel_path.as_posix()}")
+                try:
+                    info = entry.lstat()
+                except OSError as error:
+                    raise ValueError(f"Node target entry is unreadable: {rel_path.as_posix()}") from error
+                reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+                is_reparse = bool(reparse_flag and (getattr(info, "st_file_attributes", 0) & reparse_flag))
+                is_junction = bool(hasattr(entry, "is_junction") and entry.is_junction())
+                if stat.S_ISLNK(info.st_mode) or entry.is_symlink() or is_junction or is_reparse:
+                    raise ValueError(f"Node target cannot contain symlinks or junctions: {rel_path.as_posix()}")
+                dest_entry = staged / rel_path
+                if stat.S_ISDIR(info.st_mode):
+                    dest_entry.mkdir(parents=True, exist_ok=True)
+                    pending.append(entry)
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError(f"Node target contains non-regular file: {rel_path.as_posix()}")
+                copied_files += 1
+                if copied_files > NODE_TEST_TARGET_MAX_FILES:
+                    raise ValueError("Node target file count exceeds limit")
+                remaining = NODE_TEST_TARGET_MAX_BYTES - copied_bytes
+                data = _read_regular_file_bounded(
+                    entry,
+                    max_bytes=remaining,
+                    error_message=f"Node target file exceeds limit or is non-regular: {rel_path.as_posix()}",
+                )
+                copied_bytes += len(data)
+                dest_entry.parent.mkdir(parents=True, exist_ok=True)
+                with dest_entry.open("xb") as output:
+                    output.write(data)
+                if info.st_mode & 0o111:
+                    executable_files.append(dest_entry)
+        # Pre-create empty mount destinations so Docker never attempts to create mount points
+        # inside a read-only /workspace/target bind mount.
+        (staged / "node_modules").mkdir(exist_ok=False)
+        for member_rel in member_rels:
+            member_dest = staged / pathlib.PurePosixPath(member_rel) / "node_modules"
+            member_dest.parent.mkdir(parents=True, exist_ok=True)
+            member_dest.mkdir(exist_ok=False)
+        _make_world_readable_tree(staged)
+        if sys.platform == "linux":
+            for exec_file in executable_files:
+                exec_file.chmod(0o755)
+        _publish_directory_exclusive(
+            staged,
+            destination,
+            error_message="Node test target destination already exists",
+        )
+    except BaseException:
+        shutil.rmtree(staged, ignore_errors=True)
+        raise
+    return destination
+
+
+def _offline_node_install_command(manager: str, entry_path: str) -> list[str]:
+    if manager == "pnpm":
+        return ["node", entry_path, "install", "--frozen-lockfile", "--ignore-scripts"]
+    if manager == "yarn":
+        return ["node", entry_path, "install", "--immutable"]
+    raise ValueError("unsupported offline Node package manager")
+
+
+def _offline_node_audit_command(manager: str, entry_path: str) -> list[str]:
+    if manager == "pnpm":
+        return ["node", entry_path, "audit", "--audit-level=low"]
+    if manager == "yarn":
+        return ["node", entry_path, "npm", "audit", "--all", "--recursive", "--severity=low"]
+    raise ValueError("unsupported offline Node package manager")
+
+
 def node_runtime_plan(
     *,
     storage: pathlib.Path,
@@ -1303,21 +2010,105 @@ def node_runtime_plan(
     platform: pathlib.Path,
     evidence: pathlib.Path,
     base_sha: str,
+    head_sha: str | None = None,
+    node_manager_archive: pathlib.Path | None = None,
+    node_manager_script: pathlib.Path | None = None,
 ) -> tuple[list[list[str]], Mapping[str, Any]]:
     verifier = _verifier_module()
     policy = verifier.load_node_policy_from_base(target, base_sha)
-    manager, lock = _node_configuration(target)
-    if manager in {"pnpm", "yarn"}:
-        raise ValueError(f"{manager} runtime is blocked until its Corepack artifact is digest-bound")
-    _validate_node_lock(target, lock)
+    manager, lock, selector = _node_manager_selection(target)
+    if manager == "npm":
+        if node_manager_archive is not None or node_manager_script is not None:
+            raise ValueError("Node manager archive is only supported for pnpm and yarn")
+    else:
+        if node_manager_archive is None:
+            raise ValueError(f"{manager} runtime is blocked until its Corepack artifact is digest-bound")
+    base_has_pnpm_workspace = _has_committed_entry(target, base_sha, "pnpm-workspace.yaml")
+    head_has_pnpm_workspace = manager == "pnpm" and _has_committed_entry(target, head_sha, "pnpm-workspace.yaml")
+    live_has_pnpm_workspace = manager == "pnpm" and (
+        (target / "pnpm-workspace.yaml").exists() or (target / "pnpm-workspace.yaml").is_symlink()
+    )
+    if base_has_pnpm_workspace and (manager != "pnpm" or not live_has_pnpm_workspace):
+        raise ValueError("protected pnpm workspace cannot be removed in candidate")
+    is_pnpm_workspace = base_has_pnpm_workspace or head_has_pnpm_workspace or live_has_pnpm_workspace
     build_root = storage / "node-build" / "data"
-    _materialize_node_build(target, build_root, lock)
-    # Check the exact staged pair shared by install and audit before either command can run.
-    if _node_configuration(build_root) != (manager, lock):
-        raise ValueError("Node staged manager does not match the selected lockfile")
-    _validate_node_lock(build_root, lock)
+    pnpm_lock_doc: Mapping[str, Any] | None = None
+    pnpm_workspace_members: tuple[str, ...] = ()
+    test_target = target
+    if is_pnpm_workspace:
+        pnpm_lock_doc, pnpm_workspace_members = _validate_and_stage_pnpm_workspace(
+            target,
+            build_root,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            expected_manager=selector,
+        )
+    else:
+        _node_configuration(target)
+        _validate_node_lock(target, lock)
+        _materialize_node_build(target, build_root, lock)
+        # Check the exact staged pair shared by install and audit before either command can run.
+        if _node_configuration(build_root) != (manager, lock):
+            raise ValueError("Node staged manager does not match the selected lockfile")
+        _validate_node_lock(build_root, lock)
+        if manager == "pnpm":
+            raw_lock = _node_lock_bytes(build_root, lock)
+            pnpm_lock_doc = _pnpm_workspace_module()._yaml(raw_lock)
+    if manager != "npm":
+        test_target = _stage_node_test_target(
+            target,
+            storage / "node-build" / "target-view",
+            pnpm_workspace_members,
+        )
+
     if policy.get("adapter") == "vitest":
-        _check_vitest_pin(build_root)
+        if manager == "npm":
+            _check_vitest_pin(build_root)
+        elif manager == "pnpm" and isinstance(pnpm_lock_doc, Mapping):
+            _check_pnpm_vitest_pin(pnpm_lock_doc)
+        else:
+            raise ValueError(f"Vitest pin verification is unsupported for {manager} lockfiles")
+
+    manager_extra_mounts: tuple[tuple[pathlib.Path, str, bool], ...] = ()
+    if manager == "npm":
+        verification_args = _npm_manager_verification()
+        install = ["npm", "ci", "--ignore-scripts", "--no-audit", "--fund=false"]
+        audit_args = _node_audit_command(manager)
+        network_env = {
+            "COREPACK_HOME": "/tmp/corepack",
+            "NPM_CONFIG_REGISTRY": "https://registry.npmjs.org",
+            "NPM_CONFIG_USERCONFIG": "/dev/null",
+        }
+    else:
+        assert_archive = node_manager_archive
+        if assert_archive is None:
+            raise ValueError(f"{manager} runtime is blocked until its Corepack artifact is digest-bound")
+        manager_root, entry_path, expected_pkg, expected_ver = _stage_node_manager(
+            selector,
+            assert_archive,
+            evidence.parent / "verified-node-manager",
+            script=node_manager_script,
+        )
+        manager_extra_mounts = ((manager_root, "/opt/ci-node-manager", True),)
+        verification_args = _staged_node_manager_verification(expected_pkg, expected_ver, entry_path)
+        install = _offline_node_install_command(manager, entry_path)
+        audit_args = _offline_node_audit_command(manager, entry_path)
+        network_env = {
+            "NPM_CONFIG_REGISTRY": "https://registry.npmjs.org",
+            "NPM_CONFIG_USERCONFIG": "/dev/null",
+        }
+
+    manager_verification = container_command(
+        image=NODE_RUNTIME_IMAGE,
+        target=None,
+        evidence=None,
+        dependencies=None,
+        network="none",
+        extra_mounts=manager_extra_mounts,
+        arguments=verification_args,
+        workdir="/tmp",
+    )
+
     runtime_output = _node_output(storage)
     policy_root = evidence.parent / "protected-policy"
     _prepare_writable(policy_root)
@@ -1325,16 +2116,6 @@ def node_runtime_plan(
     policy_path.write_text(json.dumps(policy, sort_keys=True) + "\n", encoding="utf-8")
     policy_root.chmod(0o555)
     policy_path.chmod(0o444)
-    manager_verification = container_command(
-        image=NODE_RUNTIME_IMAGE,
-        target=None,
-        evidence=None,
-        dependencies=None,
-        network="none",
-        arguments=_npm_manager_verification(),
-        workdir="/tmp",
-    )
-    install = ["npm", "ci", "--ignore-scripts", "--no-audit", "--fund=false"]
     dependency = container_command(
         image=NODE_RUNTIME_IMAGE,
         target=None,
@@ -1342,13 +2123,10 @@ def node_runtime_plan(
         dependencies=build_root,
         dependencies_read_only=False,
         network="bridge",
+        extra_mounts=manager_extra_mounts,
         arguments=install,
         workdir="/workspace/dependencies",
-        environment={
-            "COREPACK_HOME": "/tmp/corepack",
-            "NPM_CONFIG_REGISTRY": "https://registry.npmjs.org",
-            "NPM_CONFIG_USERCONFIG": "/dev/null",
-        },
+        environment=network_env,
     )
     audit = container_command(
         image=NODE_RUNTIME_IMAGE,
@@ -1357,13 +2135,10 @@ def node_runtime_plan(
         dependencies=build_root,
         dependencies_read_only=True,
         network="bridge",
-        arguments=_node_audit_command(manager),
+        extra_mounts=manager_extra_mounts,
+        arguments=audit_args,
         workdir="/workspace/dependencies",
-        environment={
-            "COREPACK_HOME": "/tmp/corepack",
-            "NPM_CONFIG_REGISTRY": "https://registry.npmjs.org",
-            "NPM_CONFIG_USERCONFIG": "/dev/null",
-        },
+        environment=network_env,
     )
     node_modules = build_root / "node_modules"
     steps = [manager_verification, dependency, audit]
@@ -1383,16 +2158,25 @@ def node_runtime_plan(
                 arguments=["node", "-e", "require('node:fs').mkdirSync('.vite-temp')"],
             )
         )
+    test_extra_mounts: list[tuple[pathlib.Path, str, bool]] = [(policy_path, "/workspace/node-policy.json", True)]
+    for member_rel in pnpm_workspace_members:
+        test_extra_mounts.append(
+            (
+                build_root / pathlib.PurePosixPath(member_rel) / "node_modules",
+                f"/workspace/target/{member_rel}/node_modules",
+                True,
+            )
+        )
     test = container_command(
         vitest_scratch=vitest,
         image=NODE_RUNTIME_IMAGE,
-        target=target,
+        target=test_target,
         evidence=runtime_output,
         dependencies=node_modules,
         dependencies_destination="/workspace/target/node_modules",
         network="none",
         platform=platform,
-        extra_mounts=((policy_path, "/workspace/node-policy.json", True),),
+        extra_mounts=tuple(test_extra_mounts),
         arguments=[
             "node",
             "/opt/ci-platform/scripts/run_node_test_policy.mjs",
@@ -1418,20 +2202,35 @@ PESTER_FILES = (
 
 def _stage_pester(package: pathlib.Path, module_root: pathlib.Path) -> None:
     """Extract only the fixed PowerShell Core payload from the authenticated bytes."""
-    metadata = package.lstat()
-    if not stat.S_ISREG(metadata.st_mode) or metadata.st_size != PESTER_PACKAGE_BYTES or metadata.st_nlink != 1:
-        raise ValueError("invalid Pester package file")
-    with package.open("rb") as stream:
-        raw = stream.read(PESTER_PACKAGE_BYTES + 1)
-    if len(raw) != PESTER_PACKAGE_BYTES or hashlib.sha256(raw).hexdigest() != _verifier_module().PESTER_SHA256:
+    raw = _read_regular_file_bounded(
+        package,
+        max_bytes=PESTER_PACKAGE_BYTES,
+        exact_bytes=PESTER_PACKAGE_BYTES,
+        require_single_link=True,
+        error_message="invalid Pester package file",
+    )
+    if hashlib.sha256(raw).hexdigest() != _verifier_module().PESTER_SHA256:
         raise ValueError("Pester package digest mismatch")
-    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-        module_root.mkdir()
-        for relative in PESTER_FILES:
-            dest = module_root / "Pester" / "5.7.1" / relative
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            with dest.open("xb") as output:
-                output.write(archive.read(relative))
+    if module_root.exists() or module_root.is_symlink():
+        raise ValueError("Pester staging destination already exists")
+    module_root.parent.mkdir(parents=True, exist_ok=True)
+    staged = pathlib.Path(tempfile.mkdtemp(prefix=f".{module_root.name}-", dir=module_root.parent))
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            for relative in PESTER_FILES:
+                dest = staged / "Pester" / "5.7.1" / relative
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with dest.open("xb") as output:
+                    output.write(archive.read(relative))
+        _make_world_readable_tree(staged)
+        _publish_directory_exclusive(
+            staged,
+            module_root,
+            error_message="Pester staging destination already exists",
+        )
+    except BaseException:
+        shutil.rmtree(staged, ignore_errors=True)
+        raise
 
 
 def powershell_runtime_plan(
@@ -1638,11 +2437,17 @@ def execute(
     platform_sha: str,
     workflow_attempt: int,
     pester_package: pathlib.Path | None = None,
+    node_manager_archive: pathlib.Path | None = None,
+    node_manager_script: pathlib.Path | None = None,
 ) -> None:
     deadline_ns = _runtime_deadline(started_ns)
     _remaining_seconds(deadline_ns)
     if pester_package is not None and profile != "powershell":
         raise ValueError("Pester package is only valid for PowerShell")
+    if (node_manager_archive is not None or node_manager_script is not None) and profile != "node":
+        raise ValueError("Node manager artifact is only valid for Node")
+    if node_manager_script is not None and node_manager_archive is None:
+        raise ValueError("Node manager script requires a verified manager archive")
     if any(not FULL_SHA.fullmatch(value) for value in (base_sha, head_sha, platform_sha)):
         raise ValueError("runtime provenance SHA is malformed")
     if workflow_attempt <= 0:
@@ -1701,6 +2506,9 @@ def execute(
                 platform=platform,
                 evidence=evidence,
                 base_sha=base_sha,
+                head_sha=head_sha,
+                node_manager_archive=node_manager_archive,
+                node_manager_script=node_manager_script,
             )
             _run_plan(plan, storage, deadline_ns=deadline_ns)
             node_files = verifier.node_payload(policy)
@@ -1781,6 +2589,8 @@ def main() -> int:
     parser.add_argument("--platform-sha", required=True)
     parser.add_argument("--workflow-attempt", type=int, required=True)
     parser.add_argument("--pester-package", type=pathlib.Path)
+    parser.add_argument("--node-manager-archive", type=pathlib.Path)
+    parser.add_argument("--node-manager-script", type=pathlib.Path)
     args = parser.parse_args()
     execute(
         started_ns=args.started_ns,
@@ -1793,6 +2603,8 @@ def main() -> int:
         platform_sha=args.platform_sha,
         workflow_attempt=args.workflow_attempt,
         pester_package=args.pester_package,
+        node_manager_archive=args.node_manager_archive,
+        node_manager_script=args.node_manager_script,
     )
     return 0
 

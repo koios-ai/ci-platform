@@ -124,6 +124,80 @@ def test_vitest_discovery_and_reporting_controls() -> None:
     assert "fs.fstatSync(fd)" in runner and "stat.size > 10_000_000" in runner
     assert "O_NOFOLLOW | O_NONBLOCK" in runner and "fs.readSync(fd," in runner
     assert "fs.readFileSync(report)" not in runner and "fs.existsSync(report)" not in runner
+    assert "/node_modules/.pnpm/vitest@4.1.12" in runner
+    assert "realEntry !== realBase" in runner and "realPkg !== realBase" in runner
+
+
+def test_vitest_runner_accepts_pnpm_symlink_and_rejects_escaped_vitest(tmp_path: Path) -> None:
+    """Proves run_node_test_policy.mjs accepts pnpm .pnpm/vitest@4.1.12 symlinks and blocks escapes."""
+    import os
+    import shutil
+    import subprocess
+
+    if os.name != "posix" or not shutil.which("node"):
+        return
+    source = (ROOT / "scripts" / "run_node_test_policy.mjs").read_text(encoding="utf-8")
+
+    def run_case(name: str, link_target: Path) -> subprocess.CompletedProcess[str]:
+        case_dir = tmp_path / name
+        fixture = case_dir / "target"
+        (fixture / "tests").mkdir(parents=True)
+        (fixture / "tests" / "a.test.ts").write_text("// test\n", encoding="utf-8")
+        (fixture / "node_modules").mkdir(parents=True)
+        link_target.mkdir(parents=True, exist_ok=True)
+        (link_target / "package.json").write_text(json.dumps({"name": "vitest", "version": "4.1.12"}), encoding="utf-8")
+        (link_target / "vitest.mjs").write_text(
+            "import fs from 'node:fs';\n"
+            "const out = process.argv.find((a) => a.startsWith('--outputFile=')).slice('--outputFile='.length);\n"
+            "fs.writeFileSync(out, JSON.stringify({success: true, testResults: []}));\n",
+            encoding="utf-8",
+        )
+        (fixture / "node_modules" / "vitest").symlink_to(link_target)
+        runner = case_dir / "runner.mjs"
+        runner.write_text(source.replace("/workspace/target", str(fixture.resolve())), encoding="utf-8")
+        pol = case_dir / "policy.json"
+        pol.write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "adapter": "vitest",
+                    "test_files": [],
+                    "vitest_files": {"tests/a.test.ts": 1},
+                    "unexpected_skip_policy": "fail",
+                }
+            ),
+            encoding="utf-8",
+        )
+        out_dir = case_dir / "out"
+        return subprocess.run(
+            ["node", str(runner), "--policy", str(pol), "--output", str(out_dir)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    ok_store = (
+        tmp_path
+        / "ok_pnpm"
+        / "target"
+        / "node_modules"
+        / ".pnpm"
+        / "vitest@4.1.12_@types+node@22.10.0"
+        / "node_modules"
+        / "vitest"
+    )
+    ok_res = run_case("ok_pnpm", ok_store)
+    assert ok_res.returncode == 0, ok_res.stderr
+    assert (tmp_path / "ok_pnpm" / "out" / "vitest-report.json").is_file()
+
+    bad_ver_store = (
+        tmp_path / "bad_ver" / "target" / "node_modules" / ".pnpm" / "vitest@4.1.120" / "node_modules" / "vitest"
+    )
+    bad_ver_res = run_case("bad_ver", bad_ver_store)
+    assert bad_ver_res.returncode != 0 and "unexpected Vitest installation" in bad_ver_res.stderr
+
+    outside_res = run_case("outside", tmp_path / "evil_outside_vitest")
+    assert outside_res.returncode != 0 and "unexpected Vitest installation" in outside_res.stderr
 
 
 def test_vitest_exact_inventory_and_mixed_tooling(tmp_path: Path) -> None:
@@ -212,6 +286,7 @@ def test_vitest_runner_release_and_integrity_checked_before_planning(
     (target / "package.json").write_text('{"packageManager":"npm@10.9.2"}', encoding="utf-8")
     stub = type("Verifier", (), {"load_node_policy_from_base": staticmethod(lambda *_: policy())})
     monkeypatch.setattr(runtime, "_verifier_module", lambda: stub)
+    monkeypatch.setattr(runtime, "_has_committed_entry", lambda *_args: False)
     for i, (version, integrity) in enumerate(
         [
             ("4.1.11", runtime.VITEST_INTEGRITY),
