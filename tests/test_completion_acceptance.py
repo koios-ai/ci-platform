@@ -256,6 +256,20 @@ def test_authorized_commitments_requires_exact_integer_maximum_consumers(tmp_pat
         module.authorized_commitments(path)
 
 
+@pytest.mark.parametrize("malformed_entry", [None, "bad", {}, {"id": ""}, {"id": 123}])
+def test_authorized_commitments_rejects_malformed_sibling_limit_entries(
+    tmp_path: Path,
+    malformed_entry: Any,
+) -> None:
+    module = load("completion_acceptance")
+    contract = json.loads((ROOT / "contract/v1.json").read_text(encoding="utf-8"))
+    contract["x-first-release"]["accepted_limits"].append(malformed_entry)
+    path = tmp_path / "v1.json"
+    path.write_text(json.dumps(contract), encoding="utf-8")
+    with pytest.raises(ValueError, match="malformed accepted_limits entry"):
+        module.authorized_commitments(path)
+
+
 def test_authorized_commitments_rejects_duplicate_keys_non_regular_symlink_and_oversized_contract(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

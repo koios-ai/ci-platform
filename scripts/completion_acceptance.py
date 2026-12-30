@@ -100,7 +100,10 @@ def authorized_commitments(contract: pathlib.Path = CONTRACT) -> list[str]:
     limits = first_release.get("accepted_limits")
     if not isinstance(limits, list):
         raise ValueError("the platform contract authorizes no closed set of consumers")
-    entries = [item for item in limits if isinstance(item, Mapping) and item.get("id") == IN_PROCESS_COMPLETION_LIMIT]
+    for item in limits:
+        if not isinstance(item, Mapping) or not isinstance(item.get("id"), str) or not item["id"]:
+            raise ValueError("the platform contract holds a malformed accepted_limits entry")
+    entries = [item for item in limits if item["id"] == IN_PROCESS_COMPLETION_LIMIT]
     if len(entries) != 1:
         raise ValueError("the platform contract authorizes no closed set of consumers")
     entry = entries[0]

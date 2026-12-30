@@ -314,13 +314,35 @@ def test_validator_rejects_invalid_consumer_test_policy_template(
         ("coverage: {}\n", "starter schema"),
         (
             "coverage:\n"
-            "  global_floor: 49\n"
+            "  global_floor: 50\n"
             "  diff_floor: 95\n"
             "  critical_patch:\n"
             "    target: 95\n"
             "    paths: [src/features/, src/inference/, src/training/, src/validation/, "
             "leakage, lineage, schema, model_registry, prediction]\n",
+            "starter schema",
+        ),
+        (
+            "coverage:\n"
+            "  global_floor: 49\n"
+            "  diff_floor: 95\n"
+            "  critical_patch:\n"
+            "    target: 95\n"
+            "    paths: [src/features/, src/inference/, src/training/, src/validation/, "
+            "leakage, lineage, schema, model_registry, prediction]\n"
+            "  path_groups: {}\n",
             "global_floor decreased",
+        ),
+        (
+            "coverage:\n"
+            "  global_floor: 60\n"
+            "  diff_floor: 95\n"
+            "  critical_patch:\n"
+            "    target: 95\n"
+            "    paths: [src/features/, src/inference/, src/training/, src/validation/, "
+            "leakage, lineage, schema, model_registry, prediction]\n"
+            "  path_groups: {}\n",
+            "match evaluate_coverage defaults exactly",
         ),
         (
             "coverage:\n"
@@ -329,7 +351,8 @@ def test_validator_rejects_invalid_consumer_test_policy_template(
             "  critical_patch:\n"
             "    target: 95\n"
             "    paths: [src/features/, src/inference/, src/training/, src/validation/, "
-            "leakage, lineage, schema, model_registry, prediction]\n",
+            "leakage, lineage, schema, model_registry, prediction]\n"
+            "  path_groups: {}\n",
             "diff_floor decreased",
         ),
         (
@@ -339,7 +362,8 @@ def test_validator_rejects_invalid_consumer_test_policy_template(
             "  critical_patch:\n"
             "    target: 94\n"
             "    paths: [src/features/, src/inference/, src/training/, src/validation/, "
-            "leakage, lineage, schema, model_registry, prediction]\n",
+            "leakage, lineage, schema, model_registry, prediction]\n"
+            "  path_groups: {}\n",
             "critical_patch.target decreased",
         ),
         (
@@ -349,8 +373,20 @@ def test_validator_rejects_invalid_consumer_test_policy_template(
             "  critical_patch:\n"
             "    target: 95\n"
             "    paths: [src/features/, src/inference/, src/training/, src/validation/, "
-            "leakage, lineage, schema, model_registry]\n",
+            "leakage, lineage, schema, model_registry]\n"
+            "  path_groups: {}\n",
             "critical_patch.paths removed protected entries",
+        ),
+        (
+            "coverage:\n"
+            "  global_floor: 50\n"
+            "  diff_floor: 95\n"
+            "  critical_patch:\n"
+            "    target: 95\n"
+            "    paths: [src/features/, src/inference/, src/training/, src/validation/, "
+            "leakage, lineage, schema, model_registry, prediction, extra_path]\n"
+            "  path_groups: {}\n",
+            "match evaluate_coverage defaults exactly",
         ),
         (
             "coverage:\n"
@@ -360,7 +396,8 @@ def test_validator_rejects_invalid_consumer_test_policy_template(
             "  critical_patch:\n"
             "    target: 95\n"
             "    paths: [src/features/, src/inference/, src/training/, src/validation/, "
-            "leakage, lineage, schema, model_registry, prediction]\n",
+            "leakage, lineage, schema, model_registry, prediction]\n"
+            "  path_groups: {}\n",
             "repeats a key",
         ),
         (
@@ -370,7 +407,8 @@ def test_validator_rejects_invalid_consumer_test_policy_template(
             "  critical_patch:\n"
             "    target: 95\n"
             "    paths: [src/features/, src/inference/, src/training/, src/validation/, "
-            "leakage, lineage, schema, model_registry, prediction]\n",
+            "leakage, lineage, schema, model_registry, prediction]\n"
+            "  path_groups: {}\n",
             "numeric percentage",
         ),
         (
@@ -383,7 +421,7 @@ def test_validator_rejects_invalid_consumer_test_policy_template(
             "leakage, lineage, schema, model_registry, prediction]\n"
             "  path_groups:\n"
             "    src/custom: {floor: 50, target: 85}\n",
-            "path_groups",
+            "empty path_groups",
         ),
         (
             "coverage:\n"
@@ -393,6 +431,7 @@ def test_validator_rejects_invalid_consumer_test_policy_template(
             "    target: 95\n"
             "    paths: [src/features/, src/inference/, src/training/, src/validation/, "
             "leakage, lineage, schema, model_registry, prediction]\n"
+            "  path_groups: {}\n"
             "extra: {}\n",
             "only the coverage section",
         ),

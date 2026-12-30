@@ -6,6 +6,7 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import os
 import re
 import stat
 import subprocess
@@ -466,16 +467,20 @@ class _UniqueKeyLoader(yaml.SafeLoader):
         return super().construct_mapping(node, deep=deep)
 
 
-def load_yaml(path: Path) -> dict[str, Any]:
-    value = yaml.load(path.read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)
+def _load_yaml_bytes(raw: bytes, label: str, *, normalize_on: bool = False) -> dict[str, Any]:
+    value = yaml.load(raw.decode("utf-8"), Loader=_UniqueKeyLoader)
     if not isinstance(value, dict):
-        raise ValueError(f"workflow is not a mapping: {path}")
+        raise ValueError(f"{label} is not a mapping")
     mapping: dict[Any, Any] = value
-    if True in mapping and "on" not in mapping:
+    if normalize_on and True in mapping and "on" not in mapping:
         mapping["on"] = mapping.pop(True)
     if any(not isinstance(key, str) for key in mapping):
-        raise ValueError(f"workflow has a non-string top-level key: {path}")
+        raise ValueError(f"{label} has a non-string top-level key")
     return cast(dict[str, Any], mapping)
+
+
+def load_yaml(path: Path) -> dict[str, Any]:
+    return _load_yaml_bytes(path.read_bytes(), f"workflow: {path}", normalize_on=True)
 
 
 def source_job_is_suppressed(condition: Any) -> bool:
@@ -590,34 +595,55 @@ def validate_consumer_test_policy_template(root: Path) -> None:
 
 def validate_consumer_quality_debt_template(root: Path) -> None:
     """Validate the consumer quality_debt.yml starter template against coverage defaults."""
+    max_template_bytes = 256 * 1024
     template_path = root / "templates/consumer/quality_debt.yml"
-    if template_path.is_symlink() or not template_path.is_file():
+    if template_path.is_symlink():
         raise ValueError("consumer quality_debt.yml template is missing or not a regular file")
-    metadata = template_path.lstat()
-    if not stat.S_ISREG(metadata.st_mode):
-        raise ValueError("consumer quality_debt.yml template is missing or not a regular file")
-    if metadata.st_size <= 0 or metadata.st_size > 256 * 1024:
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        descriptor = os.open(template_path, flags)
+    except OSError as error:
+        raise ValueError("consumer quality_debt.yml template is missing or not a regular file") from error
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ValueError("consumer quality_debt.yml template is missing or not a regular file")
+        if metadata.st_size <= 0 or metadata.st_size > max_template_bytes:
+            raise ValueError("consumer quality_debt.yml template is empty or exceeds the size limit")
+        chunks: list[bytes] = []
+        remaining = max_template_bytes + 1
+        while remaining > 0:
+            chunk = os.read(descriptor, min(remaining, 65_536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    except OSError as error:
+        raise ValueError("consumer quality_debt.yml template is missing or not a regular file") from error
+    finally:
+        os.close(descriptor)
+    if not raw or len(raw) > max_template_bytes:
         raise ValueError("consumer quality_debt.yml template is empty or exceeds the size limit")
-    raw = template_path.read_bytes()
-    if not raw or len(raw) > 256 * 1024:
-        raise ValueError("consumer quality_debt.yml template is empty or exceeds the size limit")
-    mapping = load_yaml(template_path)
+    mapping = _load_yaml_bytes(raw, "consumer quality_debt.yml template")
     if set(mapping) != {"coverage"}:
         raise ValueError("consumer quality_debt.yml template must contain only the coverage section")
     coverage_section = mapping["coverage"]
     if not isinstance(coverage_section, dict):
         raise ValueError("consumer quality_debt.yml template coverage section must be a mapping")
-    required_keys = {"global_floor", "diff_floor", "critical_patch"}
-    allowed_keys = required_keys | {"path_groups"}
-    if not required_keys <= set(coverage_section) or not set(coverage_section) <= allowed_keys:
+    expected_keys = {"global_floor", "diff_floor", "critical_patch", "path_groups"}
+    if set(coverage_section) != expected_keys:
         raise ValueError("consumer quality_debt.yml template coverage keys differ from the starter schema")
+    if coverage_section["path_groups"] != {}:
+        raise ValueError("consumer quality_debt.yml template must declare empty path_groups")
     critical_section = coverage_section["critical_patch"]
     if not isinstance(critical_section, dict) or set(critical_section) != {"target", "paths"}:
         raise ValueError("consumer quality_debt.yml template critical_patch must set target and paths")
+    defaults = load_policy(None)
     policy = load_policy_bytes(raw)
-    if policy.path_groups:
-        raise ValueError("consumer quality_debt.yml template must not declare repository-specific path_groups")
-    validate_coverage_non_regression(load_policy(None), policy)
+    validate_coverage_non_regression(defaults, policy)
+    if policy != defaults:
+        raise ValueError("consumer quality_debt.yml template must match evaluate_coverage defaults exactly")
 
 
 def validate_common_security(root: Path) -> None:
