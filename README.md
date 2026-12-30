@@ -838,6 +838,27 @@ whenever the branch advances. If the current checks block the correction,
 stop for an audited migration. Never bypass a gate. This read-only check
 does not authorize installation or release.
 
+### Checking consumer readiness locally
+
+Before onboarding a candidate repository, run the read-only preflight from a
+trusted platform checkout against a candidate repository root whose `.git`
+metadata you trust:
+
+```sh
+python -I -B /path/to/platform/scripts/check_consumer_readiness.py \
+  --target /path/to/candidate --profile python
+```
+
+Pass `--base-sha FULL_BASE_SHA` to include protected-base policy non-regression,
+checkout consistency, and changed-Python path checks, `--target-site PATH` to
+evaluate strict mypy against installed PEP 561 target packages without running
+target code, or `--json` for deterministic machine-readable output. The command
+inspects working-tree link safety and rejects repository-configured Git helpers
+before calling Git with optional locks disabled, never imports or executes
+target source code or tests, reports structured redacted diagnostics without
+modifying the candidate repository, exits `0` only when every check passes, and
+does not authorize adoption, ruleset creation, or merge.
+
 ## Consumer installation
 
 A consumer copies no workflow. The organization ruleset supplies the gate. Every
