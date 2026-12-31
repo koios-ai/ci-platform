@@ -2299,7 +2299,15 @@ def _validate_bandit_nosec_warnings(
             scopes_for_rule: list[tuple[ast.AST, int, int]] = []
             for fl, fcol, fend_col, fr_start, fr_end in suppressed_coords:
                 matched_fbindings: list[tuple[int, ast.AST, int, int]] = []
-                for fnode in nodes_by_line.get(fl, ()):
+                candidate_fnodes: list[ast.AST] = list(nodes_by_line.get(fl, ()))
+                if "Call" in check_types and fr_start < fl <= fr_end:
+                    candidate_fnodes.extend(
+                        call_node
+                        for call_node in nodes_by_line.get(fr_start, ())
+                        if isinstance(call_node, ast.Call)
+                        and any(getattr(kw.value, "lineno", None) == fl for kw in call_node.keywords)
+                    )
+                for fnode in candidate_fnodes:
                     if getattr(fnode, "col_offset", None) != fcol or getattr(fnode, "end_col_offset", None) != fend_col:
                         continue
                     fscope = _bandit_warning_scope(fnode, check_types, parents)
