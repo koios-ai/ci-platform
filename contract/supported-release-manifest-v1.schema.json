@@ -1,0 +1,180 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://koios-ai.github.io/ci-platform/contract/supported-release-manifest-v1.schema.json",
+  "title": "Koios CI Platform Supported Release Manifest v1",
+  "description": "Closed, bounded release manifest authenticating allowed full platform commit SHAs and exact SHA-256 digests of merge-gate workflows and consumer-facing contract/runtime files.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "repository",
+    "maximum_supported_releases",
+    "releases"
+  ],
+  "properties": {
+    "schema": {
+      "const": "koios-ci/supported-release-manifest-v1"
+    },
+    "repository": {
+      "const": "koios-ai/ci-platform"
+    },
+    "maximum_supported_releases": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10
+    },
+    "releases": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 10,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "release_id",
+          "commit_sha",
+          "status",
+          "support_tier",
+          "cutover_permitted",
+          "artifact_count",
+          "artifact_tree_sha256",
+          "merge_gate_workflow_digests",
+          "consumer_file_digests"
+        ],
+        "properties": {
+          "release_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+          },
+          "commit_sha": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "active",
+              "deprecated",
+              "revoked"
+            ]
+          },
+          "support_tier": {
+            "type": "string",
+            "enum": [
+              "hosted-canaries-only",
+              "supported"
+            ]
+          },
+          "cutover_permitted": {
+            "type": "boolean"
+          },
+          "artifact_count": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10000
+          },
+          "artifact_tree_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "merge_gate_workflow_digests": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              ".github/workflows/merge-gate-critical-ml-v1.yml",
+              ".github/workflows/merge-gate-node-v1.yml",
+              ".github/workflows/merge-gate-powershell-v1.yml",
+              ".github/workflows/merge-gate-python-v1.yml",
+              ".github/workflows/merge-gate-v1.yml"
+            ],
+            "properties": {
+              ".github/workflows/merge-gate-critical-ml-v1.yml": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              ".github/workflows/merge-gate-node-v1.yml": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              ".github/workflows/merge-gate-powershell-v1.yml": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              ".github/workflows/merge-gate-python-v1.yml": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              ".github/workflows/merge-gate-v1.yml": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          },
+          "consumer_file_digests": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "contract/bandit-v1.ini",
+              "contract/coverage-v1.ini",
+              "contract/deterministic-quality-v1.json",
+              "contract/mypy-v1.ini",
+              "contract/pytest-v1.ini",
+              "contract/ruff-v1.toml",
+              "contract/secret-scan-v1.json",
+              "contract/test-policy-v1.schema.json",
+              "contract/v1.json",
+              "docker/ci-python-runtime.Dockerfile",
+              "requirements-dev-linux.lock"
+            ],
+            "properties": {
+              "contract/bandit-v1.ini": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "contract/coverage-v1.ini": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "contract/deterministic-quality-v1.json": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "contract/mypy-v1.ini": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "contract/pytest-v1.ini": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "contract/ruff-v1.toml": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "contract/secret-scan-v1.json": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "contract/test-policy-v1.schema.json": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "contract/v1.json": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "docker/ci-python-runtime.Dockerfile": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "requirements-dev-linux.lock": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
