@@ -43,9 +43,11 @@ def snapshot(repo: Path, commit: str, *, include_patches: bool = False) -> dict[
     listing = _git(repo, "ls-tree", "--full-tree", "-rlz", commit)
     if len(listing) > 16_000_000 or listing.count(b"\0") > 100_000:
         raise ValueError("tree too large")
+    if listing and not listing.endswith(b"\0"):
+        raise ValueError("truncated tree listing")
     result: dict[str, bytes] = {}
     total = 0
-    for row in listing.removesuffix(b"\0").split(b"\0"):
+    for row in listing[:-1].split(b"\0") if listing else ():
         meta, name = row.decode("utf-8").split("\t", 1)
         mode, kind, oid, size = meta.split()
         if mode not in ("100644", "100755") or kind != "blob" or "\\" in name:
@@ -80,6 +82,10 @@ def _unique(items: list[tuple[str, Any]]) -> dict[str, Any]:
     if len(result) != len(items) or "<<" in result:
         raise ValueError("duplicate or merged mapping key")
     return result
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"unsupported JSON constant: {token}")
 
 
 def _mapping(value: Any) -> dict[str, Any]:
@@ -133,7 +139,15 @@ def _members(files: dict[str, bytes], patterns: Any) -> dict[str, dict[str, Any]
             matches = [p for p in patterns if p == folder or p == posixpath.dirname(folder) + "/*"]
             if len(matches) != 1 or not all(PART.fullmatch(p) for p in folder.split("/")):
                 raise ValueError("ambiguous or undeclared workspace member")
-        members[folder] = _mapping(json.loads(data.decode("utf-8"), object_pairs_hook=_unique))
+        try:
+            manifest_data = json.loads(
+                data.decode("utf-8"),
+                object_pairs_hook=_unique,
+                parse_constant=_reject_json_constant,
+            )
+        except RecursionError as error:
+            raise ValueError("JSON nesting limit exceeded") from error
+        members[folder] = _mapping(manifest_data)
     if "." not in members or len(members) < 2:
         raise ValueError("incomplete workspace")
     return members
@@ -554,7 +568,16 @@ def verify_member_patch(repo: Path, base: str, head: str, member: str, package: 
         dependency_graph(current)
     except yaml.YAMLError as exc:
         raise ValueError("invalid workspace YAML") from exc
-    data = json.loads(before[manifest])
+    try:
+        data = _mapping(
+            json.loads(
+                before[manifest].decode("utf-8"),
+                object_pairs_hook=_unique,
+                parse_constant=_reject_json_constant,
+            )
+        )
+    except RecursionError as error:
+        raise ValueError("JSON nesting limit exceeded") from error
     (group,) = (key for key in GROUPS if package in data.get(key, {}))
     old = data[group][package]
     if (
@@ -565,7 +588,17 @@ def verify_member_patch(repo: Path, base: str, head: str, member: str, package: 
         raise ValueError("expected a newer patch")
     pattern = rb'("' + re.escape(package.encode()) + rb'"\s*:\s*")' + re.escape(old.encode()) + b'"'
     expected, count = re.subn(pattern, lambda m: m[1] + version.encode() + b'"', before[manifest])
-    if count != 1 or expected != after[manifest] or json.loads(after[manifest])[group][package] != version:
+    try:
+        after_data = _mapping(
+            json.loads(
+                after[manifest].decode("utf-8"),
+                object_pairs_hook=_unique,
+                parse_constant=_reject_json_constant,
+            )
+        )
+    except RecursionError as error:
+        raise ValueError("JSON nesting limit exceeded") from error
+    if count != 1 or expected != after[manifest] or after_data[group][package] != version:
         raise ValueError("expected only the selected pin to change")
     old_sri = _package_integrity(previous["packages"].get(f"{package}@{old}"))
     new_sri = _package_integrity(current["packages"].get(f"{package}@{version}"))
