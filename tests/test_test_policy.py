@@ -2041,3 +2041,664 @@ def test_remove_coverage_config_preserves_replaced_file_and_directory_on_ownersh
                 target.unlink()
         if link_path.parent.exists():
             link_path.parent.rmdir()
+
+
+def test_parse_policy_bytes_and_manifest_reject_non_standard_json_constants(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = load_module(POLICY_SCRIPT, "test_policy_json_constants")
+    with pytest.raises(ValueError, match="non-standard JSON constant"):
+        module.parse_policy_bytes(b'{"version": NaN}')
+    with pytest.raises(ValueError, match="not valid UTF-8 JSON"):
+        module.parse_policy_bytes(b"[" * 10_000 + b"]" * 10_000)
+
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text('{"schema_version": NaN}', encoding="utf-8")
+    target = tmp_path / "repo"
+    target.mkdir()
+    with pytest.raises(ValueError, match="non-standard JSON constant"):
+        module.load_policy_from_protected_manifest(target, manifest, "a" * 40)
+
+    inside = target / "manifest.json"
+    inside.write_text("{}", encoding="utf-8")
+    reader_called = False
+
+    def fail_if_read(*_args: object, **_kwargs: object) -> bytes:
+        nonlocal reader_called
+        reader_called = True
+        raise AssertionError("reader must not open rejected manifest locations")
+
+    real_resolve = module.pathlib.Path.resolve
+    resolved_inside = inside.resolve()
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "_read_bounded_regular_file", fail_if_read)
+        with pytest.raises(ValueError, match="must be outside the candidate checkout"):
+            module.load_policy_from_protected_manifest(target, inside, "a" * 40)
+        assert not reader_called
+
+        outside = tmp_path / "redirected.json"
+        outside.write_text("{}", encoding="utf-8")
+        patch.setattr(
+            module.pathlib.Path,
+            "resolve",
+            lambda self, strict=False: resolved_inside if self == outside else real_resolve(self, strict=strict),
+        )
+        with pytest.raises(ValueError, match="must be outside the candidate checkout"):
+            module.load_policy_from_protected_manifest(target, outside, "a" * 40)
+        assert not reader_called
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            module.pathlib.Path,
+            "resolve",
+            lambda self, strict=False: (
+                (_ for _ in ()).throw(PermissionError("denied")) if strict else real_resolve(self, strict=strict)
+            ),
+        )
+        with pytest.raises(ValueError, match="protected-base manifest is unavailable"):
+            module.load_policy_from_protected_manifest(target, manifest, "a" * 40)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            module.pathlib.Path,
+            "resolve",
+            lambda self, strict=False: (
+                (_ for _ in ()).throw(RuntimeError("Symlink loop")) if strict else real_resolve(self, strict=strict)
+            ),
+        )
+        with pytest.raises(ValueError, match="protected-base manifest is unavailable"):
+            module.load_policy_from_protected_manifest(target, manifest, "a" * 40)
+
+    if sys.platform != "win32":
+        loop_a = tmp_path / "loop_a.json"
+        loop_b = tmp_path / "loop_b.json"
+        loop_a.symlink_to(loop_b)
+        loop_b.symlink_to(loop_a)
+        with pytest.raises(ValueError, match="not a bounded regular file"):
+            module.load_policy_from_protected_manifest(target, loop_a, "a" * 40)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            module.pathlib.Path,
+            "resolve",
+            lambda _self, strict=False: (_ for _ in ()).throw(PermissionError("denied")),
+        )
+        with pytest.raises(ValueError, match="external pytest config resolution failed"):
+            module.validate_external_pytest_config(module.PYTEST_CONFIG)
+
+    real_abspath = module.os.path.abspath
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            module.os.path,
+            "abspath",
+            lambda p: (
+                (_ for _ in ()).throw(OSError("cwd unavailable"))
+                if Path(os.fsdecode(p)) in {Path("pytest.ini"), Path("manifest.json")}
+                else real_abspath(p)
+            ),
+        )
+        with pytest.raises(ValueError, match="external pytest config resolution failed"):
+            module.validate_external_pytest_config(Path("pytest.ini"))
+        with pytest.raises(ValueError, match="protected-base manifest is unavailable"):
+            module.load_policy_from_protected_manifest(target, Path("manifest.json"), "a" * 40)
+
+    for error in (PermissionError("denied"), RuntimeError("Symlink loop")):
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                module.pathlib.Path,
+                "resolve",
+                lambda _self, strict=False, err=error: (_ for _ in ()).throw(err),
+            )
+            with pytest.raises(ValueError, match="repository root is unavailable"):
+                module.load_policy_from_protected_manifest(target, manifest, "a" * 40)
+            with pytest.raises(ValueError, match="repository root is unavailable"):
+                module.load_policy_from_base(target, "a" * 40)
+            with pytest.raises(ValueError, match="repository root is unavailable"):
+                module.validate_test_policy(
+                    {
+                        "version": 1,
+                        "test_roots": ["tests"],
+                        "marker_exclusions": [],
+                        "registered_markers": [],
+                        "disabled_plugins": [],
+                        "coverage_sources": ["src"],
+                        "protected_support_files": [],
+                        "critical_tests": {
+                            "leakage": [],
+                            "lineage": [],
+                            "model": [],
+                            "schema": [],
+                            "parity": [],
+                        },
+                        "unexpected_skip_policy": "fail",
+                    },
+                    root=target,
+                )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            module.pathlib.Path,
+            "is_dir",
+            lambda _self: (_ for _ in ()).throw(PermissionError("denied")),
+        )
+        with pytest.raises(ValueError, match="repository root is unavailable"):
+            module.validate_test_policy(
+                {
+                    "version": 1,
+                    "test_roots": ["tests"],
+                    "marker_exclusions": [],
+                    "registered_markers": [],
+                    "disabled_plugins": [],
+                    "coverage_sources": ["src"],
+                    "protected_support_files": [],
+                    "critical_tests": {
+                        "leakage": [],
+                        "lineage": [],
+                        "model": [],
+                        "schema": [],
+                        "parity": [],
+                    },
+                    "unexpected_skip_policy": "fail",
+                },
+                root=target,
+            )
+
+
+def test_validate_test_policy_rejects_reparse_and_symlink_entries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = load_module(POLICY_SCRIPT, "test_policy_contained_entries")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_leakage.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    policy = {
+        "version": 1,
+        "test_roots": ["tests"],
+        "marker_exclusions": [],
+        "registered_markers": [],
+        "disabled_plugins": [],
+        "coverage_sources": ["src"],
+        "protected_support_files": [],
+        "critical_tests": {
+            "leakage": ["tests/test_leakage.py"],
+            "lineage": [],
+            "model": [],
+            "schema": [],
+            "parity": [],
+        },
+        "unexpected_skip_policy": "fail",
+    }
+    assert module.validate_test_policy(policy, root=tmp_path)["version"] == 1
+
+    # Single-file coverage_sources continue to validate cleanly under _lstat_contained.
+    single_file_policy = {**policy, "coverage_sources": ["src/app.py"]}
+    assert module.validate_test_policy(single_file_policy, root=tmp_path)["coverage_sources"] == ["src/app.py"]
+
+    # Coverage-source ambiguity uses the validated _lstat_contained results rather than os.path.lexists.
+    (tmp_path / "src" / "pkg").mkdir()
+    (tmp_path / "src" / "pkg.py").write_text("VALUE = 1\n", encoding="utf-8")
+    ambiguous_policy = {**policy, "coverage_sources": ["src/pkg"]}
+    with monkeypatch.context() as patch:
+        patch.setattr(module.os.path, "lexists", lambda _p: False)
+        with pytest.raises(ValueError, match="names both a path and a module"):
+            module.validate_test_policy(ambiguous_policy, root=tmp_path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "_is_reparse_point", lambda _meta: True)
+        with pytest.raises(ValueError, match="link or reparse point"):
+            module.validate_test_policy(policy, root=tmp_path)
+
+    if sys.platform != "win32":
+        outside = tmp_path / "outside.py"
+        outside.write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+        critical = tmp_path / "tests" / "test_leakage.py"
+        critical.unlink()
+        critical.symlink_to(outside)
+        with pytest.raises(ValueError, match="link or reparse point"):
+            module.validate_test_policy(policy, root=tmp_path)
+
+
+def test_remove_pytest_config_path_refuses_chmod_and_unlink_on_identity_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = load_module(POLICY_SCRIPT, "test_policy_remove_identity")
+    basetemp = module.pytest_basetemp_path(tmp_path / "junit.xml", "full")
+    config_path = module.stage_pytest_config(basetemp, tmp_path)
+    chmod_calls: list[Path] = []
+    unlink_calls: list[Path] = []
+    real_chmod = module.pathlib.Path.chmod
+    real_unlink = module.pathlib.Path.unlink
+    real_samestat = module.os.path.samestat
+
+    def fail_staged_samestat(first: os.stat_result, second: os.stat_result) -> bool:
+        if first.st_ino == config_path.lstat().st_ino and first.st_dev == config_path.lstat().st_dev:
+            return False
+        return real_samestat(first, second)
+
+    def track_chmod(self: Path, mode: int, *args: object, **kwargs: object) -> None:
+        chmod_calls.append(self)
+        real_chmod(self, mode, *args, **kwargs)  # type: ignore[arg-type]
+
+    def track_unlink(self: Path, *args: object, **kwargs: object) -> None:
+        unlink_calls.append(self)
+        real_unlink(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.os.path, "samestat", fail_staged_samestat)
+        patch.setattr(module.pathlib.Path, "chmod", track_chmod)
+        patch.setattr(module.pathlib.Path, "unlink", track_unlink)
+        with pytest.raises(ValueError, match=r"not a (?:bounded )?regular file"):
+            module.remove_pytest_config_path(config_path.parent, tmp_path, required=True)
+    assert chmod_calls == []
+    assert unlink_calls == []
+    assert config_path.exists()
+
+    # Clean up the still-intact staged config once identity checks succeed again.
+    module.remove_pytest_config_path(config_path.parent, tmp_path, required=True)
+    assert not config_path.parent.exists()
+
+    # A verified regular file whose bytes exceed the read limit is still removed and fails closed.
+    oversized_config = module.stage_pytest_config(basetemp, tmp_path)
+    oversized_config.chmod(module.stat.S_IREAD | module.stat.S_IWRITE)
+    oversized_config.write_bytes(b"x" * (module.PYTEST_CONFIG_LIMIT + 1))
+    with pytest.raises(ValueError, match="bytes or mode changed"):
+        module.remove_pytest_config_path(oversized_config.parent, tmp_path, required=True)
+    assert not oversized_config.parent.exists()
+
+    # PermissionError from os.open occurs before descriptor verification, so cleanup must not modify or unlink it.
+    unreadable_config = module.stage_pytest_config(basetemp, tmp_path)
+    real_open = module.os.open
+    denied_open = False
+    chmod_calls.clear()
+    unlink_calls.clear()
+
+    def deny_staged_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        nonlocal denied_open
+        if Path(str(path)) == unreadable_config or (path == "pytest.ini" and kwargs.get("dir_fd") is not None):
+            denied_open = True
+            raise PermissionError("denied")
+        return real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.os, "open", deny_staged_open)
+        patch.setattr(module.pathlib.Path, "chmod", track_chmod)
+        patch.setattr(module.pathlib.Path, "unlink", track_unlink)
+        with pytest.raises(ValueError, match="is unavailable"):
+            module.remove_pytest_config_path(unreadable_config.parent, tmp_path, required=True)
+    assert denied_open
+    assert chmod_calls == []
+    assert unlink_calls == []
+    assert unreadable_config.exists()
+    module.remove_pytest_config_path(unreadable_config.parent, tmp_path, required=True)
+    assert not unreadable_config.parent.exists()
+
+    # PermissionError from initial config_path.is_symlink() normalizes to ValueError without chmod or unlink.
+    symlink_err_config = module.stage_pytest_config(basetemp, tmp_path)
+    real_is_symlink = module.pathlib.Path.is_symlink
+    chmod_calls.clear()
+    unlink_calls.clear()
+
+    def deny_config_is_symlink(self: Path) -> bool:
+        if self == symlink_err_config:
+            raise PermissionError("is_symlink denied")
+        return real_is_symlink(self)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.pathlib.Path, "is_symlink", deny_config_is_symlink)
+        patch.setattr(module.pathlib.Path, "chmod", track_chmod)
+        patch.setattr(module.pathlib.Path, "unlink", track_unlink)
+        with pytest.raises(ValueError, match="staged pytest config is unavailable"):
+            module.remove_pytest_config_path(symlink_err_config.parent, tmp_path, required=True)
+    assert chmod_calls == []
+    assert unlink_calls == []
+    assert symlink_err_config.exists()
+    module.remove_pytest_config_path(symlink_err_config.parent, tmp_path, required=True)
+    assert not symlink_err_config.parent.exists()
+
+    # A hard-linked staged config (st_nlink > 1) must not be chmodded or unlinked.
+    hardlinked_config = module.stage_pytest_config(basetemp, tmp_path)
+    peer = tmp_path / "hardlink_peer.ini"
+    os.link(hardlinked_config, peer)
+    peer_mode_before = peer.lstat().st_mode
+    chmod_calls.clear()
+    unlink_calls.clear()
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(module.pathlib.Path, "chmod", track_chmod)
+            patch.setattr(module.pathlib.Path, "unlink", track_unlink)
+            with pytest.raises(ValueError, match="staged pytest config is not a regular file"):
+                module.remove_pytest_config_path(hardlinked_config.parent, tmp_path, required=True)
+        assert chmod_calls == []
+        assert unlink_calls == []
+        assert peer.exists()
+        assert peer.lstat().st_mode == peer_mode_before
+    finally:
+        if peer.exists():
+            peer.chmod(module.stat.S_IREAD | module.stat.S_IWRITE)
+            peer.unlink()
+    hardlinked_config.chmod(module.stat.S_IREAD)
+    module.remove_pytest_config_path(hardlinked_config.parent, tmp_path, required=True)
+    assert not hardlinked_config.parent.exists()
+
+    # Becoming writable between the initial lstat and final metadata check still triggers mode-change rejection.
+    raced_mode_config = module.stage_pytest_config(basetemp, tmp_path)
+    real_os_read = module.os.read
+    raced_mode_ino = raced_mode_config.lstat().st_ino
+    mode_flipped = False
+
+    def flip_mode_during_read(fd: int, n: int) -> bytes:
+        nonlocal mode_flipped
+        chunk = real_os_read(fd, n)
+        if not mode_flipped and os.fstat(fd).st_ino == raced_mode_ino:
+            mode_flipped = True
+            raced_mode_config.chmod(module.stat.S_IREAD | module.stat.S_IWRITE)
+        return chunk
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.os, "read", flip_mode_during_read)
+        with pytest.raises(ValueError, match="bytes or mode changed"):
+            module.remove_pytest_config_path(raced_mode_config.parent, tmp_path, required=True)
+    assert mode_flipped
+    assert not raced_mode_config.parent.exists()
+
+    # Replacing the staged file between initial lstat and open fails closed without chmod/fchmod or unlink.
+    swapped_config = module.stage_pytest_config(basetemp, tmp_path)
+    replacement = tmp_path / "replacement.ini"
+    replacement.write_bytes(swapped_config.read_bytes())
+    swapped_once = False
+    chmod_calls.clear()
+    unlink_calls.clear()
+    real_os_open = module.os.open
+    real_os_fchmod = getattr(module.os, "fchmod", None)
+    real_os_unlink = module.os.unlink
+
+    def swap_before_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        nonlocal swapped_once
+        is_target = path == swapped_config or (path == "pytest.ini" and kwargs.get("dir_fd") is not None)
+        if is_target and not swapped_once:
+            swapped_once = True
+            real_chmod(swapped_config, module.stat.S_IREAD | module.stat.S_IWRITE)
+            os.replace(replacement, swapped_config)
+            real_chmod(swapped_config, module.stat.S_IREAD)
+        return real_os_open(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.os, "open", swap_before_open)
+        patch.setattr(module.pathlib.Path, "chmod", track_chmod)
+        patch.setattr(module.pathlib.Path, "unlink", track_unlink)
+        if real_os_fchmod is not None:
+            patch.setattr(module.os, "fchmod", lambda fd, mode: chmod_calls.append(Path(f"fd:{fd}")))
+        patch.setattr(module.os, "unlink", lambda p, **_kw: unlink_calls.append(Path(str(p))))
+        with pytest.raises(ValueError, match=r"staged pytest config is not a (?:bounded )?regular file"):
+            module.remove_pytest_config_path(swapped_config.parent, tmp_path, required=True)
+    assert swapped_once
+    assert chmod_calls == []
+    assert unlink_calls == []
+    assert swapped_config.exists()
+    module.remove_pytest_config_path(swapped_config.parent, tmp_path, required=True)
+    assert not swapped_config.parent.exists()
+
+    # Replacing the staged file between chmod/fchmod and unlink fails closed without unlinking the replacement.
+    if sys.platform == "linux":
+        assert module._supports_posix_dir_cleanup()
+    mid_cleanup_config = module.stage_pytest_config(basetemp, tmp_path)
+    mid_replacement = tmp_path / "mid_replacement.ini"
+    mid_replacement.write_bytes(mid_cleanup_config.read_bytes())
+    mid_swapped = False
+    unlink_calls.clear()
+
+    def swap_after_fchmod(fd: int, mode: int) -> None:
+        nonlocal mid_swapped
+        assert real_os_fchmod is not None
+        real_os_fchmod(fd, mode)
+        if not mid_swapped:
+            mid_swapped = True
+            os.replace(mid_replacement, mid_cleanup_config)
+
+    def swap_after_path_chmod(self: Path, mode: int) -> None:
+        nonlocal mid_swapped
+        real_chmod(self, mode)
+        if self == mid_cleanup_config and not mid_swapped:
+            mid_swapped = True
+            os.replace(mid_replacement, mid_cleanup_config)
+
+    with monkeypatch.context() as patch:
+        if module._supports_posix_dir_cleanup():
+            patch.setattr(module.os, "fchmod", swap_after_fchmod)
+            patch.setattr(module.os, "unlink", lambda p, **_kw: unlink_calls.append(Path(str(p))))
+        else:
+            patch.setattr(module.pathlib.Path, "chmod", swap_after_path_chmod)
+            patch.setattr(module.pathlib.Path, "unlink", track_unlink)
+        with pytest.raises(ValueError, match="staged pytest config is not a regular file"):
+            module.remove_pytest_config_path(mid_cleanup_config.parent, tmp_path, required=True)
+    assert mid_swapped
+    assert unlink_calls == []
+    assert mid_cleanup_config.exists()
+    mid_cleanup_config.chmod(module.stat.S_IREAD)
+    module.remove_pytest_config_path(mid_cleanup_config.parent, tmp_path, required=True)
+    assert not mid_cleanup_config.parent.exists()
+
+    # A mid-read OSError on an identity-verified regular staged config still cleans up and fails closed.
+    read_fail_config = module.stage_pytest_config(basetemp, tmp_path)
+    read_target_ino = read_fail_config.lstat().st_ino
+
+    def fail_staged_read(fd: int, n: int) -> bytes:
+        if os.fstat(fd).st_ino == read_target_ino:
+            raise OSError("disk read failed")
+        return real_os_read(fd, n)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.os, "read", fail_staged_read)
+        with pytest.raises(ValueError, match="bytes or mode changed"):
+            module.remove_pytest_config_path(read_fail_config.parent, tmp_path, required=True)
+    assert not read_fail_config.parent.exists()
+
+    # Cleanup OSErrors during chmod/unlink/rmdir normalize to ValueError.
+    cleanup_fail_config = module.stage_pytest_config(basetemp, tmp_path)
+    with monkeypatch.context() as patch:
+        if module._supports_posix_dir_cleanup():
+            patch.setattr(
+                module.os,
+                "unlink",
+                lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("unlink blocked")),
+            )
+        else:
+            patch.setattr(
+                module.pathlib.Path,
+                "unlink",
+                lambda _self, *_a, **_kw: (_ for _ in ()).throw(PermissionError("unlink blocked")),
+            )
+        with pytest.raises(ValueError, match="cleanup failed"):
+            module.remove_pytest_config_path(cleanup_fail_config.parent, tmp_path, required=True)
+    cleanup_fail_config.chmod(module.stat.S_IREAD | module.stat.S_IWRITE)
+    real_os_unlink(cleanup_fail_config)
+    cleanup_fail_config.parent.rmdir()
+    assert not cleanup_fail_config.parent.exists()
+
+    # In-place post-read size modification on the same inode must still fail closed after cleanup.
+    post_read_config = module.stage_pytest_config(basetemp, tmp_path)
+    post_read_ino = post_read_config.lstat().st_ino
+    appended = False
+
+    def append_at_eof(fd: int, n: int) -> bytes:
+        nonlocal appended
+        chunk = real_os_read(fd, n)
+        if not chunk and not appended and os.fstat(fd).st_ino == post_read_ino:
+            appended = True
+            post_read_config.chmod(module.stat.S_IREAD | module.stat.S_IWRITE)
+            with post_read_config.open("ab") as handle:
+                handle.write(b"\n# appended\n")
+            post_read_config.chmod(module.stat.S_IREAD)
+        return chunk
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.os, "read", append_at_eof)
+        with pytest.raises(ValueError, match="bytes or mode changed"):
+            module.remove_pytest_config_path(post_read_config.parent, tmp_path, required=True)
+    assert appended
+    assert not post_read_config.parent.exists()
+
+
+def test_protected_manifest_and_candidate_files_reject_identity_swaps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = load_module(POLICY_SCRIPT, "test_policy_identity_swaps")
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (repo / "tests").mkdir()
+    test_file = repo / "tests" / "test_leakage.py"
+    test_bytes = b"def test_ok():\n    assert True\n"
+    test_file.write_bytes(test_bytes)
+    policy_payload = {
+        "version": 1,
+        "test_roots": ["tests"],
+        "marker_exclusions": [],
+        "registered_markers": [],
+        "disabled_plugins": [],
+        "coverage_sources": ["src"],
+        "protected_support_files": [],
+        "critical_tests": {
+            "leakage": ["tests/test_leakage.py"],
+            "lineage": [],
+            "model": [],
+            "schema": [],
+            "parity": [],
+        },
+        "unexpected_skip_policy": "fail",
+    }
+    base_sha = "a" * 40
+    manifest_payload = {
+        "schema_version": 1,
+        "base_sha": base_sha,
+        "policy": policy_payload,
+        "protected_sha256": {
+            "tests/test_leakage.py": hashlib.sha256(test_bytes).hexdigest(),
+        },
+    }
+    manifest_bytes = json.dumps(manifest_payload).encode("utf-8")
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_bytes(manifest_bytes)
+
+    # Replacing the manifest inode between initial lstat/resolve and descriptor read fails closed.
+    real_resolve = module.pathlib.Path.resolve
+
+    def swap_manifest_on_resolve(self: Path, strict: bool = False) -> Path:
+        resolved = real_resolve(self, strict=strict)
+        if strict and self.name == "manifest.json":
+            replacement = tmp_path / "manifest_replacement.json"
+            replacement.write_bytes(manifest_bytes)
+            replacement.replace(manifest_path)
+        return resolved
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.pathlib.Path, "resolve", swap_manifest_on_resolve)
+        with pytest.raises(ValueError, match="protected-base manifest ownership changed"):
+            module.load_policy_from_protected_manifest(repo, manifest_path, base_sha)
+
+    # Replacing a protected candidate file inode between _lstat_contained and descriptor read fails closed.
+    real_lstat_contained = module._lstat_contained
+
+    def swap_candidate_after_lstat(root: Path, relative: str) -> tuple[Path, os.stat_result] | None:
+        result = real_lstat_contained(root, relative)
+        if result is not None and relative == "tests/test_leakage.py":
+            replacement = repo / "tests" / "test_leakage_replacement.py"
+            replacement.write_bytes(test_bytes)
+            replacement.replace(test_file)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "_lstat_contained", swap_candidate_after_lstat)
+        with pytest.raises(
+            ValueError,
+            match=r"protected candidate test/support file \(tests/test_leakage\.py\) ownership changed",
+        ):
+            module.load_policy_from_protected_manifest(repo, manifest_path, base_sha)
+
+
+def test_load_policy_from_base_hardens_git_lookup_and_rejects_symlinks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = load_module(POLICY_SCRIPT, "test_policy_git_hardening")
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.invalid", "-c", "core.autocrlf=false", *args],
+            cwd=tmp_path,
+            env=env,
+            text=True,
+        ).strip()
+
+    git("init", "-q")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_leakage.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    policy_path = tmp_path / ".github" / "ci-platform-test-policy.json"
+    policy_path.parent.mkdir(parents=True, exist_ok=True)
+    policy_payload = {
+        "version": 1,
+        "test_roots": ["tests"],
+        "marker_exclusions": [],
+        "registered_markers": [],
+        "disabled_plugins": [],
+        "coverage_sources": ["src"],
+        "protected_support_files": [],
+        "critical_tests": {
+            "leakage": ["tests/test_leakage.py"],
+            "lineage": [],
+            "model": [],
+            "schema": [],
+            "parity": [],
+        },
+        "unexpected_skip_policy": "fail",
+    }
+    policy_path.write_text(json.dumps(policy_payload), encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "base")
+    base_sha = git("rev-parse", "HEAD")
+    tree_sha = git("rev-parse", "HEAD^{tree}")
+
+    monkeypatch.setenv("GIT_DIR", str(ROOT / ".git"))
+    loaded, _ = module.load_policy_from_base(tmp_path, base_sha)
+    assert loaded == policy_payload
+
+    with pytest.raises(ValueError, match="no readable CI test policy"):
+        module.load_policy_from_base(tmp_path, tree_sha)
+
+    blob_oid = git("rev-parse", f"{base_sha}:.github/ci-platform-test-policy.json")
+    git("update-index", "--cacheinfo", f"120000,{blob_oid},.github/ci-platform-test-policy.json")
+    git("commit", "-qm", "symlink policy")
+    symlink_sha = git("rev-parse", "HEAD")
+    with pytest.raises(ValueError, match="no readable CI test policy"):
+        module.load_policy_from_base(tmp_path, symlink_sha)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            module.pathlib.Path,
+            "is_symlink",
+            lambda _self: (_ for _ in ()).throw(PermissionError("denied")),
+        )
+        with pytest.raises(ValueError, match="unavailable"):
+            module._read_bounded_regular_file(policy_path, 1024, label="test policy")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.os.path, "samestat", lambda _a, _b: False)
+        with pytest.raises(ValueError, match="not a bounded regular file"):
+            module.load_policy_from_base(tmp_path, base_sha)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            module.subprocess,
+            "check_output",
+            lambda *_a, **_kw: (_ for _ in ()).throw(FileNotFoundError("git missing")),
+        )
+        with pytest.raises(ValueError, match="no readable CI test policy"):
+            module.load_policy_from_base(tmp_path, base_sha)

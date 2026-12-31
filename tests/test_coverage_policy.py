@@ -1227,3 +1227,280 @@ def test_check_xml_bipartite_augmenting_path_reassigns_ambiguous_rows() -> None:
     )
     with pytest.raises(ValueError, match="ambiguous coverage XML filename"):
         module._check_xml(report, unsatisfiable, prefixes)
+
+
+@pytest.mark.parametrize(
+    ("raw", "pattern"),
+    [
+        (b"coverage:\n  global_floor: 50\n  global_floor: 10\n", "duplicate YAML key"),
+        (b"coverage:\n  <<: {global_floor: 10}\n  diff_floor: 95\n", "YAML merge"),
+        (b"base: &anchor\n  global_floor: 50\ncoverage: *anchor\n", "YAML anchors or aliases"),
+        (b"!!map [1, 2]\n", "explicit YAML tags"),
+        (b"!!bool invalid\n", "explicit YAML tags"),
+        (b"# comment only\n", "empty"),
+        (b"null\n", "empty"),
+    ],
+)
+def test_load_policy_bytes_rejects_ambiguous_or_empty_yaml(raw: bytes, pattern: str) -> None:
+    module = load_module()
+    with pytest.raises(ValueError, match=pattern):
+        module.load_policy_bytes(raw)
+
+
+def test_load_policy_bytes_enforces_yaml_depth_and_event_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = load_module()
+    deep_yaml = (b"[" * (module.MAX_YAML_DEPTH + 2)) + (b"]" * (module.MAX_YAML_DEPTH + 2))
+    with pytest.raises(ValueError, match="YAML nesting limit"):
+        module.load_policy_bytes(deep_yaml)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "MAX_YAML_EVENTS", 5)
+        with pytest.raises(ValueError, match="YAML event limit"):
+            module.load_policy_bytes(b"coverage:\n  global_floor: 50\n  diff_floor: 95\n")
+
+
+def test_load_policy_and_reader_reject_oversized_non_regular_and_swapped_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = load_module()
+    assert module.load_policy(tmp_path / "missing.yml") == module.load_policy(None)
+
+    directory = tmp_path / "quality_debt.yml"
+    directory.mkdir()
+    with pytest.raises(ValueError, match="not a regular file"):
+        module.load_policy(directory)
+
+    regular = tmp_path / "valid.yml"
+    regular.write_text("coverage:\n  global_floor: 60\n", encoding="utf-8")
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "MAX_POLICY_BYTES", 8)
+        with pytest.raises(ValueError, match="oversized"):
+            module.load_policy(regular)
+        with pytest.raises(ValueError, match="size limit"):
+            module.load_policy_bytes(regular.read_bytes())
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.os, "lstat", lambda _p: (_ for _ in ()).throw(PermissionError("denied")))
+        with pytest.raises(ValueError, match="missing or unreadable"):
+            module.load_policy(regular)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            module.pathlib.Path,
+            "is_symlink",
+            lambda _self: (_ for _ in ()).throw(PermissionError("denied")),
+        )
+        with pytest.raises(ValueError, match="missing or unreadable"):
+            module._read_regular_file(regular, max_bytes=1024, label="quality-debt registry")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "_is_reparse_point", lambda _meta: True)
+        with pytest.raises(ValueError, match="not a regular file"):
+            module.load_policy(regular)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.os.path, "samestat", lambda _a, _b: False)
+        with pytest.raises(ValueError, match="not a regular file"):
+            module._read_regular_file(regular, max_bytes=1024, label="quality-debt registry")
+
+    closed: list[int] = []
+    real_close = module.os.close
+
+    def track_close(fd: int) -> None:
+        closed.append(fd)
+        real_close(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.os, "read", lambda _fd, _n: (_ for _ in ()).throw(OSError("io fail")))
+        patch.setattr(module.os, "close", track_close)
+        with pytest.raises(ValueError, match="missing or unreadable"):
+            module._read_regular_file(regular, max_bytes=1024, label="quality-debt registry")
+    assert len(closed) == 1
+
+    def failing_close(fd: int) -> None:
+        real_close(fd)
+        raise OSError("close fail")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.os, "close", failing_close)
+        with pytest.raises(ValueError, match="missing or unreadable"):
+            module._read_regular_file(regular, max_bytes=1024, label="quality-debt registry")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.os.path, "samestat", lambda _a, _b: False)
+        patch.setattr(module.os, "close", failing_close)
+        with pytest.raises(ValueError, match="not a regular file"):
+            module._read_regular_file(regular, max_bytes=1024, label="quality-debt registry")
+
+    read_calls = 0
+
+    def short_read(_fd: int, _n: int) -> bytes:
+        nonlocal read_calls
+        read_calls += 1
+        return b"cov" if read_calls == 1 else b""
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.os, "read", short_read)
+        with pytest.raises(ValueError, match="truncated or modified"):
+            module._read_regular_file(regular, max_bytes=1024, label="quality-debt registry")
+
+    if not hasattr(os, "O_NOFOLLOW"):
+        real_lstat = os.lstat
+
+        def zero_inode(path: Path) -> Any:
+            result = real_lstat(path)
+            return type(
+                "ZeroInoStat",
+                (),
+                {
+                    "st_mode": result.st_mode,
+                    "st_ino": 0,
+                    "st_dev": result.st_dev,
+                    "st_size": result.st_size,
+                    "st_file_attributes": getattr(result, "st_file_attributes", 0),
+                },
+            )()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(module.os, "lstat", zero_inode)
+            with pytest.raises(ValueError, match="non-symlink regular file"):
+                module._read_regular_file(regular, max_bytes=1024, label="quality-debt registry")
+
+    if sys.platform != "win32":
+        dangling = tmp_path / "dangling.yml"
+        dangling.symlink_to(tmp_path / "does-not-exist.yml")
+        with pytest.raises(ValueError, match="not a regular file"):
+            module.load_policy(dangling)
+
+
+def test_load_policy_from_base_hardens_git_lookup_and_rejects_symlinks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = load_module()
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.invalid", "-c", "core.autocrlf=false", *args],
+            cwd=tmp_path,
+            env=env,
+            text=True,
+        ).strip()
+
+    git("init", "-q")
+    (tmp_path / "quality_debt.yml").write_text("coverage:\n  global_floor: 65\n", encoding="utf-8")
+    git("add", "quality_debt.yml")
+    git("commit", "-qm", "base")
+    base_sha = git("rev-parse", "HEAD")
+    tree_sha = git("rev-parse", "HEAD^{tree}")
+
+    monkeypatch.setenv("GIT_DIR", str(ROOT / ".git"))
+    assert module.load_policy_from_base(tmp_path, base_sha).global_floor == 65.0
+
+    with pytest.raises(ValueError, match="not a commit"):
+        module.load_policy_from_base(tmp_path, tree_sha)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "MAX_POLICY_BYTES", 8)
+        with pytest.raises(ValueError, match="size limit"):
+            module.load_policy_from_base(tmp_path, base_sha)
+
+    blob_oid = git("rev-parse", "HEAD:quality_debt.yml")
+    git("update-index", "--cacheinfo", f"120000,{blob_oid},quality_debt.yml")
+    git("commit", "-qm", "symlink policy")
+    symlink_sha = git("rev-parse", "HEAD")
+    with pytest.raises(ValueError, match="regular tracked file"):
+        module.load_policy_from_base(tmp_path, symlink_sha)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            module.subprocess,
+            "check_output",
+            lambda *_a, **_kw: (_ for _ in ()).throw(FileNotFoundError("git missing")),
+        )
+        with pytest.raises(ValueError, match="unavailable"):
+            module.load_policy_from_base(tmp_path, base_sha)
+
+
+def test_main_rejects_nan_and_non_regular_coverage_json(tmp_path: Path) -> None:
+    nan_json = tmp_path / "coverage.json"
+    nan_json.write_text('{"totals": {"percent_covered": NaN}, "files": {}}', encoding="utf-8")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(SCRIPT),
+            "--coverage-json",
+            str(nan_json),
+            "--base-sha",
+            "a" * 40,
+            "--head-sha",
+            "b" * 40,
+            "--profile",
+            "baseline",
+            "--output",
+            str(tmp_path / "out.json"),
+        ],
+        cwd=tmp_path,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "non-standard constant" in result.stderr
+
+    directory = tmp_path / "dir.json"
+    directory.mkdir()
+    dir_result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(SCRIPT),
+            "--coverage-json",
+            str(directory),
+            "--base-sha",
+            "a" * 40,
+            "--head-sha",
+            "b" * 40,
+            "--profile",
+            "baseline",
+            "--output",
+            str(tmp_path / "out.json"),
+        ],
+        cwd=tmp_path,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert dir_result.returncode != 0
+    assert "not a regular file" in dir_result.stderr
+
+    deep_json = tmp_path / "deep.json"
+    deep_json.write_text("[" * 10_000 + "]" * 10_000, encoding="utf-8")
+    deep_result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(SCRIPT),
+            "--coverage-json",
+            str(deep_json),
+            "--base-sha",
+            "a" * 40,
+            "--head-sha",
+            "b" * 40,
+            "--profile",
+            "baseline",
+            "--output",
+            str(tmp_path / "out.json"),
+        ],
+        cwd=tmp_path,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert deep_result.returncode != 0
+    assert "coverage JSON is malformed" in deep_result.stderr

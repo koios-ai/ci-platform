@@ -10,6 +10,7 @@ import json
 import os
 import pathlib
 import re
+import stat
 import subprocess
 import tempfile
 import tokenize
@@ -25,6 +26,11 @@ from coverage.parser import PythonParser
 # At most this many files, and places in each file, are named for a missed floor.
 MAX_SHOWN = 20
 UNSHOWN = re.compile(r"[^A-Za-z0-9_./-]")
+MAX_POLICY_BYTES = 256 * 1024
+MAX_COVERAGE_JSON_BYTES = 10_000_000
+MAX_COVERAGE_XML_BYTES = 10_000_000
+MAX_YAML_EVENTS = 10_000
+MAX_YAML_DEPTH = 16
 DEFAULT_CRITICAL_PATHS: tuple[str, ...] = (
     "src/features/",
     "src/inference/",
@@ -131,21 +137,165 @@ def _coverage_policy(value: Any) -> CoveragePolicy:
     )
 
 
+class _UniqueSafeLoader(yaml.SafeLoader):
+    """Safe YAML loader that rejects duplicate mapping keys and merge keys."""
+
+
+def _construct_unique_mapping(
+    loader: _UniqueSafeLoader,
+    node: yaml.nodes.Node,
+    deep: bool = False,
+) -> dict[Any, Any]:
+    if not isinstance(node, yaml.nodes.MappingNode):
+        raise ValueError("quality-debt registry must be a YAML mapping")
+    result: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        if key_node.tag == "tag:yaml.org,2002:merge":
+            raise ValueError("quality-debt registry must not use YAML merge keys")
+        key = loader.construct_object(key_node, deep=deep)
+        if key == "<<":
+            raise ValueError("quality-debt registry must not use YAML merge keys")
+        try:
+            duplicate = key in result
+        except TypeError as error:
+            raise ValueError("quality-debt registry contains an unhashable YAML key") from error
+        if duplicate:
+            raise ValueError(f"quality-debt registry contains a duplicate YAML key: {key}")
+        result[key] = loader.construct_object(value_node, deep=deep)
+    return result
+
+
+_UniqueSafeLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_unique_mapping,
+)
+
+
+def _is_reparse_point(metadata: os.stat_result) -> bool:
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return bool(reparse_flag and (getattr(metadata, "st_file_attributes", 0) & reparse_flag))
+
+
+def _read_regular_file(
+    path: pathlib.Path,
+    *,
+    max_bytes: int,
+    label: str,
+    allow_empty: bool = False,
+) -> bytes:
+    try:
+        is_link = path.is_symlink()
+        before = os.lstat(path)
+    except OSError as error:
+        raise ValueError(f"{label} is missing or unreadable") from error
+    if is_link or stat.S_ISLNK(before.st_mode) or not stat.S_ISREG(before.st_mode) or _is_reparse_point(before):
+        raise ValueError(f"{label} is missing or not a regular file")
+    if not hasattr(os, "O_NOFOLLOW") and before.st_ino == 0:
+        raise ValueError(f"{label} cannot be verified as a non-symlink regular file")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as error:
+        raise ValueError(f"{label} is missing or unreadable") from error
+    close_error: OSError | None = None
+    active_error: BaseException | None = None
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or not os.path.samestat(before, metadata):
+            raise ValueError(f"{label} is missing or not a regular file")
+        if (not allow_empty and metadata.st_size <= 0) or metadata.st_size > max_bytes:
+            raise ValueError(f"{label} is empty or oversized")
+        chunks: list[bytes] = []
+        remaining = max_bytes + 1
+        while remaining > 0:
+            chunk = os.read(descriptor, min(remaining, 65_536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    except OSError as error:
+        active_error = ValueError(f"{label} is missing or unreadable")
+        raise active_error from error
+    except BaseException as error:
+        active_error = error
+        raise
+    finally:
+        try:
+            os.close(descriptor)
+        except OSError as error:
+            close_error = error
+            if active_error is not None:
+                active_error.add_note(f"descriptor close failed: {error}")
+    if close_error is not None:
+        raise ValueError(f"{label} is missing or unreadable") from close_error
+    if (not allow_empty and not raw) or len(raw) > max_bytes:
+        raise ValueError(f"{label} is empty or oversized")
+    if len(raw) != metadata.st_size:
+        raise ValueError(f"{label} was truncated or modified during read")
+    return raw
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"coverage JSON contains a non-standard constant: {token}")
+
+
+def _git_env() -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
+    return env
+
+
 def load_policy_bytes(raw: bytes) -> CoveragePolicy:
     if not raw:
         raise ValueError("quality-debt registry is empty")
+    if len(raw) > MAX_POLICY_BYTES:
+        raise ValueError("quality-debt registry exceeds the size limit")
     try:
         decoded = raw.decode("utf-8")
-        value = yaml.safe_load(decoded)
-    except (UnicodeDecodeError, yaml.YAMLError) as error:
+    except UnicodeDecodeError as error:
         raise ValueError("quality-debt registry is not valid UTF-8 YAML") from error
+    depth = 0
+    try:
+        for count, event in enumerate(yaml.parse(decoded, Loader=yaml.SafeLoader)):
+            if isinstance(event, yaml.AliasEvent) or getattr(event, "anchor", None):
+                raise ValueError("quality-debt registry must not use YAML anchors or aliases")
+            if getattr(event, "tag", None):
+                raise ValueError("quality-debt registry must not use explicit YAML tags")
+            if count >= MAX_YAML_EVENTS:
+                raise ValueError("quality-debt registry exceeds YAML event limit")
+            if isinstance(event, yaml.events.CollectionStartEvent):
+                depth += 1
+            elif isinstance(event, yaml.events.CollectionEndEvent):
+                depth -= 1
+            if depth > MAX_YAML_DEPTH:
+                raise ValueError("quality-debt registry exceeds YAML nesting limit")
+        loader = _UniqueSafeLoader(decoded)
+        try:
+            value = loader.get_single_data()
+        finally:
+            dispose: Any = getattr(loader, "dispose", None)
+            if callable(dispose):
+                dispose()
+    except (yaml.YAMLError, KeyError, TypeError, OverflowError) as error:
+        raise ValueError("quality-debt registry is not valid UTF-8 YAML") from error
+    if value is None:
+        raise ValueError("quality-debt registry is empty")
     return _coverage_policy(value)
 
 
 def load_policy(path: pathlib.Path | None) -> CoveragePolicy:
-    if path is None or not path.is_file():
+    if path is None:
         return _coverage_policy(None)
-    return load_policy_bytes(path.read_bytes())
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return _coverage_policy(None)
+    except OSError as error:
+        raise ValueError("quality-debt registry is missing or unreadable") from error
+    return load_policy_bytes(
+        _read_regular_file(path, max_bytes=MAX_POLICY_BYTES, label="quality-debt registry", allow_empty=True)
+    )
 
 
 def load_policy_from_base(
@@ -154,21 +304,73 @@ def load_policy_from_base(
 ) -> CoveragePolicy:
     if not re.fullmatch(r"[0-9a-f]{40}", base_sha):
         raise ValueError("protected-base SHA is malformed")
-    result = subprocess.run(
-        ["git", "show", f"{base_sha}:quality_debt.yml"],
-        cwd=root,
-        check=False,
-        capture_output=True,
-    )
-    if result.returncode == 0:
-        return load_policy_bytes(result.stdout)
-    subprocess.run(
-        ["git", "cat-file", "-e", f"{base_sha}^{{commit}}"],
-        cwd=root,
-        check=True,
-        capture_output=True,
-    )
-    return _coverage_policy(None)
+    env = _git_env()
+    try:
+        kind = subprocess.check_output(
+            ["git", "--no-replace-objects", "cat-file", "-t", base_sha],
+            cwd=root,
+            env=env,
+            stderr=subprocess.PIPE,
+            timeout=60,
+        )
+    except (subprocess.SubprocessError, OSError) as error:
+        raise ValueError("protected-base commit is unavailable") from error
+    if kind != b"commit\n":
+        raise ValueError("protected-base SHA is not a commit")
+    try:
+        listing = subprocess.check_output(
+            [
+                "git",
+                "--no-replace-objects",
+                "--literal-pathspecs",
+                "ls-tree",
+                "-z",
+                "--full-tree",
+                "-l",
+                base_sha,
+                "--",
+                "quality_debt.yml",
+            ],
+            cwd=root,
+            env=env,
+            stderr=subprocess.PIPE,
+            timeout=60,
+        )
+    except (subprocess.SubprocessError, OSError) as error:
+        raise ValueError("protected-base quality-debt registry lookup failed") from error
+    if not listing:
+        return _coverage_policy(None)
+    if not listing.endswith(b"\0"):
+        raise ValueError("protected-base quality-debt registry entry is truncated")
+    records = listing[:-1].split(b"\0")
+    if len(records) != 1 or b"\t" not in records[0]:
+        raise ValueError("protected-base quality-debt registry entry is ambiguous")
+    header, name = records[0].split(b"\t", 1)
+    parts = header.decode("ascii").split()
+    if (
+        name != b"quality_debt.yml"
+        or len(parts) != 4
+        or parts[0] not in {"100644", "100755"}
+        or parts[1] != "blob"
+        or not parts[3].isdigit()
+    ):
+        raise ValueError("protected-base quality-debt registry must be a regular tracked file")
+    size = int(parts[3])
+    if size <= 0 or size > MAX_POLICY_BYTES:
+        raise ValueError("protected-base quality-debt registry is empty or exceeds the size limit")
+    try:
+        raw = subprocess.check_output(
+            ["git", "--no-replace-objects", "cat-file", "blob", parts[2]],
+            cwd=root,
+            env=env,
+            stderr=subprocess.PIPE,
+            timeout=60,
+        )
+    except (subprocess.SubprocessError, OSError) as error:
+        raise ValueError("protected-base quality-debt registry is unreadable") from error
+    if len(raw) != size:
+        raise ValueError("protected-base quality-debt registry size disagrees with Git metadata")
+    return load_policy_bytes(raw)
 
 
 def _matches(path: str, marker: str) -> bool:
@@ -658,8 +860,7 @@ def _failure_lines(source: bytes) -> set[int]:
 
 
 def _source_git(*args: str, objects: bytes = b"") -> bytes:
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
-    return subprocess.check_output(["git", "--no-replace-objects", *args], env=env, input=objects, timeout=60)
+    return subprocess.check_output(["git", "--no-replace-objects", *args], env=_git_env(), input=objects, timeout=60)
 
 
 def _source_entries(head: str, sources: list[str]) -> Iterator[tuple[str, bytes, bytes, int, set[str]]]:
@@ -748,7 +949,11 @@ def _reference_files(paths: dict[str, str], output: pathlib.Path, *, all_exits: 
         reference.set_option("report:partial_branches_always", ["(?!)"])
     reference.get_data().add_arcs({name: [] for name in paths})
     reference.json_report(morfs=list(paths), outfile=str(output))
-    entries = json.loads(output.read_bytes(), object_pairs_hook=_unique_items)["files"]
+    entries = json.loads(
+        output.read_bytes(),
+        object_pairs_hook=_unique_items,
+        parse_constant=_reject_json_constant,
+    )["files"]
     if len(entries) != len(paths):
         raise ValueError("incomplete coverage reference")
     return dict(entries)
@@ -991,7 +1196,19 @@ def main() -> None:
     parser.add_argument("--output", type=pathlib.Path, required=True)
     arguments = parser.parse_args()
 
-    report = json.loads(arguments.coverage_json.read_text(encoding="utf-8"), object_pairs_hook=_unique_items)
+    raw_report = _read_regular_file(
+        arguments.coverage_json,
+        max_bytes=MAX_COVERAGE_JSON_BYTES,
+        label="coverage JSON",
+    )
+    try:
+        report = json.loads(
+            raw_report.decode("utf-8"),
+            object_pairs_hook=_unique_items,
+            parse_constant=_reject_json_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
+        raise ValueError("coverage JSON is malformed") from error
     if not isinstance(report, Mapping):
         raise ValueError("coverage JSON root must be a mapping")
     sources: list[str] = []
@@ -1031,9 +1248,12 @@ def main() -> None:
         if sources:
             _check_source_inventory(report, arguments.head_sha, sources, test_roots)
             xml_path = arguments.coverage_json.with_name("coverage.xml")
-            if xml_path.is_symlink() or not xml_path.is_file() or xml_path.stat().st_size > 10_000_000:
-                raise ValueError("missing or oversized coverage XML")
-            _check_xml(report, xml_path.read_bytes(), _xml_source_prefixes(arguments.head_sha, sources, test_roots))
+            raw_xml = _read_regular_file(
+                xml_path,
+                max_bytes=MAX_COVERAGE_XML_BYTES,
+                label="coverage XML",
+            )
+            _check_xml(report, raw_xml, _xml_source_prefixes(arguments.head_sha, sources, test_roots))
     arguments.output.parent.mkdir(parents=True, exist_ok=True)
     arguments.output.write_text(
         json.dumps(summary, indent=2, sort_keys=True) + "\n",

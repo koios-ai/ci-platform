@@ -19,6 +19,7 @@ from typing import Any, NamedTuple
 POLICY_PATH = ".github/ci-platform-test-policy.json"
 POLICY_LIMIT = 64 * 1024
 PROTECTED_BASE_MANIFEST_LIMIT = 256 * 1024
+PROTECTED_FILE_LIMIT = 10_000_000
 FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 SAFE_PATH = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")
 POLICY_KEYS = {
@@ -314,33 +315,27 @@ def discard_pytest_basetemp(junit_path: pathlib.Path, purpose: str) -> None:
 
 
 def _immutable_pytest_ini_bytes() -> bytes:
-    try:
-        metadata = PYTEST_CONFIG.lstat()
-    except OSError as error:
-        raise ValueError("immutable pytest config is unavailable") from error
-    if PYTEST_CONFIG.is_symlink() or _is_reparse_point(metadata) or not stat.S_ISREG(metadata.st_mode):
-        raise ValueError("immutable pytest config is not a regular file")
-    raw = PYTEST_CONFIG.read_bytes()
-    if not raw or len(raw) > PYTEST_CONFIG_LIMIT:
-        raise ValueError("immutable pytest config is empty or oversized")
-    return raw
+    return _read_bounded_regular_file(PYTEST_CONFIG, PYTEST_CONFIG_LIMIT, label="immutable pytest config")
 
 
 def validate_external_pytest_config(path: pathlib.Path) -> pathlib.Path:
     """Accept only the platform-owned immutable pytest config outside the target checkout."""
-    candidate = pathlib.Path(os.path.abspath(path))
-    expected = pathlib.Path(os.path.abspath(PYTEST_CONFIG))
+    try:
+        candidate = pathlib.Path(os.path.abspath(path))
+        expected = pathlib.Path(os.path.abspath(PYTEST_CONFIG))
+    except OSError as error:
+        raise ValueError("external pytest config resolution failed") from error
     if candidate != expected:
         raise ValueError("external pytest config is not the exact platform-owned config")
+    raw = _read_bounded_regular_file(candidate, PYTEST_CONFIG_LIMIT, label="external pytest config")
     try:
-        metadata = candidate.lstat()
-    except OSError as error:
-        raise ValueError("external pytest config is unavailable") from error
-    if candidate.is_symlink() or _is_reparse_point(metadata) or not stat.S_ISREG(metadata.st_mode):
-        raise ValueError("external pytest config is not a regular file")
-    if candidate.resolve(strict=True) != expected.resolve(strict=True):
+        resolved_candidate = candidate.resolve(strict=True)
+        resolved_expected = expected.resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        raise ValueError("external pytest config resolution failed") from error
+    if resolved_candidate != resolved_expected:
         raise ValueError("external pytest config resolution changed")
-    if candidate.read_bytes() != _immutable_pytest_ini_bytes():
+    if raw != _immutable_pytest_ini_bytes():
         raise ValueError("external pytest config bytes differ from the platform config")
     return candidate
 
@@ -410,6 +405,26 @@ def stage_pytest_config(basetemp: pathlib.Path, target_root: pathlib.Path) -> pa
     return config_path
 
 
+class _VerifiedRegularFileReadError(ValueError):
+    """Regular non-symlink file whose identity passed, but content read failed or exceeded bounds."""
+
+
+_POSIX_DIR_CLEANUP_SUPPORTED = (
+    os.name == "posix"
+    and hasattr(os, "O_DIRECTORY")
+    and os.open in os.supports_dir_fd
+    and os.stat in os.supports_dir_fd
+    and os.stat in os.supports_follow_symlinks
+    and os.unlink in os.supports_dir_fd
+    and os.rmdir in os.supports_dir_fd
+    and os.scandir in os.supports_fd
+)
+
+
+def _supports_posix_dir_cleanup() -> bool:
+    return _POSIX_DIR_CLEANUP_SUPPORTED
+
+
 def remove_pytest_config_path(
     directory: pathlib.Path,
     target_root: pathlib.Path,
@@ -419,30 +434,252 @@ def remove_pytest_config_path(
     """Remove only one exact platform-owned config file and its direct parent."""
     validated = _validated_pytest_config_directory(directory, target_root)
     try:
+        validated_is_link = validated.is_symlink()
         metadata = validated.lstat()
     except FileNotFoundError:
         if required:
             raise ValueError("staged pytest config directory disappeared during execution") from None
         return
-    if validated.is_symlink() or _is_reparse_point(metadata) or not stat.S_ISDIR(metadata.st_mode):
+    except OSError as error:
+        raise ValueError("pytest config directory is unavailable") from error
+    if validated_is_link or _is_reparse_point(metadata) or not stat.S_ISDIR(metadata.st_mode):
         raise ValueError("pytest config directory is not a regular directory")
-    if validated.resolve(strict=True) != validated:
-        raise ValueError("pytest config directory resolution changed")
-    entries = list(validated.iterdir())
-    if len(entries) != 1 or entries[0].name != "pytest.ini":
-        raise ValueError("pytest config directory contains unexpected entries")
-    config_path = entries[0]
-    config_metadata = config_path.lstat()
-    if config_path.is_symlink() or _is_reparse_point(config_metadata) or not stat.S_ISREG(config_metadata.st_mode):
-        raise ValueError("staged pytest config is not a regular file")
-    changed_mode = bool(config_metadata.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
     try:
-        changed_bytes = config_path.read_bytes() != _immutable_pytest_ini_bytes()
-    except OSError:
+        resolved_validated = validated.resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        raise ValueError("pytest config directory is unavailable") from error
+    if resolved_validated != validated:
+        raise ValueError("pytest config directory resolution changed")
+    dir_identity = _file_identity(metadata, label="pytest config directory")
+    expected_bytes = _immutable_pytest_ini_bytes()
+    changed_bytes = False
+    changed_mode = False
+
+    if _supports_posix_dir_cleanup():
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        parent_fd: int | None = None
+        dir_fd: int | None = None
+        file_fd: int | None = None
+        active_error: BaseException | None = None
+        close_error: OSError | None = None
+        try:
+            try:
+                parent_fd = os.open(validated.parent, dir_flags)
+                parent_identity = _file_identity(os.fstat(parent_fd), label="target pytest root")
+                dir_fd = os.open(validated.name, dir_flags, dir_fd=parent_fd)
+            except OSError as error:
+                raise ValueError("pytest config directory is unavailable") from error
+            if not _directory_matches_identity(
+                validated,
+                dir_identity,
+                dir_fd=dir_fd,
+                parent_fd=parent_fd,
+                parent_identity=parent_identity,
+            ):
+                raise ValueError("pytest config directory identity changed during cleanup")
+            entry_names: list[str] = []
+            try:
+                with os.scandir(dir_fd) as scan:
+                    for entry in scan:
+                        entry_names.append(entry.name)
+                        if len(entry_names) > 1 or entry.name != "pytest.ini":
+                            raise ValueError("pytest config directory contains unexpected entries")
+            except OSError as error:
+                raise ValueError("pytest config directory is unavailable") from error
+            if entry_names != ["pytest.ini"]:
+                raise ValueError("pytest config directory contains unexpected entries")
+            try:
+                config_is_link = (validated / "pytest.ini").is_symlink()
+                config_metadata = os.stat("pytest.ini", dir_fd=dir_fd, follow_symlinks=False)
+            except OSError as error:
+                raise ValueError("staged pytest config is unavailable") from error
+            if (
+                config_is_link
+                or stat.S_ISLNK(config_metadata.st_mode)
+                or _is_reparse_point(config_metadata)
+                or not stat.S_ISREG(config_metadata.st_mode)
+                or config_metadata.st_nlink != 1
+            ):
+                raise ValueError("staged pytest config is not a regular file")
+            config_identity = _file_identity(config_metadata, label="staged pytest config")
+            changed_mode = bool(config_metadata.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+            file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            try:
+                file_fd = os.open("pytest.ini", file_flags, dir_fd=dir_fd)
+                opened_stat = os.fstat(file_fd)
+            except OSError as error:
+                raise ValueError("staged pytest config is unavailable") from error
+            if (
+                not stat.S_ISREG(opened_stat.st_mode)
+                or opened_stat.st_nlink != 1
+                or not _same_inode(opened_stat, *config_identity)
+                or not os.path.samestat(config_metadata, opened_stat)
+            ):
+                raise ValueError("staged pytest config is not a regular file")
+            staged_raw: bytes | None = None
+            if opened_stat.st_size > PYTEST_CONFIG_LIMIT:
+                changed_bytes = True
+            else:
+                try:
+                    _, raw = _read_bounded_fd(file_fd, PYTEST_CONFIG_LIMIT, label="staged pytest config")
+                except ValueError:
+                    changed_bytes = True
+                else:
+                    if len(raw) > PYTEST_CONFIG_LIMIT or len(raw) != opened_stat.st_size:
+                        changed_bytes = True
+                    else:
+                        staged_raw = raw
+                        changed_bytes = staged_raw != expected_bytes
+            try:
+                after_fd_stat = os.fstat(file_fd)
+            except OSError as error:
+                raise ValueError("staged pytest config is unavailable") from error
+            if (
+                not stat.S_ISREG(after_fd_stat.st_mode)
+                or after_fd_stat.st_nlink != 1
+                or not _same_inode(after_fd_stat, *config_identity)
+                or not os.path.samestat(config_metadata, after_fd_stat)
+            ):
+                raise ValueError("staged pytest config is not a regular file")
+            changed_mode = changed_mode or bool(after_fd_stat.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+            if staged_raw is not None and (
+                after_fd_stat.st_size != len(staged_raw) or after_fd_stat.st_mtime_ns != config_metadata.st_mtime_ns
+            ):
+                changed_bytes = True
+            try:
+                removed_file = _remove_owned_regular_file(
+                    validated / "pytest.ini",
+                    config_identity,
+                    directory=validated,
+                    dir_identity=dir_identity,
+                    dir_fd=dir_fd,
+                    file_fd=file_fd,
+                    parent_fd=parent_fd,
+                    parent_identity=parent_identity,
+                )
+            except OSError as error:
+                if changed_bytes or changed_mode:
+                    raise ValueError(
+                        "staged pytest config bytes or mode changed during execution and cleanup failed"
+                    ) from error
+                raise ValueError("staged pytest config cleanup failed") from error
+            if not removed_file:
+                raise ValueError("staged pytest config is not a regular file")
+            try:
+                removed_dir = _remove_owned_empty_directory(
+                    validated,
+                    dir_identity,
+                    dir_fd=dir_fd,
+                    parent_fd=parent_fd,
+                    parent_identity=parent_identity,
+                )
+            except OSError as error:
+                if changed_bytes or changed_mode:
+                    raise ValueError(
+                        "staged pytest config bytes or mode changed during execution and cleanup failed"
+                    ) from error
+                raise ValueError("staged pytest config cleanup failed") from error
+            if not removed_dir:
+                raise ValueError("pytest config directory identity changed during cleanup")
+        except BaseException as error:
+            active_error = error
+            raise
+        finally:
+            for fd in (file_fd, dir_fd, parent_fd):
+                if fd is None:
+                    continue
+                try:
+                    os.close(fd)
+                except OSError as error:
+                    if close_error is None:
+                        close_error = error
+                    if active_error is not None:
+                        active_error.add_note(f"pytest config cleanup close failed: {error}")
+        if close_error is not None:
+            if changed_bytes or changed_mode:
+                raise ValueError(
+                    "staged pytest config bytes or mode changed during execution and cleanup failed"
+                ) from close_error
+            raise ValueError("staged pytest config cleanup failed") from close_error
+        if changed_bytes or changed_mode:
+            raise ValueError("staged pytest config bytes or mode changed during execution")
+        return
+
+    entry_names = []
+    try:
+        with os.scandir(validated) as scan:
+            for entry in scan:
+                entry_names.append(entry.name)
+                if len(entry_names) > 1 or entry.name != "pytest.ini":
+                    raise ValueError("pytest config directory contains unexpected entries")
+    except OSError as error:
+        raise ValueError("pytest config directory is unavailable") from error
+    if entry_names != ["pytest.ini"]:
+        raise ValueError("pytest config directory contains unexpected entries")
+    config_path = validated / "pytest.ini"
+    try:
+        config_is_link = config_path.is_symlink()
+        config_metadata = config_path.lstat()
+    except OSError as error:
+        raise ValueError("staged pytest config is unavailable") from error
+    if (
+        config_is_link
+        or _is_reparse_point(config_metadata)
+        or not stat.S_ISREG(config_metadata.st_mode)
+        or config_metadata.st_nlink != 1
+    ):
+        raise ValueError("staged pytest config is not a regular file")
+    config_identity = _file_identity(config_metadata, label="staged pytest config")
+    changed_mode = bool(config_metadata.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+    staged_raw = None
+    try:
+        staged_raw = _read_bounded_regular_file(
+            config_path,
+            PYTEST_CONFIG_LIMIT,
+            label="staged pytest config",
+            expected_identity=config_identity,
+            allow_empty=True,
+            require_single_link=True,
+        )
+        changed_bytes = staged_raw != expected_bytes
+    except _VerifiedRegularFileReadError:
         changed_bytes = True
-    config_path.chmod(stat.S_IREAD | stat.S_IWRITE)
-    config_path.unlink()
-    validated.rmdir()
+    try:
+        after_is_link = config_path.is_symlink()
+        after_metadata = config_path.lstat()
+    except OSError as error:
+        raise ValueError("staged pytest config is unavailable") from error
+    if (
+        after_is_link
+        or _is_reparse_point(after_metadata)
+        or not stat.S_ISREG(after_metadata.st_mode)
+        or after_metadata.st_nlink != 1
+        or not _same_inode(after_metadata, *config_identity)
+    ):
+        raise ValueError("staged pytest config is not a regular file")
+    changed_mode = changed_mode or bool(after_metadata.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+    if staged_raw is not None and (
+        after_metadata.st_size != len(staged_raw) or after_metadata.st_mtime_ns != config_metadata.st_mtime_ns
+    ):
+        changed_bytes = True
+    try:
+        removed_file = _remove_owned_regular_file(
+            config_path,
+            config_identity,
+            directory=validated,
+            dir_identity=dir_identity,
+        )
+        if not removed_file:
+            raise ValueError("staged pytest config is not a regular file")
+        removed_dir = _remove_owned_empty_directory(validated, dir_identity)
+        if not removed_dir:
+            raise ValueError("pytest config directory identity changed during cleanup")
+    except OSError as error:
+        if changed_bytes or changed_mode:
+            raise ValueError("staged pytest config bytes or mode changed during execution and cleanup failed") from (
+                error
+            )
+        raise ValueError("staged pytest config cleanup failed") from error
     if changed_bytes or changed_mode:
         raise ValueError("staged pytest config bytes or mode changed during execution")
 
@@ -453,38 +690,50 @@ def _read_bounded_regular_file(
     *,
     label: str,
     expected_identity: tuple[int, int] | None = None,
+    allow_empty: bool = False,
+    require_single_link: bool = False,
 ) -> bytes:
     """Read one bounded regular file without following symlinks or crossing an inode swap."""
     try:
+        is_link = path.is_symlink()
         lstat_metadata = path.lstat()
     except OSError as error:
         raise ValueError(f"{label} is unavailable") from error
     if (
-        path.is_symlink()
+        is_link
+        or stat.S_ISLNK(lstat_metadata.st_mode)
         or _is_reparse_point(lstat_metadata)
         or not stat.S_ISREG(lstat_metadata.st_mode)
-        or lstat_metadata.st_size <= 0
-        or lstat_metadata.st_size > limit
+        or (require_single_link and lstat_metadata.st_nlink != 1)
     ):
         raise ValueError(f"{label} is not a bounded regular file")
     if expected_identity is not None and not _same_inode(lstat_metadata, *expected_identity):
         raise ValueError(f"{label} ownership changed")
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    if not hasattr(os, "O_NOFOLLOW") and lstat_metadata.st_ino == 0:
+        raise ValueError(f"{label} cannot be verified as a non-symlink regular file")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         descriptor = os.open(path, flags)
     except OSError as error:
         raise ValueError(f"{label} is unavailable") from error
+    close_error: OSError | None = None
+    active_error: BaseException | None = None
+    identity_verified = False
     try:
         fstat_metadata = os.fstat(descriptor)
         if (
             not stat.S_ISREG(fstat_metadata.st_mode)
-            or (fstat_metadata.st_dev, fstat_metadata.st_ino) != (lstat_metadata.st_dev, lstat_metadata.st_ino)
-            or fstat_metadata.st_size <= 0
-            or fstat_metadata.st_size > limit
+            or not os.path.samestat(lstat_metadata, fstat_metadata)
+            or (require_single_link and fstat_metadata.st_nlink != 1)
         ):
             raise ValueError(f"{label} is not a bounded regular file")
         if expected_identity is not None and not _same_inode(fstat_metadata, *expected_identity):
             raise ValueError(f"{label} ownership changed")
+        identity_verified = True
+        if fstat_metadata.st_size > limit:
+            raise _VerifiedRegularFileReadError(f"{label} is empty, truncated, or oversized")
+        if not allow_empty and fstat_metadata.st_size <= 0:
+            raise ValueError(f"{label} is not a bounded regular file")
         chunks: list[bytes] = []
         remaining = limit + 1
         while remaining > 0:
@@ -495,10 +744,29 @@ def _read_bounded_regular_file(
             remaining -= len(chunk)
         raw = b"".join(chunks)
     except OSError as error:
-        raise ValueError(f"{label} is unavailable") from error
+        active_error = (
+            _VerifiedRegularFileReadError(f"{label} is unavailable")
+            if identity_verified
+            else ValueError(f"{label} is unavailable")
+        )
+        raise active_error from error
+    except BaseException as error:
+        active_error = error
+        raise
     finally:
-        os.close(descriptor)
-    if not raw or len(raw) != fstat_metadata.st_size or len(raw) > limit:
+        try:
+            os.close(descriptor)
+        except OSError as error:
+            close_error = error
+            if active_error is not None:
+                active_error.add_note(f"descriptor close failed: {error}")
+    if close_error is not None:
+        if identity_verified:
+            raise _VerifiedRegularFileReadError(f"{label} is unavailable") from close_error
+        raise ValueError(f"{label} is unavailable") from close_error
+    if len(raw) > limit or len(raw) != fstat_metadata.st_size:
+        raise _VerifiedRegularFileReadError(f"{label} is empty, truncated, or oversized")
+    if not allow_empty and not raw:
         raise ValueError(f"{label} is empty, truncated, or oversized")
     return raw
 
@@ -1294,6 +1562,109 @@ def _object_without_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return value
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant: {token}")
+
+
+def _git_env() -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
+    return env
+
+
+def _git_blob_from_base(
+    root: pathlib.Path,
+    base_sha: str,
+    relative: str,
+    *,
+    max_bytes: int,
+    missing_message: str,
+    allow_empty: bool = False,
+) -> bytes:
+    env = _git_env()
+    try:
+        listing = subprocess.check_output(
+            [
+                "git",
+                "--no-replace-objects",
+                "--literal-pathspecs",
+                "ls-tree",
+                "-z",
+                "--full-tree",
+                "-l",
+                base_sha,
+                "--",
+                relative,
+            ],
+            cwd=root,
+            env=env,
+            stderr=subprocess.PIPE,
+            timeout=60,
+        )
+    except (subprocess.SubprocessError, OSError) as error:
+        raise ValueError(missing_message) from error
+    if not listing or not listing.endswith(b"\0"):
+        raise ValueError(missing_message)
+    records = listing[:-1].split(b"\0")
+    if len(records) != 1 or b"\t" not in records[0]:
+        raise ValueError(missing_message)
+    header, name = records[0].split(b"\t", 1)
+    parts = header.decode("ascii").split()
+    if (
+        name != relative.encode("utf-8")
+        or len(parts) != 4
+        or parts[0] not in {"100644", "100755"}
+        or parts[1] != "blob"
+        or not parts[3].isdigit()
+    ):
+        raise ValueError(missing_message)
+    size = int(parts[3])
+    if (not allow_empty and size <= 0) or size > max_bytes:
+        raise ValueError(missing_message)
+    try:
+        raw = subprocess.check_output(
+            ["git", "--no-replace-objects", "cat-file", "blob", parts[2]],
+            cwd=root,
+            env=env,
+            stderr=subprocess.PIPE,
+            timeout=60,
+        )
+    except (subprocess.SubprocessError, OSError) as error:
+        raise ValueError(missing_message) from error
+    if len(raw) != size:
+        raise ValueError(missing_message)
+    return raw
+
+
+def _lstat_contained(root: pathlib.Path, relative: str) -> tuple[pathlib.Path, os.stat_result] | None:
+    """Walk every path segment under root, rejecting symlinks, reparse points, and escapes."""
+    parts = pathlib.PurePosixPath(relative).parts
+    if not parts or pathlib.PurePosixPath(relative).is_absolute() or any(part in {"", ".", ".."} for part in parts):
+        raise ValueError(f"repository path is invalid: {relative}")
+    current = root
+    metadata: os.stat_result | None = None
+    for part in parts:
+        current = current / part
+        try:
+            is_link = current.is_symlink()
+            metadata = current.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        except OSError as error:
+            raise ValueError(f"repository path is unreadable: {relative}") from error
+        if is_link or stat.S_ISLNK(metadata.st_mode) or _is_reparse_point(metadata):
+            raise ValueError(f"repository path must not traverse a link or reparse point: {relative}")
+    if metadata is None:
+        return None
+    try:
+        resolved = current.resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        raise ValueError(f"repository path is unreadable: {relative}") from error
+    if resolved != current or root not in resolved.parents:
+        raise ValueError(f"repository path escapes the checkout root: {relative}")
+    return current, metadata
+
+
 def parse_policy_bytes(raw: bytes) -> Mapping[str, Any]:
     if not raw or len(raw) > POLICY_LIMIT:
         raise ValueError("test policy is empty or exceeds the size limit")
@@ -1302,8 +1673,9 @@ def parse_policy_bytes(raw: bytes) -> Mapping[str, Any]:
         value = json.loads(
             decoded,
             object_pairs_hook=_object_without_duplicates,
+            parse_constant=_reject_json_constant,
         )
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
         raise ValueError("test policy is not valid UTF-8 JSON") from error
     if not isinstance(value, Mapping):
         raise ValueError("test policy root must be an object")
@@ -1463,27 +1835,45 @@ def validate_test_policy(
         raise ValueError(f"critical_tests paths are outside test_roots: {outside_roots}")
 
     if root is not None:
-        root = root.resolve()
-        if not root.is_dir():
+        try:
+            root = root.resolve()
+            root_is_dir = root.is_dir()
+        except (OSError, RuntimeError) as error:
+            raise ValueError("test policy repository root is unavailable") from error
+        if not root_is_dir:
             raise ValueError("test policy repository root is unavailable")
-        missing_roots = [path for path in test_roots if not (root / pathlib.PurePosixPath(path)).is_dir()]
+        missing_roots = [
+            path
+            for path in test_roots
+            if (entry := _lstat_contained(root, path)) is None or not stat.S_ISDIR(entry[1].st_mode)
+        ]
         if missing_roots:
             raise ValueError(f"test_roots path is missing: {missing_roots}")
         missing_sources = []
         for source in coverage_sources:
-            candidate = root / pathlib.PurePosixPath(source)
-            module = root / pathlib.PurePosixPath(f"{source}.py")
-            if not candidate.exists() and not module.is_file():
-                missing_sources.append(source)
-            if os.path.lexists(candidate) and os.path.lexists(module):
+            candidate_entry = _lstat_contained(root, source)
+            module_entry = _lstat_contained(root, f"{source}.py")
+            if candidate_entry is not None and module_entry is not None:
                 raise ValueError(f"coverage_sources names both a path and a module: {source!r}")
+            candidate_ok = candidate_entry is not None and (
+                stat.S_ISDIR(candidate_entry[1].st_mode) or stat.S_ISREG(candidate_entry[1].st_mode)
+            )
+            module_ok = module_entry is not None and stat.S_ISREG(module_entry[1].st_mode)
+            if not candidate_ok and not module_ok:
+                missing_sources.append(source)
         if missing_sources:
             raise ValueError(f"coverage_sources path is missing: {missing_sources}")
-        missing_critical = [path for path in all_critical if not (root / pathlib.PurePosixPath(path)).is_file()]
+        missing_critical = [
+            path
+            for path in all_critical
+            if (entry := _lstat_contained(root, path)) is None or not stat.S_ISREG(entry[1].st_mode)
+        ]
         if missing_critical:
             raise ValueError(f"critical_tests path is missing: {missing_critical}")
         missing_support = [
-            path for path in protected_support_files if not (root / pathlib.PurePosixPath(path)).is_file()
+            path
+            for path in protected_support_files
+            if (entry := _lstat_contained(root, path)) is None or not stat.S_ISREG(entry[1].st_mode)
         ]
         if missing_support:
             raise ValueError(f"protected_support_files path is missing: {missing_support}")
@@ -1748,17 +2138,20 @@ def _validate_candidate_protected_policy(
     ):
         raise ValueError("protected-base manifest has an incomplete digest inventory")
     for relative in protected_paths:
-        head_path = root / pathlib.PurePosixPath(relative)
-        try:
-            metadata = head_path.lstat()
-        except OSError as error:
-            raise ValueError(f"protected candidate test/support file is unavailable: {relative}") from error
-        if head_path.is_symlink() or _is_reparse_point(metadata) or not stat.S_ISREG(metadata.st_mode):
+        entry = _lstat_contained(root, relative)
+        if entry is None:
+            raise ValueError(f"protected candidate test/support file is unavailable: {relative}")
+        head_path, metadata = entry
+        if not stat.S_ISREG(metadata.st_mode):
             raise ValueError(f"protected candidate test/support file is not regular: {relative}")
-        resolved = head_path.resolve(strict=True)
-        if root not in resolved.parents:
-            raise ValueError(f"protected candidate test/support file escapes the checkout: {relative}")
-        actual = hashlib.sha256(_canonical_protected_bytes(head_path.read_bytes(), relative)).hexdigest()
+        raw_protected = _read_bounded_regular_file(
+            head_path,
+            PROTECTED_FILE_LIMIT,
+            label=f"protected candidate test/support file ({relative})",
+            expected_identity=_file_identity(metadata, label=f"protected candidate test/support file ({relative})"),
+            allow_empty=True,
+        )
+        actual = hashlib.sha256(_canonical_protected_bytes(raw_protected, relative)).hexdigest()
         if actual != expected_sha256[relative]:
             raise ValueError(f"protected test/support bytes differ from the exact base: {relative}")
 
@@ -1771,29 +2164,47 @@ def load_policy_from_protected_manifest(
     """Load a supervisor-created base manifest without invoking git inside the runtime."""
     if not FULL_SHA.fullmatch(base_sha):
         raise ValueError("test policy base SHA is malformed")
-    root = root.resolve()
-    manifest_path = pathlib.Path(os.path.abspath(manifest_path))
     try:
-        metadata = manifest_path.lstat()
+        root = root.resolve()
+    except (OSError, RuntimeError) as error:
+        raise ValueError("test policy repository root is unavailable") from error
+    try:
+        manifest_path = pathlib.Path(os.path.abspath(manifest_path))
+    except OSError as error:
+        raise ValueError("protected-base manifest is unavailable") from error
+    if manifest_path == root or root in manifest_path.parents:
+        raise ValueError("protected-base manifest must be outside the candidate checkout")
+    try:
+        is_link = manifest_path.is_symlink()
+        manifest_meta = os.lstat(manifest_path)
     except OSError as error:
         raise ValueError("protected-base manifest is unavailable") from error
     if (
-        manifest_path.is_symlink()
-        or _is_reparse_point(metadata)
-        or not stat.S_ISREG(metadata.st_mode)
-        or metadata.st_size <= 0
-        or metadata.st_size > PROTECTED_BASE_MANIFEST_LIMIT
+        is_link
+        or stat.S_ISLNK(manifest_meta.st_mode)
+        or _is_reparse_point(manifest_meta)
+        or not stat.S_ISREG(manifest_meta.st_mode)
     ):
         raise ValueError("protected-base manifest is not a bounded regular file")
-    resolved_manifest = manifest_path.resolve(strict=True)
+    try:
+        resolved_manifest = manifest_path.resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        raise ValueError("protected-base manifest is unavailable") from error
     if resolved_manifest == root or root in resolved_manifest.parents:
         raise ValueError("protected-base manifest must be outside the candidate checkout")
+    raw_manifest = _read_bounded_regular_file(
+        manifest_path,
+        PROTECTED_BASE_MANIFEST_LIMIT,
+        label="protected-base manifest",
+        expected_identity=_file_identity(manifest_meta, label="protected-base manifest"),
+    )
     try:
         value = json.loads(
-            manifest_path.read_text(encoding="utf-8"),
+            raw_manifest.decode("utf-8"),
             object_pairs_hook=_object_without_duplicates,
+            parse_constant=_reject_json_constant,
         )
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
         raise ValueError("protected-base manifest is not valid UTF-8 JSON") from error
     if not isinstance(value, Mapping) or set(value) != {
         "base_sha",
@@ -1821,26 +2232,40 @@ def load_policy_from_base(
     """Load the exact protected-base policy; PR code cannot weaken selectors."""
     if not FULL_SHA.fullmatch(base_sha):
         raise ValueError("test policy base SHA is malformed")
-    root = root.resolve()
     try:
-        raw = subprocess.check_output(
-            ["git", "show", f"{base_sha}:{POLICY_PATH}"],
+        root = root.resolve()
+    except (OSError, RuntimeError) as error:
+        raise ValueError("test policy repository root is unavailable") from error
+    try:
+        object_type = subprocess.check_output(
+            ["git", "--no-replace-objects", "cat-file", "-t", base_sha],
             cwd=root,
+            env=_git_env(),
             stderr=subprocess.PIPE,
+            timeout=60,
         )
-    except subprocess.CalledProcessError as error:
+    except (subprocess.SubprocessError, OSError) as error:
         raise ValueError("protected base has no readable CI test policy") from error
+    if object_type != b"commit\n":
+        raise ValueError("protected base has no readable CI test policy")
+    raw = _git_blob_from_base(
+        root,
+        base_sha,
+        POLICY_PATH,
+        max_bytes=POLICY_LIMIT,
+        missing_message="protected base has no readable CI test policy",
+    )
     policy = validate_test_policy(parse_policy_bytes(raw), root=root)
     expected_sha256: dict[str, str] = {}
     for relative in _protected_policy_paths(policy):
-        try:
-            base_bytes = subprocess.check_output(
-                ["git", "show", f"{base_sha}:{relative}"],
-                cwd=root,
-                stderr=subprocess.PIPE,
-            )
-        except subprocess.CalledProcessError as error:
-            raise ValueError(f"protected-base test/support file is unavailable: {relative}") from error
+        base_bytes = _git_blob_from_base(
+            root,
+            base_sha,
+            relative,
+            max_bytes=PROTECTED_FILE_LIMIT,
+            missing_message=f"protected-base test/support file is unavailable: {relative}",
+            allow_empty=True,
+        )
         expected_sha256[relative] = hashlib.sha256(_canonical_protected_bytes(base_bytes, relative)).hexdigest()
     _validate_candidate_protected_policy(root, policy, expected_sha256)
     return policy, canonical_policy_digest(policy)
