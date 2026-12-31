@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -12,6 +13,9 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 import xml.etree.ElementTree as ET
 from collections import Counter
 from collections.abc import Mapping
@@ -19,6 +23,8 @@ from typing import Any
 
 MAX_FILE_BYTES = 10_000_000
 MAX_BUNDLE_BYTES = 25_000_000
+MAX_NODE_POLICY_BYTES = 256 * 1024
+MAX_PESTER_TREE_BYTES = 16_000_000
 FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 SAFE_VITEST_PATH = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.(?:test|spec)\.[cm]?[jt]sx?$")
 SAFE_NODE_PATH = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.(?:cjs|js|mjs)$")
@@ -45,61 +51,490 @@ def _object_without_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return value
 
 
-def _json(path: pathlib.Path) -> Mapping[str, Any]:
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant: {token}")
+
+
+def _is_reparse_point(metadata: os.stat_result) -> bool:
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return bool(reparse_flag and (getattr(metadata, "st_file_attributes", 0) & reparse_flag))
+
+
+def _read_regular_file(
+    path: pathlib.Path,
+    *,
+    max_bytes: int,
+    label: str,
+    allow_empty: bool = False,
+    require_single_link: bool = True,
+    expected_stat: os.stat_result | None = None,
+    dir_fd: int | None = None,
+) -> bytes:
     try:
-        metadata = path.lstat()
+        if dir_fd is None:
+            is_link = path.is_symlink()
+            before = os.lstat(path)
+        else:
+            is_link = False
+            before = os.stat(path.name, dir_fd=dir_fd, follow_symlinks=False)
     except OSError as error:
-        raise ValueError(f"runtime JSON evidence is missing: {path.name}") from error
-    if path.is_symlink() or not stat.S_ISREG(metadata.st_mode) or metadata.st_size > MAX_FILE_BYTES:
-        raise ValueError(f"runtime JSON evidence is missing or oversized: {path.name}")
+        raise ValueError(f"{label} is missing: {path.name}") from error
+    if (
+        is_link
+        or stat.S_ISLNK(before.st_mode)
+        or not stat.S_ISREG(before.st_mode)
+        or _is_reparse_point(before)
+        or (require_single_link and before.st_nlink != 1)
+        or (expected_stat is not None and not os.path.samestat(expected_stat, before))
+    ):
+        raise ValueError(f"{label} is missing or oversized: {path.name}")
+    if not hasattr(os, "O_NOFOLLOW") and before.st_ino == 0:
+        raise ValueError(f"{label} cannot be verified as a non-symlink regular file: {path.name}")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        descriptor = os.open(path, flags) if dir_fd is None else os.open(path.name, flags, dir_fd=dir_fd)
+    except OSError as error:
+        raise ValueError(f"{label} is missing: {path.name}") from error
+    close_error: OSError | None = None
+    active_error: BaseException | None = None
+    try:
+        metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or not os.path.samestat(before, metadata)
+            or (require_single_link and metadata.st_nlink != 1)
+            or (expected_stat is not None and not os.path.samestat(expected_stat, metadata))
+        ):
+            raise ValueError(f"{label} is missing or oversized: {path.name}")
+        if (not allow_empty and metadata.st_size <= 0) or metadata.st_size > max_bytes:
+            raise ValueError(f"{label} is missing or oversized: {path.name}")
+        chunks: list[bytes] = []
+        remaining = max_bytes + 1
+        while remaining > 0:
+            chunk = os.read(descriptor, min(remaining, 65_536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    except OSError as error:
+        active_error = ValueError(f"{label} is missing: {path.name}")
+        raise active_error from error
+    except BaseException as error:
+        active_error = error
+        raise
+    finally:
+        try:
+            os.close(descriptor)
+        except OSError as error:
+            close_error = error
+            if active_error is not None:
+                active_error.add_note(f"descriptor close failed: {error}")
+    if close_error is not None:
+        raise ValueError(f"{label} is missing: {path.name}") from close_error
+    if (not allow_empty and not raw) or len(raw) > max_bytes:
+        raise ValueError(f"{label} is missing or oversized: {path.name}")
+    if len(raw) != metadata.st_size:
+        raise ValueError(f"{label} was truncated or modified during read: {path.name}")
+    return raw
+
+
+def _git_env() -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
+    return env
+
+
+def _git(root: pathlib.Path, *args: str) -> bytes:
+    return subprocess.check_output(
+        ["git", "--no-replace-objects", *args],
+        cwd=root,
+        env=_git_env(),
+        stderr=subprocess.PIPE,
+        timeout=60,
+    )
+
+
+def _git_bounded_stdout(
+    root: pathlib.Path,
+    *args: str,
+    max_bytes: int,
+    oversized_message: str,
+    timeout: float = 60.0,
+) -> bytes:
+    command = ["git", "--no-replace-objects", *args]
+    proc = subprocess.Popen(
+        command,
+        cwd=root,
+        env=_git_env(),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    deadline = time.monotonic() + timeout
+    lock = threading.Lock()
+    finished = False
+    timed_out = False
+    timer: threading.Timer | None = None
+    timer_started = False
+    stdout_closed = False
+    reaped = False
+    active_error: BaseException | None = None
+
+    def _on_timeout() -> None:
+        nonlocal timed_out
+        with lock:
+            if finished:
+                return
+            timed_out = True
+            with contextlib.suppress(OSError):
+                proc.kill()
+
+    try:
+        stdout = proc.stdout
+        if stdout is None:
+            raise OSError("git stdout pipe is unavailable")
+        try:
+            try:
+                timer = threading.Timer(timeout, _on_timeout)
+                timer.daemon = True
+                timer.start()
+                timer_started = True
+            except RuntimeError as error:
+                raise OSError("git timeout watcher could not be started") from error
+            chunks: list[bytes] = []
+            total = 0
+            oversized = False
+            while True:
+                chunk = stdout.read(min(65_536, max_bytes + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+                if total > max_bytes:
+                    oversized = True
+                    break
+        finally:
+            with lock:
+                finished = True
+            if timer is not None:
+                timer.cancel()
+                if timer_started and timer.is_alive():
+                    timer.join(timeout=5)
+            stdout_closed = True
+            with contextlib.suppress(OSError):
+                stdout.close()
+        if timed_out:
+            raise subprocess.TimeoutExpired(command, timeout)
+        if oversized:
+            raise ValueError(oversized_message)
+        remaining = max(0.0, deadline - time.monotonic())
+        returncode = proc.wait(timeout=remaining)
+        reaped = True
+        if returncode != 0:
+            raise subprocess.CalledProcessError(returncode, command)
+        return b"".join(chunks)
+    except BaseException as error:
+        active_error = error
+        raise
+    finally:
+        if not stdout_closed and proc.stdout is not None:
+            with contextlib.suppress(OSError):
+                proc.stdout.close()
+        if not reaped:
+            cleanup_errors: list[BaseException] = []
+            try:
+                proc.kill()
+            except OSError as error:
+                cleanup_errors.append(error)
+            for _attempt in range(2):
+                try:
+                    proc.wait(timeout=5)
+                    reaped = True
+                    break
+                except (subprocess.TimeoutExpired, OSError) as error:
+                    cleanup_errors.append(error)
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+            if not reaped and cleanup_errors and active_error is not None:
+                active_error.add_note(f"git subprocess cleanup failed: {cleanup_errors[-1]}")
+
+
+def _parse_json_bytes(raw: bytes, name: str) -> Mapping[str, Any]:
+    if not raw or len(raw) > MAX_FILE_BYTES:
+        raise ValueError(f"runtime JSON evidence is empty or oversized: {name}")
     try:
         value = json.loads(
-            path.read_text(encoding="utf-8"),
+            raw.decode("utf-8"),
             object_pairs_hook=_object_without_duplicates,
+            parse_constant=_reject_json_constant,
         )
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise ValueError(f"runtime JSON evidence is malformed: {path.name}") from error
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
+        raise ValueError(f"runtime JSON evidence is malformed: {name}") from error
     if not isinstance(value, Mapping):
-        raise ValueError(f"runtime JSON evidence must be an object: {path.name}")
+        raise ValueError(f"runtime JSON evidence must be an object: {name}")
     return value
 
 
-def validate_bundle(root: pathlib.Path, allowlist: set[str]) -> None:
-    """Require exactly the bounded, regular evidence files for one profile."""
-    if root.is_symlink() or not root.is_dir():
+def _json(path: pathlib.Path) -> Mapping[str, Any]:
+    raw = _read_regular_file(path, max_bytes=MAX_FILE_BYTES, label="runtime JSON evidence")
+    return _parse_json_bytes(raw, path.name)
+
+
+_POSIX_DIR_FD_SUPPORTED = (
+    os.name == "posix"
+    and hasattr(os, "O_DIRECTORY")
+    and os.open in os.supports_dir_fd
+    and os.stat in os.supports_dir_fd
+    and os.stat in os.supports_follow_symlinks
+    and os.scandir in os.supports_fd
+)
+
+
+def _supports_dir_fd() -> bool:
+    return _POSIX_DIR_FD_SUPPORTED
+
+
+def _validate_evidence_root_with_stat(root: pathlib.Path) -> tuple[pathlib.Path, os.stat_result]:
+    try:
+        root_is_link = root.is_symlink()
+        root_metadata = root.lstat()
+    except OSError as error:
+        raise ValueError("runtime evidence directory is missing") from error
+    if (
+        root_is_link
+        or stat.S_ISLNK(root_metadata.st_mode)
+        or _is_reparse_point(root_metadata)
+        or not stat.S_ISDIR(root_metadata.st_mode)
+    ):
         raise ValueError("runtime evidence directory is missing")
-    root = root.resolve()
-    observed: set[str] = set()
+    try:
+        resolved = root.resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        raise ValueError("runtime evidence directory is unavailable") from error
+    return resolved, root_metadata
+
+
+def _validate_evidence_root(root: pathlib.Path) -> pathlib.Path:
+    resolved, _ = _validate_evidence_root_with_stat(root)
+    return resolved
+
+
+def _assert_same_evidence_root(
+    root: pathlib.Path,
+    expected_resolved: pathlib.Path,
+    expected_stat: os.stat_result,
+) -> None:
+    try:
+        current_is_link = root.is_symlink()
+        current_metadata = root.lstat()
+        current_resolved = root.resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        raise ValueError("runtime evidence directory changed during capture") from error
+    if (
+        current_is_link
+        or stat.S_ISLNK(current_metadata.st_mode)
+        or _is_reparse_point(current_metadata)
+        or not stat.S_ISDIR(current_metadata.st_mode)
+        or not os.path.samestat(expected_stat, current_metadata)
+        or current_resolved != expected_resolved
+    ):
+        raise ValueError("runtime evidence directory changed during capture")
+
+
+def _scan_bundle_entries(
+    resolved_root: pathlib.Path,
+    allowlist: set[str],
+    *,
+    require_attestation: bool = False,
+    dir_fd: int | None = None,
+) -> dict[str, os.stat_result]:
+    observed: dict[str, os.stat_result] = {}
     total = 0
-    for path in root.iterdir():
-        if path.name not in allowlist and path.name != "runtime-attestation.json":
-            raise ValueError("runtime evidence differs from the closed allowlist")
-        try:
-            metadata = path.lstat()
-        except OSError as error:
-            raise ValueError("runtime evidence entry is unavailable") from error
-        if path.is_symlink() or not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
-            raise ValueError("runtime evidence contains a non-regular entry")
-        resolved = path.resolve(strict=True)
-        if root not in resolved.parents:
-            raise ValueError("runtime evidence entry escapes its root")
-        relative = path.name
-        observed.add(relative)
-        size = metadata.st_size
-        if size > MAX_FILE_BYTES:
-            raise ValueError(f"runtime evidence file is oversized: {relative}")
-        total += size
+    max_entries = len(allowlist) + (0 if "runtime-attestation.json" in allowlist else 1)
+    scan_target: int | pathlib.Path = dir_fd if dir_fd is not None else resolved_root
+    try:
+        with os.scandir(scan_target) as entries:
+            for entry in entries:
+                relative = entry.name
+                if relative not in allowlist and relative != "runtime-attestation.json":
+                    raise ValueError("runtime evidence differs from the closed allowlist")
+                if relative in observed or len(observed) >= max_entries:
+                    raise ValueError("runtime evidence differs from the closed allowlist")
+                if dir_fd is not None:
+                    try:
+                        entry_is_link = (resolved_root / relative).is_symlink()
+                        metadata = os.stat(relative, dir_fd=dir_fd, follow_symlinks=False)
+                    except OSError as error:
+                        raise ValueError("runtime evidence entry is unavailable") from error
+                else:
+                    path = resolved_root / relative
+                    try:
+                        entry_is_link = path.is_symlink()
+                        metadata = path.lstat()
+                    except OSError as error:
+                        raise ValueError("runtime evidence entry is unavailable") from error
+                if (
+                    entry_is_link
+                    or stat.S_ISLNK(metadata.st_mode)
+                    or _is_reparse_point(metadata)
+                    or not stat.S_ISREG(metadata.st_mode)
+                    or metadata.st_nlink != 1
+                ):
+                    raise ValueError("runtime evidence contains a non-regular entry")
+                if dir_fd is None:
+                    path = resolved_root / relative
+                    try:
+                        resolved = path.resolve(strict=True)
+                    except (OSError, RuntimeError) as error:
+                        raise ValueError("runtime evidence entry is unavailable") from error
+                    if resolved_root not in resolved.parents:
+                        raise ValueError("runtime evidence entry escapes its root")
+                observed[relative] = metadata
+                size = metadata.st_size
+                if size > MAX_FILE_BYTES:
+                    raise ValueError(f"runtime evidence file is oversized: {relative}")
+                total += size
+    except (OSError, RuntimeError) as error:
+        raise ValueError("runtime evidence directory is unavailable") from error
     expected = set(allowlist)
-    if "runtime-attestation.json" in observed:
+    if require_attestation or "runtime-attestation.json" in observed:
         expected.add("runtime-attestation.json")
-    if observed != expected:
-        raise ValueError(f"runtime evidence differs from the closed allowlist: {sorted(observed ^ expected)}")
+    if set(observed) != expected:
+        raise ValueError(f"runtime evidence differs from the closed allowlist: {sorted(set(observed) ^ expected)}")
     if total > MAX_BUNDLE_BYTES:
         raise ValueError("runtime evidence bundle is oversized")
+    return observed
+
+
+def _open_evidence_dir_fd(resolved_root: pathlib.Path, expected_stat: os.stat_result) -> int:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        dir_fd = os.open(resolved_root, flags)
+    except OSError as error:
+        raise ValueError("runtime evidence directory is unavailable") from error
+    try:
+        dir_stat = os.fstat(dir_fd)
+    except OSError as error:
+        with contextlib.suppress(OSError):
+            os.close(dir_fd)
+        raise ValueError("runtime evidence directory is unavailable") from error
+    if not stat.S_ISDIR(dir_stat.st_mode) or not os.path.samestat(expected_stat, dir_stat):
+        with contextlib.suppress(OSError):
+            os.close(dir_fd)
+        raise ValueError("runtime evidence directory changed during capture")
+    return dir_fd
+
+
+def validate_bundle(
+    root: pathlib.Path,
+    allowlist: set[str],
+    *,
+    require_attestation: bool = False,
+) -> None:
+    """Require exactly the bounded, regular evidence files for one profile."""
+    resolved_root, root_metadata = _validate_evidence_root_with_stat(root)
+    if _supports_dir_fd():
+        dir_fd = _open_evidence_dir_fd(resolved_root, root_metadata)
+        active_error: BaseException | None = None
+        close_error: OSError | None = None
+        try:
+            _scan_bundle_entries(
+                resolved_root,
+                allowlist,
+                require_attestation=require_attestation,
+                dir_fd=dir_fd,
+            )
+            _assert_same_evidence_root(root, resolved_root, root_metadata)
+        except BaseException as error:
+            active_error = error
+            raise
+        finally:
+            try:
+                os.close(dir_fd)
+            except OSError as error:
+                close_error = error
+                if active_error is not None:
+                    active_error.add_note(f"evidence directory close failed: {error}")
+        if close_error is not None:
+            raise ValueError("runtime evidence directory is unavailable") from close_error
+        return
+    _scan_bundle_entries(resolved_root, allowlist, require_attestation=require_attestation)
+    _assert_same_evidence_root(root, resolved_root, root_metadata)
+
+
+def _validate_snapshot(payload: Mapping[str, bytes], expected_files: set[str]) -> Mapping[str, bytes]:
+    if set(payload) != expected_files:
+        raise ValueError(f"runtime evidence differs from the closed allowlist: {sorted(set(payload) ^ expected_files)}")
+    total = 0
+    for relative, raw in payload.items():
+        if not isinstance(raw, bytes) or len(raw) > MAX_FILE_BYTES:
+            raise ValueError(f"runtime evidence file is oversized: {relative}")
+        total += len(raw)
+    if total > MAX_BUNDLE_BYTES:
+        raise ValueError("runtime evidence bundle is oversized")
+    return payload
+
+
+def _snapshot_bundle(root: pathlib.Path, allowlist: set[str]) -> tuple[dict[str, bytes], bytes]:
+    """Validate an attested evidence directory and capture payload and attestation bytes once."""
+    resolved_root, root_metadata = _validate_evidence_root_with_stat(root)
+    dir_fd = _open_evidence_dir_fd(resolved_root, root_metadata) if _supports_dir_fd() else None
+    active_error: BaseException | None = None
+    close_error: OSError | None = None
+    try:
+        observed = _scan_bundle_entries(
+            resolved_root,
+            allowlist,
+            require_attestation=True,
+            dir_fd=dir_fd,
+        )
+        _assert_same_evidence_root(root, resolved_root, root_metadata)
+        raw_attestation = _read_regular_file(
+            resolved_root / "runtime-attestation.json",
+            max_bytes=MAX_FILE_BYTES,
+            label="runtime JSON evidence",
+            expected_stat=observed["runtime-attestation.json"],
+            dir_fd=dir_fd,
+        )
+        _assert_same_evidence_root(root, resolved_root, root_metadata)
+        snapshot: dict[str, bytes] = {}
+        total = len(raw_attestation)
+        if total > MAX_BUNDLE_BYTES:
+            raise ValueError("runtime evidence bundle is oversized")
+        for relative in sorted(allowlist):
+            raw = _read_regular_file(
+                resolved_root / relative,
+                max_bytes=MAX_FILE_BYTES,
+                label="runtime evidence",
+                allow_empty=True,
+                expected_stat=observed[relative],
+                dir_fd=dir_fd,
+            )
+            _assert_same_evidence_root(root, resolved_root, root_metadata)
+            total += len(raw)
+            if total > MAX_BUNDLE_BYTES:
+                raise ValueError("runtime evidence bundle is oversized")
+            snapshot[relative] = raw
+    except BaseException as error:
+        active_error = error
+        raise
+    finally:
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError as error:
+                close_error = error
+                if active_error is not None:
+                    active_error.add_note(f"evidence directory close failed: {error}")
+    if close_error is not None:
+        raise ValueError("runtime evidence directory is unavailable") from close_error
+    return snapshot, raw_attestation
 
 
 def _junit_results(path: pathlib.Path) -> tuple[dict[str, int], Counter[tuple[str, str]]]:
-    counts, cases, _ = _parse_junit(path.read_bytes())
+    raw = _read_regular_file(path, max_bytes=MAX_FILE_BYTES, label="runtime JUnit evidence", allow_empty=True)
+    counts, cases, _ = _parse_junit(raw)
     return counts, cases
 
 
@@ -175,12 +610,22 @@ def _protected_policy(root: pathlib.Path, base_sha: str, profile: str) -> tuple[
     return policy, digest
 
 
-def _verify_critical_cases(evidence: pathlib.Path, critical: Mapping[str, Any], policy: Mapping[str, Any]) -> None:
+def _verify_critical_cases(
+    evidence: pathlib.Path,
+    critical: Mapping[str, Any],
+    policy: Mapping[str, Any],
+    *,
+    payload: Mapping[str, bytes] | None = None,
+) -> None:
     categories = policy["critical_tests"]
     selected = [path for group in sorted(categories) for path in categories[group]]
     if critical["categories"] != categories or critical["selected_tests"] != selected:
         raise ValueError("critical selection differs from the protected policy")
-    collection = _json(evidence / "critical-collection.json")
+    collection = (
+        _parse_json_bytes(payload["critical-collection.json"], "critical-collection.json")
+        if payload is not None
+        else _json(evidence / "critical-collection.json")
+    )
     nodes = collection.get("nodeids")
     if (
         set(collection) != {"nodeids"}
@@ -201,15 +646,24 @@ def _verify_critical_cases(evidence: pathlib.Path, critical: Mapping[str, Any], 
         by_file[parts[0]] += 1
         module = parts[0].removesuffix(".py").replace("/", ".")
         expected[".".join([module, *parts[1:-1]]), parts[-1] + bracket + params] += 1
-    junit = evidence / "critical-junit.xml"
-    counts, actual = _junit_results(junit)
+    raw_junit = (
+        payload["critical-junit.xml"]
+        if payload is not None
+        else _read_regular_file(
+            evidence / "critical-junit.xml",
+            max_bytes=MAX_FILE_BYTES,
+            label="critical JUnit evidence",
+            allow_empty=True,
+        )
+    )
+    counts, actual, _ = _parse_junit(raw_junit)
     if (
         set(by_file) != set(selected)
         or dict(by_file) != critical["collected_by_file"]
         or type(critical["collection_test_count"]) is not int
         or critical["collection_test_count"] != len(nodes)
         or critical["collection_digest"] != hashlib.sha256("".join(f"{node}\n" for node in nodes).encode()).hexdigest()
-        or critical["junit_digest"] != hashlib.sha256(junit.read_bytes()).hexdigest()
+        or critical["junit_digest"] != hashlib.sha256(raw_junit).hexdigest()
         or not _same_counts(critical["test_counts"], counts)
         or actual != expected
     ):
@@ -226,13 +680,22 @@ def verify_python_evidence(
     profile: str,
     base_sha: str,
     root: pathlib.Path,
+    payload: Mapping[str, bytes] | None = None,
 ) -> str:
     if profile not in {"python", "critical-ml"} or not FULL_SHA.fullmatch(base_sha):
         raise ValueError("Python runtime verification inputs are invalid")
-    validate_bundle(evidence, python_payload(profile))
-    counts, _ = _junit_results(evidence / "pytest-junit.xml")
+    expected_files = python_payload(profile)
+    if payload is None:
+        validate_bundle(evidence, expected_files)
+        counts, _ = _junit_results(evidence / "pytest-junit.xml")
+        summary = _json(evidence / "test-policy-summary.json")
+        critical = _json(evidence / "critical-safety-summary.json")
+    else:
+        _validate_snapshot(payload, expected_files)
+        counts, _, _ = _parse_junit(payload["pytest-junit.xml"])
+        summary = _parse_json_bytes(payload["test-policy-summary.json"], "test-policy-summary.json")
+        critical = _parse_json_bytes(payload["critical-safety-summary.json"], "critical-safety-summary.json")
     policy, digest = _protected_policy(root, base_sha, profile)
-    summary = _json(evidence / "test-policy-summary.json")
     expected_keys = {
         "base_sha",
         "critical_command",
@@ -269,7 +732,6 @@ def verify_python_evidence(
         )
     ):
         raise ValueError("test-policy summary is not bound to the verified runtime")
-    critical = _json(evidence / "critical-safety-summary.json")
     if profile == "critical-ml":
         required = {
             "categories",
@@ -292,7 +754,7 @@ def verify_python_evidence(
             or any(type(value) is not int or value <= 0 for value in per_file.values())
         ):
             raise ValueError("critical runtime evidence is incomplete")
-        _verify_critical_cases(evidence, critical, policy)
+        _verify_critical_cases(evidence, critical, policy, payload=payload)
     elif critical != {
         "categories": {},
         "profile": profile,
@@ -361,29 +823,82 @@ def node_payload(policy: Mapping[str, Any]) -> set[str]:
 def load_node_policy_from_base(root: pathlib.Path, base_sha: str) -> dict[str, Any]:
     if not FULL_SHA.fullmatch(base_sha):
         raise ValueError("protected-base SHA is malformed")
-    root = root.resolve()
     try:
-        raw = subprocess.check_output(
-            ["git", "show", f"{base_sha}:{NODE_POLICY_PATH}"],
-            cwd=root,
-            stderr=subprocess.PIPE,
+        root = root.resolve()
+    except (OSError, RuntimeError) as error:
+        raise ValueError("protected-base Node test policy is unavailable") from error
+    try:
+        if _git(root, "cat-file", "-t", base_sha) != b"commit\n":
+            raise ValueError("protected-base Node test policy is unavailable")
+        listing = _git(
+            root,
+            "--literal-pathspecs",
+            "ls-tree",
+            "-z",
+            "--full-tree",
+            "-l",
+            base_sha,
+            "--",
+            NODE_POLICY_PATH,
         )
-        value = json.loads(raw.decode("utf-8"), object_pairs_hook=_object_without_duplicates)
-    except (subprocess.CalledProcessError, UnicodeDecodeError, json.JSONDecodeError) as error:
+    except (subprocess.SubprocessError, OSError) as error:
+        raise ValueError("protected-base Node test policy is unavailable") from error
+    if not listing or not listing.endswith(b"\0"):
+        raise ValueError("protected-base Node test policy is unavailable")
+    records = listing[:-1].split(b"\0")
+    if len(records) != 1 or b"\t" not in records[0]:
+        raise ValueError("protected-base Node test policy is unavailable")
+    header, name = records[0].split(b"\t", 1)
+    parts = header.decode("ascii").split()
+    if (
+        name != NODE_POLICY_PATH.encode("ascii")
+        or len(parts) != 4
+        or parts[0] not in {"100644", "100755"}
+        or parts[1] != "blob"
+        or not parts[3].isdigit()
+    ):
+        raise ValueError("protected-base Node test policy must be a regular tracked file")
+    size = int(parts[3])
+    if size <= 0 or size > MAX_NODE_POLICY_BYTES:
+        raise ValueError("protected-base Node test policy is empty or oversized")
+    try:
+        raw = _git(root, "cat-file", "blob", parts[2])
+        if len(raw) != size:
+            raise ValueError("protected-base Node test policy size disagrees with Git metadata")
+        value = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_object_without_duplicates,
+            parse_constant=_reject_json_constant,
+        )
+    except (subprocess.SubprocessError, OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
         raise ValueError("protected-base Node test policy is unavailable") from error
     if not isinstance(value, Mapping):
         raise ValueError("protected-base Node test policy root is invalid")
     policy = validate_node_policy(value)
     missing: list[str] = []
     for relative in [*policy["test_files"], *policy.get("vitest_files", {})]:
-        path = root / pathlib.PurePosixPath(relative)
+        path_parts = pathlib.PurePosixPath(relative).parts
+        current = root
+        metadata: os.stat_result | None = None
+        traverses_link = False
         try:
-            metadata = path.lstat()
-        except OSError:
+            for part in path_parts:
+                current = current / part
+                metadata = current.lstat()
+                if current.is_symlink() or _is_reparse_point(metadata):
+                    traverses_link = True
+                    break
+            resolved = current.resolve(strict=True) if not traverses_link else current
+        except (OSError, RuntimeError):
             missing.append(relative)
             continue
-        resolved = path.resolve(strict=True)
-        if path != resolved or path.is_symlink() or not stat.S_ISREG(metadata.st_mode) or root not in resolved.parents:
+        if (
+            traverses_link
+            or metadata is None
+            or current != resolved
+            or not stat.S_ISREG(metadata.st_mode)
+            or root not in resolved.parents
+        ):
             missing.append(relative)
     if missing:
         raise ValueError(f"declared Node test file is absent or non-regular at the candidate head: {missing}")
@@ -480,14 +995,32 @@ def _verify_vitest(report: Mapping[str, Any], manifest: Mapping[str, int]) -> No
         raise ValueError("Vitest snapshot changes or omissions")
 
 
-def verify_node_evidence(evidence: pathlib.Path, policy: Mapping[str, Any]) -> None:
+def verify_node_evidence(
+    evidence: pathlib.Path,
+    policy: Mapping[str, Any],
+    *,
+    payload: Mapping[str, bytes] | None = None,
+) -> None:
     policy = validate_node_policy(policy)
-    validate_bundle(evidence, node_payload(policy))
+    expected_files = node_payload(policy)
+    if payload is None:
+        validate_bundle(evidence, expected_files)
+    else:
+        _validate_snapshot(payload, expected_files)
     if policy["version"] == 2:
-        _verify_vitest(_json(evidence / "vitest-report.json"), policy["vitest_files"])
+        vitest_report = (
+            _parse_json_bytes(payload["vitest-report.json"], "vitest-report.json")
+            if payload is not None
+            else _json(evidence / "vitest-report.json")
+        )
+        _verify_vitest(vitest_report, policy["vitest_files"])
         if not policy["test_files"]:
             return
-    summary = _json(evidence / "node-test-summary.json")
+    summary = (
+        _parse_json_bytes(payload["node-test-summary.json"], "node-test-summary.json")
+        if payload is not None
+        else _json(evidence / "node-test-summary.json")
+    )
     expected = {"adapter", "per_file", "schema_version", "status", "test_files", "totals"}
     if (
         set(summary) != expected
@@ -506,9 +1039,16 @@ def verify_node_evidence(evidence: pathlib.Path, policy: Mapping[str, Any]) -> N
     recomputed = {key: sum(item[key] for item in parsed) for key in totals}
     if totals != recomputed:
         raise ValueError("Node aggregate counts do not match per-file evidence")
-    raw_tap = (evidence / "node-test.tap").read_bytes()
-    if not raw_tap or len(raw_tap) > MAX_FILE_BYTES:
-        raise ValueError("Node TAP evidence is missing or oversized")
+    if payload is not None:
+        raw_tap = payload["node-test.tap"]
+        if not raw_tap or len(raw_tap) > MAX_FILE_BYTES:
+            raise ValueError("Node TAP evidence is empty or oversized")
+    else:
+        raw_tap = _read_regular_file(
+            evidence / "node-test.tap",
+            max_bytes=MAX_FILE_BYTES,
+            label="Node TAP evidence",
+        )
     try:
         tap = raw_tap.decode("utf-8")
     except UnicodeDecodeError as error:
@@ -544,11 +1084,32 @@ POWERSHELL_IMAGE_DIGEST = "sha256:042240d57ec9e47e511033b92625a8d95875ee5860af30
 def _pester_paths(root: pathlib.Path, revision: str) -> set[str]:
     if not FULL_SHA.fullmatch(revision):
         raise ValueError("invalid Pester revision")
-    tree = subprocess.check_output(["git", "ls-tree", "-r", "-z", revision, "--", "tests"], cwd=root)
+    try:
+        if _git(root, "cat-file", "-t", revision) != b"commit\n":
+            raise ValueError("invalid Pester revision")
+        tree = _git_bounded_stdout(
+            root,
+            "--literal-pathspecs",
+            "ls-tree",
+            "-r",
+            "-z",
+            "--full-tree",
+            revision,
+            "--",
+            "tests",
+            max_bytes=MAX_PESTER_TREE_BYTES,
+            oversized_message="Pester Git test inventory is oversized",
+        )
+    except (subprocess.SubprocessError, OSError) as error:
+        raise ValueError("Pester Git test inventory is unavailable") from error
+    if len(tree) > MAX_PESTER_TREE_BYTES:
+        raise ValueError("Pester Git test inventory is oversized")
+    if tree and not tree.endswith(b"\0"):
+        raise ValueError("Pester Git test inventory is truncated")
     paths = set()
-    for entry in tree.split(b"\0"):
-        if not entry:
-            continue
+    for entry in tree[:-1].split(b"\0") if tree else ():
+        if not entry or b"\t" not in entry:
+            raise ValueError("Pester Git test inventory is malformed")
         metadata, raw_path = entry.split(b"\t", 1)
         if not raw_path.lower().endswith(b".tests.ps1"):
             continue
@@ -572,10 +1133,24 @@ def pester_inventory(root: pathlib.Path, base_sha: str, head_sha: str) -> list[s
     return sorted(head)
 
 
-def verify_powershell_evidence(evidence: pathlib.Path, *, inventory: list[str]) -> str:
-    validate_bundle(evidence, POWERSHELL_EVIDENCE_FILES)
-    path = evidence / "pester-results.xml"
-    counts, cases, report = _parse_junit(path.read_bytes())
+def verify_powershell_evidence(
+    evidence: pathlib.Path,
+    *,
+    inventory: list[str],
+    payload: Mapping[str, bytes] | None = None,
+) -> str:
+    if payload is None:
+        validate_bundle(evidence, POWERSHELL_EVIDENCE_FILES)
+        raw = _read_regular_file(
+            evidence / "pester-results.xml",
+            max_bytes=MAX_FILE_BYTES,
+            label="Pester XML evidence",
+            allow_empty=True,
+        )
+    else:
+        _validate_snapshot(payload, POWERSHELL_EVIDENCE_FILES)
+        raw = payload["pester-results.xml"]
+    counts, cases, report = _parse_junit(raw)
     if (
         report.tag != "testsuites"
         or report.get("name") != "Pester"
@@ -608,9 +1183,17 @@ def verify_powershell_evidence(evidence: pathlib.Path, *, inventory: list[str]) 
     return hashlib.sha256((json.dumps(policy, sort_keys=True, separators=(",", ":")) + "\n").encode()).hexdigest()
 
 
-def verify_baseline_evidence(evidence: pathlib.Path) -> None:
-    validate_bundle(evidence, BASELINE_EVIDENCE_FILES)
-    value = _json(evidence / "runtime-not-applicable.json")
+def verify_baseline_evidence(
+    evidence: pathlib.Path,
+    *,
+    payload: Mapping[str, bytes] | None = None,
+) -> None:
+    if payload is None:
+        validate_bundle(evidence, BASELINE_EVIDENCE_FILES)
+        value = _json(evidence / "runtime-not-applicable.json")
+    else:
+        _validate_snapshot(payload, BASELINE_EVIDENCE_FILES)
+        value = _parse_json_bytes(payload["runtime-not-applicable.json"], "runtime-not-applicable.json")
     if value != {"profile": "baseline", "reason": "no runtime tests", "status": "not-applicable"}:
         raise ValueError("baseline runtime N/A evidence is invalid")
 
@@ -640,11 +1223,31 @@ def verify_attestation(
     workflow_attempt: int,
     workflow_identity: Mapping[str, str],
     policy_digest: str,
+    payload: Mapping[str, bytes] | None = None,
+    attestation_bytes: bytes | None = None,
 ) -> str:
-    validate_bundle(evidence, payload_files)
-    if not (evidence / "runtime-attestation.json").is_file():
-        raise ValueError("runtime attestation is missing")
-    value = _json(evidence / "runtime-attestation.json")
+    if (payload is None) != (attestation_bytes is None):
+        raise ValueError("runtime attestation snapshot is incomplete")
+    resolved_evidence: pathlib.Path | None = None
+    if payload is None:
+        validate_bundle(evidence, payload_files)
+        resolved_evidence = _validate_evidence_root(evidence)
+        attestation_path = resolved_evidence / "runtime-attestation.json"
+        try:
+            attestation_path.lstat()
+        except OSError as error:
+            raise ValueError("runtime attestation is missing") from error
+        raw_attestation = _read_regular_file(
+            attestation_path,
+            max_bytes=MAX_FILE_BYTES,
+            label="runtime JSON evidence",
+        )
+    else:
+        _validate_snapshot(payload, payload_files)
+        if not isinstance(attestation_bytes, bytes) or not attestation_bytes or len(attestation_bytes) > MAX_FILE_BYTES:
+            raise ValueError("runtime JSON evidence is empty or oversized: runtime-attestation.json")
+        raw_attestation = attestation_bytes
+    value = _parse_json_bytes(raw_attestation, "runtime-attestation.json")
     expected_keys = {
         "base_sha",
         "evidence_sha256",
@@ -691,18 +1294,38 @@ def verify_attestation(
     hashes = value.get("evidence_sha256")
     if not isinstance(hashes, Mapping) or set(hashes) != payload_files:
         raise ValueError("runtime attestation evidence digest inventory is incomplete")
+    bundle_bytes = len(raw_attestation)
     for relative in payload_files:
-        actual = hashlib.sha256((evidence / relative).read_bytes()).hexdigest()
+        if payload is not None:
+            raw_evidence = payload[relative]
+        else:
+            if resolved_evidence is None:
+                raise ValueError("runtime evidence directory is unavailable")
+            raw_evidence = _read_regular_file(
+                resolved_evidence / relative,
+                max_bytes=MAX_FILE_BYTES,
+                label="runtime evidence",
+                allow_empty=True,
+            )
+        bundle_bytes += len(raw_evidence)
+        if bundle_bytes > MAX_BUNDLE_BYTES:
+            raise ValueError("runtime evidence bundle is oversized")
+        actual = hashlib.sha256(raw_evidence).hexdigest()
         if hashes[relative] != actual:
             raise ValueError(f"runtime evidence digest mismatch: {relative}")
     return image_digest
 
 
 def verify_platform_checkout(root: pathlib.Path, sha: str) -> None:
-    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
-    if head != sha or subprocess.check_output(
-        ["git", "status", "--porcelain", "--untracked-files=all", "--ignored"], cwd=root
-    ):
+    if not FULL_SHA.fullmatch(sha):
+        raise ValueError("fresh platform checkout does not match the workflow revision")
+    try:
+        head = _git(root, "rev-parse", "HEAD").decode("ascii").strip()
+        kind = _git(root, "cat-file", "-t", head)
+        dirty = _git(root, "status", "--porcelain", "--untracked-files=all", "--ignored")
+    except (subprocess.SubprocessError, OSError, UnicodeDecodeError) as error:
+        raise ValueError("fresh platform checkout does not match the workflow revision") from error
+    if head != sha or kind != b"commit\n" or dirty:
         raise ValueError("fresh platform checkout does not match the workflow revision")
 
 
@@ -722,17 +1345,32 @@ def main() -> int:
     if not sys.flags.isolated or args.workflow_attempt < 1:
         raise ValueError("fresh verification requires isolated Python and a positive workflow attempt")
     identity = read_workflow_identity(os.environ, args.workflow_attempt)
-    verify_platform_checkout(pathlib.Path(__file__).resolve().parents[1], args.platform_sha)
-    checkout_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=args.root, text=True).strip()
-    if checkout_head != args.head_sha:
+    try:
+        script_path = pathlib.Path(__file__).resolve()
+        platform_root = script_path.parents[1]
+    except (OSError, RuntimeError, IndexError) as error:
+        raise ValueError("platform checkout path is unavailable") from error
+    verify_platform_checkout(platform_root, args.platform_sha)
+    try:
+        checkout_head = _git(args.root, "rev-parse", "HEAD").decode("ascii").strip()
+        checkout_kind = _git(args.root, "cat-file", "-t", checkout_head)
+    except (subprocess.SubprocessError, OSError, UnicodeDecodeError) as error:
+        raise ValueError("fresh verifier checkout HEAD is unavailable") from error
+    if checkout_head != args.head_sha or checkout_kind != b"commit\n":
         raise ValueError("fresh verifier checkout HEAD does not match runtime provenance")
     if args.profile in {"python", "critical-ml"}:
+        payload_files = python_payload(args.profile)
+        payload, attestation_bytes = _snapshot_bundle(args.evidence_dir, payload_files)
         policy_digest = verify_python_evidence(
-            args.evidence_dir, root=args.root, profile=args.profile, base_sha=args.base_sha
+            args.evidence_dir,
+            root=args.root,
+            profile=args.profile,
+            base_sha=args.base_sha,
+            payload=payload,
         )
         verify_attestation(
             args.evidence_dir,
-            python_payload(args.profile),
+            payload_files,
             profile=args.profile,
             base_sha=args.base_sha,
             head_sha=args.head_sha,
@@ -740,33 +1378,71 @@ def main() -> int:
             workflow_attempt=args.workflow_attempt,
             workflow_identity=identity,
             policy_digest=policy_digest,
+            payload=payload,
+            attestation_bytes=attestation_bytes,
         )
-        subprocess.run(
-            [
-                sys.executable,
-                "-I",
-                str(pathlib.Path(__file__).resolve().with_name("evaluate_coverage.py")),
-                "--coverage-json",
-                str((args.evidence_dir / "coverage.json").absolute()),
-                "--base-sha",
-                args.base_sha,
-                "--head-sha",
-                args.head_sha,
-                "--profile",
-                args.profile,
-                "--output",
-                str(args.coverage_output.absolute()),
-            ],
-            cwd=args.root,
-            check=True,
-            timeout=300,
-        )
+        try:
+            temp_dir_context = tempfile.TemporaryDirectory(prefix="koios-verified-coverage-")
+        except OSError as error:
+            raise ValueError("verified coverage staging failed") from error
+        active_error: BaseException | None = None
+        cleanup_error: OSError | None = None
+        try:
+            temp_dir = pathlib.Path(temp_dir_context.name)
+            verified_coverage = temp_dir / "coverage.json"
+            try:
+                verified_coverage.write_bytes(payload["coverage.json"])
+                (temp_dir / "coverage.xml").write_bytes(payload["coverage.xml"])
+                coverage_output_path = str(args.coverage_output.absolute())
+            except OSError as error:
+                raise ValueError("verified coverage staging failed") from error
+            try:
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        str(script_path.with_name("evaluate_coverage.py")),
+                        "--coverage-json",
+                        str(verified_coverage),
+                        "--base-sha",
+                        args.base_sha,
+                        "--head-sha",
+                        args.head_sha,
+                        "--profile",
+                        args.profile,
+                        "--output",
+                        coverage_output_path,
+                    ],
+                    cwd=args.root,
+                    check=True,
+                    timeout=300,
+                )
+            except subprocess.TimeoutExpired as error:
+                raise ValueError("coverage evaluation timed out") from error
+            except subprocess.CalledProcessError as error:
+                raise ValueError(f"coverage evaluation failed with exit code {error.returncode}") from error
+            except OSError as error:
+                raise ValueError("coverage evaluation could not launch") from error
+        except BaseException as error:
+            active_error = error
+            raise
+        finally:
+            try:
+                temp_dir_context.cleanup()
+            except OSError as error:
+                cleanup_error = error
+                if active_error is not None:
+                    active_error.add_note(f"verified coverage staging cleanup failed: {error}")
+        if cleanup_error is not None:
+            raise ValueError("verified coverage staging cleanup failed") from cleanup_error
     elif args.profile == "node":
         policy = load_node_policy_from_base(args.root, args.base_sha)
-        verify_node_evidence(args.evidence_dir, policy)
+        payload_files = node_payload(policy)
+        payload, attestation_bytes = _snapshot_bundle(args.evidence_dir, payload_files)
+        verify_node_evidence(args.evidence_dir, policy, payload=payload)
         verify_attestation(
             args.evidence_dir,
-            node_payload(policy),
+            payload_files,
             profile=args.profile,
             base_sha=args.base_sha,
             head_sha=args.head_sha,
@@ -776,10 +1452,13 @@ def main() -> int:
             policy_digest=hashlib.sha256(
                 (json.dumps(policy, ensure_ascii=True, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
             ).hexdigest(),
+            payload=payload,
+            attestation_bytes=attestation_bytes,
         )
     elif args.profile == "powershell":
         inventory = pester_inventory(args.root, args.base_sha, args.head_sha)
-        policy_digest = verify_powershell_evidence(args.evidence_dir, inventory=inventory)
+        payload, attestation_bytes = _snapshot_bundle(args.evidence_dir, POWERSHELL_EVIDENCE_FILES)
+        policy_digest = verify_powershell_evidence(args.evidence_dir, inventory=inventory, payload=payload)
         verify_attestation(
             args.evidence_dir,
             POWERSHELL_EVIDENCE_FILES,
@@ -790,9 +1469,12 @@ def main() -> int:
             workflow_attempt=args.workflow_attempt,
             workflow_identity=identity,
             policy_digest=policy_digest,
+            payload=payload,
+            attestation_bytes=attestation_bytes,
         )
     else:
-        verify_baseline_evidence(args.evidence_dir)
+        payload, attestation_bytes = _snapshot_bundle(args.evidence_dir, BASELINE_EVIDENCE_FILES)
+        verify_baseline_evidence(args.evidence_dir, payload=payload)
         verify_attestation(
             args.evidence_dir,
             BASELINE_EVIDENCE_FILES,
@@ -803,6 +1485,8 @@ def main() -> int:
             workflow_attempt=args.workflow_attempt,
             workflow_identity=identity,
             policy_digest=hashlib.sha256(b"baseline-runtime-not-applicable-v1\n").hexdigest(),
+            payload=payload,
+            attestation_bytes=attestation_bytes,
         )
     return 0
 
