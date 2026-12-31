@@ -867,6 +867,22 @@ def _redact_policy_error(error: Exception) -> str:
     if isinstance(error, (UnicodeDecodeError, json.JSONDecodeError)):
         return "test policy is not valid UTF-8 JSON"
     text = str(error)
+    if text.startswith("coverage_sources names both a path and a module:"):
+        return "coverage_sources names both a path and a module"
+    if text.startswith("coverage_sources single-file entry must be a Python file:"):
+        return "coverage_sources single-file entry must be a Python file"
+    if text.startswith("coverage_sources resolves to duplicate path:"):
+        return "coverage_sources resolves to duplicate path"
+    if text.startswith("coverage_sources path is not a regular file or directory:"):
+        return "coverage_sources path is not a regular file or directory"
+    if text.startswith("coverage_sources module path is not a regular file:"):
+        return "coverage_sources module path is not a regular file"
+    if text.startswith("test_roots path is not a regular directory:"):
+        return "test_roots path is not a regular directory"
+    if text == "coverage include pattern list exceeds the bounded limit":
+        return "coverage include pattern list exceeds the bounded limit"
+    if text.startswith("invalid coverage include pattern:"):
+        return "coverage_sources or test_roots produced an invalid coverage include pattern"
     if "accepted_limits" in text:
         return "accepted_limits contains an unapproved or malformed entry"
     if "duplicate JSON key" in text:
@@ -926,6 +942,9 @@ def _check_test_policy(
             )
         policy = test_policy_mod.validate_test_policy(parsed, root=target)
         test_policy_mod.validate_profile_policy(policy, profile)
+        coverage_layout = (
+            test_policy_mod.resolve_coverage_layout(policy, target) if profile in PYTHON_PROFILES else None
+        )
         digest = test_policy_mod.canonical_policy_digest(policy)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as error:
         return CheckResult("test_policy", "fail", _redact_policy_error(error)), None
@@ -962,7 +981,11 @@ def _check_test_policy(
             f"valid tracked v1 policy for {profile} (digest {digest[:12]})",
             details={
                 "accepted_limits_configured": accepted_configured,
+                "coverage_include_count": (len(coverage_layout.report_includes) if coverage_layout is not None else 0),
                 "coverage_sources_count": len(policy["coverage_sources"]),
+                "has_single_file_coverage_sources": (
+                    coverage_layout.has_single_file_sources if coverage_layout is not None else False
+                ),
                 "policy_digest": digest,
                 "protected_support_files_count": len(policy["protected_support_files"]),
                 "test_roots_count": len(policy["test_roots"]),
