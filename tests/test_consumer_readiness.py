@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -2877,3 +2878,106 @@ def test_bandit_binds_multiline_call_kwarg_probe_coordinates(tmp_path: Path, mon
     )
     ok_bad, _f_bad, err_bad = module._run_bandit_pass(repo.root, ROOT, ("-x", "./.git/", "-s", "B101"), expected_all)
     assert ok_bad is False and err_bad is not None and "enclosing suppressed finding" in err_bad
+
+
+def test_test_policy_validates_single_file_coverage_layout_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = load_module()
+    _stub_heavy_python_tools(module, monkeypatch)
+
+    # 1. Valid single-file module fallback layout ("src/app" -> ./src/app.py + ./tests/*).
+    repo = make_python_repo(tmp_path / "single_file_layout")
+    repo.write(
+        ".github/ci-platform-test-policy.json",
+        json.dumps(base_policy(coverage_sources=["src/app"]), indent=2) + "\n",
+    )
+    repo.commit("single-file module fallback coverage source")
+    ok_fallback = module.evaluate_readiness(repo.root, profile="python")
+    assert ok_fallback["passed"] is True, ok_fallback
+    tp_ok = _check_map(ok_fallback)["test_policy"]
+    assert tp_ok["details"]["has_single_file_coverage_sources"] is True
+    assert tp_ok["details"]["coverage_include_count"] == 2
+
+    # 2. Valid mixed single-file (.py) + package directory layout.
+    repo.write("pkg/helper.py", "def one() -> int:\n    return 1\n")
+    repo.write(
+        ".github/ci-platform-test-policy.json",
+        json.dumps(base_policy(coverage_sources=["src/app.py", "pkg"]), indent=2) + "\n",
+    )
+    repo.commit("mixed single-file and package coverage sources")
+    ok_mixed = module.evaluate_readiness(repo.root, profile="python")
+    assert ok_mixed["passed"] is True, ok_mixed
+    tp_mixed = _check_map(ok_mixed)["test_policy"]
+    assert tp_mixed["details"]["has_single_file_coverage_sources"] is True
+    assert tp_mixed["details"]["coverage_include_count"] == 3
+
+    # 3. Duplicate resolved paths (["src/app", "src/app.py"]) pass schema but fail layout resolution.
+    repo.write(
+        ".github/ci-platform-test-policy.json",
+        json.dumps(base_policy(coverage_sources=["src/app", "src/app.py"]), indent=2) + "\n",
+    )
+    repo.commit("duplicate resolved single-file coverage sources")
+    dup_res = module.evaluate_readiness(repo.root, profile="python")
+    assert dup_res["passed"] is False
+    tp_dup = _check_map(dup_res)["test_policy"]
+    assert tp_dup["status"] == "fail"
+    assert tp_dup["summary"] == "coverage_sources resolves to duplicate path"
+    assert "src/app.py" not in tp_dup["summary"]
+
+    # 4. Non-.py regular file in coverage_sources must fail closed with static summary.
+    repo.write("README.md", "# demo\n")
+    repo.write(
+        ".github/ci-platform-test-policy.json",
+        json.dumps(base_policy(coverage_sources=["README.md"]), indent=2) + "\n",
+    )
+    repo.commit("non-python single-file coverage source")
+    nonpy_res = module.evaluate_readiness(repo.root, profile="python")
+    assert nonpy_res["passed"] is False
+    tp_nonpy = _check_map(nonpy_res)["test_policy"]
+    assert tp_nonpy["status"] == "fail"
+    assert tp_nonpy["summary"] == "coverage_sources single-file entry must be a Python file"
+    assert "README.md" not in tp_nonpy["summary"]
+
+    # 5. Ambiguous directory + module file ("src/both" dir and "src/both.py") fails in test_policy.
+    repo.write("src/both/mod.py", "X = 1\n")
+    repo.write("src/both.py", "Y = 2\n")
+    repo.write(
+        ".github/ci-platform-test-policy.json",
+        json.dumps(base_policy(coverage_sources=["src/both"]), indent=2) + "\n",
+    )
+    repo.commit("ambiguous directory and module coverage source")
+    amb_res = module.evaluate_readiness(repo.root, profile="python")
+    assert amb_res["passed"] is False
+    tp_amb = _check_map(amb_res)["test_policy"]
+    assert tp_amb["status"] == "fail"
+    assert tp_amb["summary"] == "coverage_sources names both a path and a module"
+    assert "src/both" not in tp_amb["summary"]
+
+    # 6. > MAX_COVERAGE_INCLUDES bound is enforced and redacted cleanly.
+    canary_repo = make_python_repo(tmp_path / "layout_bounds")
+    canary_repo.write("src/canary_overlap_secret.py", "VALUE = 1\n")
+    canary_repo.write(
+        ".github/ci-platform-test-policy.json",
+        json.dumps(base_policy(coverage_sources=["src/canary_overlap_secret.py"]), indent=2) + "\n",
+    )
+    canary_repo.commit("single-file canary coverage source")
+    tp_mod = module._load_platform_module("test_policy", ROOT)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(tp_mod, "MAX_COVERAGE_INCLUDES", 1)
+        over_res = module.evaluate_readiness(canary_repo.root, profile="python")
+        assert over_res["passed"] is False
+        tp_over = _check_map(over_res)["test_policy"]
+        assert tp_over["status"] == "fail"
+        assert tp_over["summary"] == "coverage include pattern list exceeds the bounded limit"
+
+    # 7. Invalid COVERAGE_INCLUDE_PATTERN fails closed without echoing raw path or misclassifying "overlap".
+    with monkeypatch.context() as scoped:
+        scoped.setattr(tp_mod, "COVERAGE_INCLUDE_PATTERN", re.compile(r"^\./only_allowed$"))
+        pat_res = module.evaluate_readiness(canary_repo.root, profile="python")
+        assert pat_res["passed"] is False
+        tp_pat = _check_map(pat_res)["test_policy"]
+        assert tp_pat["status"] == "fail"
+        assert tp_pat["summary"] == "coverage_sources or test_roots produced an invalid coverage include pattern"
+        assert "canary_overlap_secret" not in json.dumps(pat_res)
