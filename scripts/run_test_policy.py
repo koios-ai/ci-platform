@@ -176,6 +176,7 @@ def run_policy(
     target_site: pathlib.Path | None = None,
     protected_base_manifest: pathlib.Path | None = None,
     protected_pytest_config: pathlib.Path | None = None,
+    protected_coverage_config: pathlib.Path | None = None,
 ) -> dict[str, Any]:
     root = root.resolve()
     trusted_site = trusted_site.resolve()
@@ -221,6 +222,7 @@ def run_policy(
             target_root=root,
             target_site=target_site,
             protected_pytest_config=protected_pytest_config,
+            protected_coverage_config=protected_coverage_config,
         )
         try:
             subprocess.run(
@@ -346,6 +348,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--target-site", type=pathlib.Path)
     parser.add_argument("--protected-base-manifest", type=pathlib.Path)
     parser.add_argument("--protected-pytest-config", type=pathlib.Path)
+    parser.add_argument("--protected-coverage-config", type=pathlib.Path)
     return parser.parse_args()
 
 
@@ -362,6 +365,7 @@ def main() -> None:
         target_site=arguments.target_site,
         protected_base_manifest=arguments.protected_base_manifest,
         protected_pytest_config=arguments.protected_pytest_config,
+        protected_coverage_config=arguments.protected_coverage_config,
     )
 
 

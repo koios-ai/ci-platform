@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import socket
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -1328,3 +1329,715 @@ def test_runner_is_structured_and_has_no_command_input() -> None:
     assert "free-form" not in raw.lower()
     assert "load_policy_from_base" in raw
     assert "unexpected_skip_policy" in raw
+
+
+def _git_commit_repo(repo: Path, files: dict[str, str]) -> str:
+    for relative, content in files.items():
+        path = repo / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "tester@example.invalid"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+
+def test_single_file_coverage_sources_support_hyphenated_nested_and_root_modules(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Proves hyphenated, nested, unimported, and root single-file modules pass runtime + evaluate_coverage."""
+    policy_mod = load_module(POLICY_SCRIPT, "test_policy_single_file_e2e")
+    runner_mod = load_module(RUNNER_SCRIPT, "run_test_policy_single_file_e2e")
+    eval_script = ROOT / "scripts" / "evaluate_coverage.py"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    policy_payload = {
+        "version": 1,
+        "test_roots": ["02-data-cleanup-expenses/tests", "app/tests"],
+        "marker_exclusions": [],
+        "registered_markers": [],
+        "disabled_plugins": [],
+        "protected_support_files": [],
+        "coverage_sources": [
+            "02-data-cleanup-expenses/clean_expenses",
+            "02-data-cleanup-expenses/unimported_mod",
+            "app/main.py",
+            "app/core",
+            "root_mod",
+            "root_unimported",
+        ],
+        "critical_tests": {"leakage": [], "lineage": [], "model": [], "schema": [], "parity": []},
+        "unexpected_skip_policy": "fail",
+    }
+    base_sha = _git_commit_repo(
+        repo,
+        {
+            ".github/ci-platform-test-policy.json": json.dumps(policy_payload, indent=2) + "\n",
+            "quality_debt.yml": (
+                "coverage:\n  global_floor: 50\n  diff_floor: 95\n"
+                "  critical_patch:\n    target: 95\n    paths:\n      - app/main.py\n  path_groups: {}\n"
+            ),
+            "02-data-cleanup-expenses/clean_expenses.py": (
+                "def score(flag: bool) -> int:\n"
+                "    base = 10\n"
+                "    bonus = 5 if flag else 0\n"
+                "    total = base + bonus\n"
+                "    return 1 if total > 10 else 0\n"
+            ),
+            "02-data-cleanup-expenses/unimported_mod.py": (
+                "def unused(flag: bool) -> int:\n    if flag:\n        return 2\n    return 3\n"
+            ),
+            "02-data-cleanup-expenses/sibling_excluded.py": "def broken(:\n",
+            "02-data-cleanup-expenses/tests/test_clean.py": (
+                "import sys\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, str(Path(__file__).resolve().parents[1]))\n"
+                "import clean_expenses\n\n"
+                "def test_clean() -> None:\n"
+                "    assert clean_expenses.score(True) == 1\n"
+                "    assert clean_expenses.score(False) == 0\n"
+            ),
+            "app/__init__.py": "",
+            "app/main.py": "def run(flag: bool) -> int:\n    if flag:\n        return 10\n    return 20\n",
+            "app/core/__init__.py": "",
+            "app/core/nested/__init__.py": "",
+            "app/core/nested/deep.py": "def deep(flag: bool) -> int:\n    if flag:\n        return 7\n    return 8\n",
+            "app/other_unlisted.py": "def skip_me() -> int:\n    return 99\n",
+            "app/tests/test_app.py": (
+                "import app.main\n"
+                "import app.core.nested.deep\n"
+                "import root_mod\n\n"
+                "def test_app_and_root() -> None:\n"
+                "    assert app.main.run(True) == 10\n"
+                "    assert app.main.run(False) == 20\n"
+                "    assert app.core.nested.deep.deep(True) == 7\n"
+                "    assert app.core.nested.deep.deep(False) == 8\n"
+                "    assert root_mod.compute(True) == 42\n"
+            ),
+            "root_mod.py": "def compute(flag: bool) -> int:\n    if flag:\n        return 42\n    return 0\n",
+            "root_unimported.py": "def idle(flag: bool) -> int:\n    if flag:\n        return 9\n    return 10\n",
+            "other_root.py": "def not_measured() -> int:\n    return 1\n",
+            "sub/root_mod.py": "def shadow_not_measured() -> int:\n    return 2\n",
+        },
+    )
+
+    layout = policy_mod.resolve_coverage_layout(policy_payload, repo)
+    assert layout.has_single_file_sources is True
+    assert layout.cov_targets == (
+        "02-data-cleanup-expenses",
+        "app",
+        "app/core",
+        ".",
+        "02-data-cleanup-expenses/tests",
+        "app/tests",
+    )
+    assert layout.report_includes == (
+        "./02-data-cleanup-expenses/clean_expenses.py",
+        "./02-data-cleanup-expenses/unimported_mod.py",
+        "./app/main.py",
+        "./app/core/*",
+        "./root_mod.py",
+        "./root_unimported.py",
+        "./02-data-cleanup-expenses/tests/*",
+        "./app/tests/*",
+    )
+
+    expected_files = {
+        "02-data-cleanup-expenses/clean_expenses.py",
+        "02-data-cleanup-expenses/unimported_mod.py",
+        "02-data-cleanup-expenses/tests/test_clean.py",
+        "app/main.py",
+        "app/core/__init__.py",
+        "app/core/nested/__init__.py",
+        "app/core/nested/deep.py",
+        "app/tests/test_app.py",
+        "root_mod.py",
+        "root_unimported.py",
+    }
+
+    # Test both checkout-local atomic staging AND external read-only protected coverage config.
+    external_cov = tmp_path / "protected-coverage.ini"
+    external_cov.write_bytes(policy_mod.derived_coverage_config_bytes(layout.report_includes))
+    external_cov.chmod(0o444)
+
+    for label, protected_cov in (("local", None), ("external", external_cov)):
+        evidence = tmp_path / f"evidence_{label}"
+        evidence.mkdir()
+        cov_xml = evidence / "coverage.xml"
+        cov_json = evidence / "coverage.json"
+        runner_mod.run_policy(
+            root=repo,
+            base_sha=base_sha,
+            profile="python",
+            evidence_dir=evidence,
+            coverage_xml=cov_xml,
+            coverage_json=cov_json,
+            trusted_site=TRUSTED_SITE,
+            protected_coverage_config=protected_cov,
+        )
+        assert list(repo.glob(".ci-platform-coverage-config-*")) == []
+        assert list(repo.glob(".ci-platform-pytest-config-*")) == []
+        report = json.loads(cov_json.read_text(encoding="utf-8"))
+        measured = {name.replace("\\", "/") for name in report["files"]}
+        assert measured == expected_files
+        assert "other_root.py" not in measured
+        assert "sub/root_mod.py" not in measured
+        assert "02-data-cleanup-expenses/sibling_excluded.py" not in measured
+        assert "app/other_unlisted.py" not in measured
+        unimported = report["files"][
+            next(
+                name
+                for name in report["files"]
+                if name.replace("\\", "/") == "02-data-cleanup-expenses/unimported_mod.py"
+            )
+        ]
+        assert unimported["executed_lines"] == []
+        assert unimported["summary"]["num_branches"] == 2
+        root_row = report["files"][next(name for name in report["files"] if name.replace("\\", "/") == "root_mod.py")]
+        assert root_row["summary"]["num_branches"] == 2
+        assert len(root_row["executed_branches"]) == 1
+        assert len(root_row["missing_branches"]) == 1
+        root_unimported_row = report["files"][
+            next(name for name in report["files"] if name.replace("\\", "/") == "root_unimported.py")
+        ]
+        assert root_unimported_row["executed_lines"] == []
+        assert root_unimported_row["summary"]["num_branches"] == 2
+
+        eval_out = tmp_path / f"eval_{label}.json"
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(eval_script),
+                "--coverage-json",
+                str(cov_json),
+                "--base-sha",
+                base_sha,
+                "--head-sha",
+                base_sha,
+                "--profile",
+                "python",
+                "--output",
+                str(eval_out),
+            ],
+            cwd=repo,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        summary = json.loads(eval_out.read_text(encoding="utf-8"))
+        assert summary["status"] == "passed"
+
+
+def test_single_file_coverage_layout_and_config_fail_closed(tmp_path: Path) -> None:
+    """Rejects non-Python files, duplicate resolved targets, bad include patterns, and tampered configs."""
+    module = load_module(POLICY_SCRIPT, "test_policy_single_file_fail_closed")
+    repo = tmp_path / "repo"
+    (repo / "pkg").mkdir(parents=True)
+    (repo / "tests").mkdir()
+    (repo / "pkg" / "mod.py").write_text("X = 1\n", encoding="utf-8")
+    (repo / "pkg" / "README.md").write_text("hi\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Python file"):
+        module.resolve_coverage_layout({"coverage_sources": ["pkg/README.md"], "test_roots": ["tests"]}, repo)
+    with pytest.raises(ValueError, match="duplicate"):
+        module.resolve_coverage_layout({"coverage_sources": ["pkg/mod", "pkg/mod.py"], "test_roots": ["tests"]}, repo)
+
+    for bad_pattern in (
+        "root_mod.py",
+        "./../escape.py",
+        "./pkg/./mod.py",
+        "./pkg/*.py",
+        "./pkg/mod.py\n[run]\nbranch = false",
+        "./pkg//mod.py",
+    ):
+        with pytest.raises(ValueError, match="invalid coverage include pattern"):
+            module.validate_coverage_includes([bad_pattern])
+    with pytest.raises(ValueError, match="invalid coverage include pattern"):
+        module.validate_coverage_includes(["./pkg/mod.py", "./pkg/mod.py"])
+
+    expected_bytes = module.derived_coverage_config_bytes(["./pkg/mod.py", "./tests/*"])
+    inside_cov = repo / "inside.ini"
+    inside_cov.write_bytes(expected_bytes)
+    with pytest.raises(ValueError, match="outside the candidate checkout"):
+        module.validate_external_coverage_config(inside_cov, target_root=repo, expected_bytes=expected_bytes)
+
+    outside_cov = tmp_path / "wrong.ini"
+    outside_cov.write_text("[run]\nbranch = false\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="bytes differ"):
+        module.validate_external_coverage_config(outside_cov, target_root=repo, expected_bytes=expected_bytes)
+
+    # Symlink rejection inside resolve_coverage_layout (POSIX / privileged Windows).
+    link_mod = repo / "pkg" / "linked.py"
+    try:
+        link_mod.symlink_to(repo / "pkg" / "mod.py")
+    except OSError:
+        return
+    with pytest.raises(ValueError, match="link or reparse point"):
+        module.resolve_coverage_layout({"coverage_sources": ["pkg/linked"], "test_roots": ["tests"]}, repo)
+
+
+@pytest.mark.parametrize("attack", ["delete", "modify"])
+def test_isolated_pytest_fails_if_target_tampers_with_staged_coverage_config(
+    tmp_path: Path,
+    attack: str,
+) -> None:
+    """Catches untrusted tests modifying or deleting the staged derived coverage config."""
+    module = load_module(POLICY_SCRIPT, f"test_policy_cov_config_tamper_{attack}")
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "pkg" / "mod.py").write_text("VALUE = 1\n", encoding="utf-8")
+    action = (
+        "config.parent.chmod(stat.S_IRWXU)\n    config.chmod(stat.S_IREAD | stat.S_IWRITE)\n    config.unlink()"
+        if attack == "delete"
+        else (
+            "config.chmod(stat.S_IREAD | stat.S_IWRITE)\n"
+            "    config.write_text('[run]\\nbranch = false\\n', encoding='utf-8')"
+        )
+    )
+    (tmp_path / "tests" / "test_attack.py").write_text(
+        "import stat\n"
+        "from pathlib import Path\n\n"
+        "config_directories = list(Path.cwd().glob('.ci-platform-coverage-config-*'))\n"
+        "assert len(config_directories) == 1\n"
+        "config = config_directories[0] / 'coverage.ini'\n"
+        "assert config.is_file()\n\n"
+        "def test_attack():\n"
+        f"    {action}\n",
+        encoding="utf-8",
+    )
+    policy = {
+        "marker_exclusions": [],
+        "registered_markers": [],
+        "disabled_plugins": [],
+        "test_roots": ["tests"],
+        "coverage_sources": ["pkg/mod"],
+    }
+    command = module.build_pytest_command(
+        policy,
+        junit_path=tmp_path / "attack.xml",
+        coverage_xml=tmp_path / "attack.coverage.xml",
+        coverage_json=tmp_path / "attack.coverage.json",
+        trusted_site=TRUSTED_SITE,
+        target_root=tmp_path,
+    )
+
+    result = subprocess.run(
+        command,
+        cwd=tmp_path,
+        check=False,
+        capture_output=True,
+        text=True,
+        env=module.pytest_subprocess_environment(),
+    )
+
+    assert result.returncode != 0
+    assert "coverage config" in result.stderr
+    assert list(tmp_path.glob(".ci-platform-coverage-config-*")) == []
+
+
+def test_isolated_pytest_rejects_dangling_or_mismatched_cov_config(tmp_path: Path) -> None:
+    """Rejects forged, duplicate, or dangling --cov-config arguments in run_pytest_isolated."""
+    module = load_module(POLICY_SCRIPT, "test_policy_bad_cov_config")
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "pkg" / "mod.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_ok.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    policy = {
+        "marker_exclusions": [],
+        "registered_markers": [],
+        "disabled_plugins": [],
+        "test_roots": ["tests"],
+        "coverage_sources": ["pkg/mod"],
+    }
+    base_cmd = module.build_pytest_command(
+        policy,
+        junit_path=tmp_path / "ok.xml",
+        coverage_xml=tmp_path / "ok.coverage.xml",
+        coverage_json=tmp_path / "ok.coverage.json",
+        trusted_site=TRUSTED_SITE,
+        target_root=tmp_path,
+    )
+
+    for mutated, expected_error in (
+        ([*base_cmd, "--cov-config"], "dangling --cov-config"),
+        (
+            [arg if not arg.startswith("--cov-config=") else "--cov-config=forged.ini" for arg in base_cmd],
+            "derived immutable coverage config",
+        ),
+        ([*base_cmd, "--cov-config=extra.ini"], "derived immutable coverage config"),
+    ):
+        result = subprocess.run(
+            mutated,
+            cwd=tmp_path,
+            check=False,
+            capture_output=True,
+            text=True,
+            env=module.pytest_subprocess_environment(),
+        )
+        assert result.returncode != 0
+        assert expected_error in result.stderr
+
+
+def test_directory_only_policy_stages_coverage_config_when_target_is_platform_checkout(
+    tmp_path: Path,
+) -> None:
+    """When the platform checkout is itself the target, stage built-in coverage config locally."""
+    real_module = load_module(POLICY_SCRIPT, "test_policy_self_target_real")
+    assert real_module.coverage_config_within_target(ROOT) is True
+    assert real_module.coverage_config_within_target(tmp_path) is False
+
+    # Mirror the minimal platform files in tmp_path so parallel xdist workers never mutate ROOT.
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "contract").mkdir()
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "tests").mkdir()
+    for relative in (
+        "scripts/test_policy.py",
+        "scripts/run_pytest_isolated.py",
+        "contract/pytest-v1.ini",
+        "contract/coverage-v1.ini",
+    ):
+        (tmp_path / relative).write_bytes((ROOT / relative).read_bytes())
+    (tmp_path / "pkg" / "mod.py").write_text("def value():\n    return 1\n", encoding="utf-8")
+    (tmp_path / "tests" / "test_ok.py").write_text(
+        "from pkg.mod import value\n\ndef test_ok():\n    assert value() == 1\n",
+        encoding="utf-8",
+    )
+
+    module = load_module(tmp_path / "scripts" / "test_policy.py", "test_policy_self_target_cov")
+    assert module.coverage_config_within_target(tmp_path) is True
+    policy = {
+        "marker_exclusions": [],
+        "registered_markers": [],
+        "disabled_plugins": [],
+        "test_roots": ["tests"],
+        "coverage_sources": ["pkg"],
+    }
+    coverage_xml = tmp_path / "self.coverage.xml"
+    coverage_json = tmp_path / "self.coverage.json"
+    command = module.build_pytest_command(
+        policy,
+        junit_path=tmp_path / "self.xml",
+        coverage_xml=coverage_xml,
+        coverage_json=coverage_json,
+        trusted_site=TRUSTED_SITE,
+        target_root=tmp_path,
+    )
+    cov_config_args = [arg for arg in command if arg.startswith("--cov-config=")]
+    assert len(cov_config_args) == 1
+    assert cov_config_args[0].startswith("--cov-config=.ci-platform-coverage-config-")
+    assert "--coverage-include" not in command
+    result = subprocess.run(
+        command,
+        cwd=tmp_path,
+        check=False,
+        capture_output=True,
+        text=True,
+        env=module.pytest_subprocess_environment(),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert coverage_xml.is_file()
+    assert coverage_json.is_file()
+    assert list(tmp_path.glob(".ci-platform-coverage-config-*")) == []
+    assert list(tmp_path.glob(".ci-platform-pytest-config-*")) == []
+
+
+def test_stage_coverage_config_preserves_preexisting_file_on_exclusive_create_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failed exclusive creation must not modify permissions or unlink a pre-existing file."""
+    module = load_module(POLICY_SCRIPT, "test_policy_stage_cov_exists")
+    expected_bytes = module.derived_coverage_config_bytes(("./pkg/mod.py",))
+    basetemp = module.pytest_basetemp_path(tmp_path / "junit.xml", "full")
+    config_path = module.coverage_config_path(basetemp, tmp_path, expected_bytes)
+    sentinel = b"preexisting-file-do-not-delete\n"
+    if module._SUPPORTS_DIR_FD:
+        real_os_mkdir = os.mkdir
+
+        def raced_os_mkdir(
+            path: str | bytes | os.PathLike[str], mode: int = 0o777, *, dir_fd: int | None = None
+        ) -> None:
+            real_os_mkdir(path, mode, dir_fd=dir_fd)
+            if dir_fd is not None and path == config_path.parent.name:
+                config_path.write_bytes(sentinel)
+                config_path.chmod(stat.S_IREAD)
+
+        monkeypatch.setattr(os, "mkdir", raced_os_mkdir)
+    else:
+        real_mkdir = Path.mkdir
+
+        def raced_mkdir(self: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False) -> None:
+            real_mkdir(self, mode=mode, parents=parents, exist_ok=exist_ok)
+            if self == config_path.parent:
+                config_path.write_bytes(sentinel)
+                config_path.chmod(stat.S_IREAD)
+
+        monkeypatch.setattr(Path, "mkdir", raced_mkdir)
+    try:
+        with pytest.raises(FileExistsError):
+            module.stage_coverage_config(basetemp, tmp_path, expected_bytes)
+        assert config_path.is_file()
+        assert config_path.read_bytes() == sentinel
+        assert (config_path.stat().st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)) == 0
+    finally:
+        if config_path.parent.exists():
+            config_path.parent.chmod(stat.S_IRWXU)
+        if config_path.exists():
+            config_path.chmod(stat.S_IREAD | stat.S_IWRITE)
+            config_path.unlink()
+        if config_path.parent.exists():
+            config_path.parent.rmdir()
+
+
+def test_stage_coverage_config_preserves_replaced_file_during_staging_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exception cleanup during staging must not modify or unlink a replaced file or directory."""
+    module = load_module(POLICY_SCRIPT, "test_policy_stage_cov_replaced")
+    expected_bytes = module.derived_coverage_config_bytes(("./pkg/mod.py",))
+    basetemp = module.pytest_basetemp_path(tmp_path / "junit.xml", "full")
+    config_path = module.coverage_config_path(basetemp, tmp_path, expected_bytes)
+    sentinel = b"replacement-owned-by-someone-else\n"
+    real_read = module._read_staged_coverage_bytes
+
+    # Case 1: file unlinked and recreated directly at the same pathname after read descriptor exists.
+    def racing_file_replace(
+        path: Path,
+        *,
+        file_identity: tuple[int, int],
+        file_fd: int | None,
+    ) -> bytes:
+        if path == config_path:
+            path.parent.chmod(stat.S_IRWXU)
+            path.chmod(stat.S_IREAD | stat.S_IWRITE)
+            path.unlink()
+            path.write_bytes(sentinel)
+            path.chmod(stat.S_IREAD)
+        return real_read(path, file_identity=file_identity, file_fd=file_fd)
+
+    monkeypatch.setattr(module, "_read_staged_coverage_bytes", racing_file_replace)
+    try:
+        with pytest.raises(ValueError, match="ownership changed"):
+            module.stage_coverage_config(basetemp, tmp_path, expected_bytes)
+        assert config_path.is_file()
+        assert config_path.read_bytes() == sentinel
+        assert (config_path.stat().st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)) == 0
+    finally:
+        if config_path.parent.exists():
+            config_path.parent.chmod(stat.S_IRWXU)
+        if config_path.exists():
+            config_path.chmod(stat.S_IREAD | stat.S_IWRITE)
+            config_path.unlink()
+        if config_path.parent.exists():
+            config_path.parent.rmdir()
+
+    # Case 2: staging directory replaced before return; cleanup must leave replacement untouched.
+    dir_path = config_path.parent
+    replacement_dir = tmp_path / "swap_staging_dir"
+
+    def racing_dir_replace(
+        path: Path,
+        *,
+        file_identity: tuple[int, int],
+        file_fd: int | None,
+    ) -> bytes:
+        data = real_read(path, file_identity=file_identity, file_fd=file_fd)
+        if path == config_path:
+            replacement_dir.mkdir(mode=0o700)
+            (replacement_dir / "coverage.ini").write_bytes(sentinel)
+            (replacement_dir / "coverage.ini").chmod(stat.S_IREAD)
+            path.parent.chmod(stat.S_IRWXU)
+            path.chmod(stat.S_IREAD | stat.S_IWRITE)
+            path.unlink()
+            dir_path.rmdir()
+            replacement_dir.rename(dir_path)
+        return data
+
+    monkeypatch.setattr(module, "_read_staged_coverage_bytes", racing_dir_replace)
+    try:
+        with pytest.raises(ValueError, match="directory ownership changed"):
+            module.stage_coverage_config(basetemp, tmp_path, expected_bytes)
+        assert config_path.is_file()
+        assert config_path.read_bytes() == sentinel
+        assert (config_path.stat().st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)) == 0
+    finally:
+        if dir_path.exists():
+            dir_path.chmod(stat.S_IRWXU)
+        if config_path.exists():
+            config_path.chmod(stat.S_IREAD | stat.S_IWRITE)
+            config_path.unlink()
+        if dir_path.exists():
+            dir_path.rmdir()
+
+    # Case 3: failure BEFORE the read descriptor is acquired (os.fsync fails).
+    # 3a: clean failure removes our own freshly-created file & dir using pinned write_fd.
+    monkeypatch.setattr(module, "_read_staged_coverage_bytes", real_read)
+    real_fsync = os.fsync
+
+    def failing_fsync(_fd: int) -> None:
+        raise OSError("simulated fsync failure")
+
+    monkeypatch.setattr(os, "fsync", failing_fsync)
+    with pytest.raises(OSError, match="simulated fsync failure"):
+        module.stage_coverage_config(basetemp, tmp_path, expected_bytes)
+    assert not config_path.exists()
+    assert not dir_path.exists()
+
+    # 3b: on POSIX, if the file is unlinked and recreated before fsync fails, pinned write_fd
+    # detects st_nlink == 0 and preserves the replacement file untouched.
+    if module._SUPPORTS_DIR_FD:
+
+        def racing_fsync(_fd: int) -> None:
+            config_path.unlink()
+            config_path.write_bytes(sentinel)
+            config_path.chmod(stat.S_IREAD)
+            raise OSError("simulated fsync failure after replace")
+
+        monkeypatch.setattr(os, "fsync", racing_fsync)
+        try:
+            with pytest.raises(OSError, match="simulated fsync failure after replace"):
+                module.stage_coverage_config(basetemp, tmp_path, expected_bytes)
+            assert config_path.is_file()
+            assert config_path.read_bytes() == sentinel
+            assert (config_path.stat().st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)) == 0
+        finally:
+            monkeypatch.setattr(os, "fsync", real_fsync)
+            if dir_path.exists():
+                dir_path.chmod(stat.S_IRWXU)
+            if config_path.exists():
+                config_path.chmod(stat.S_IREAD | stat.S_IWRITE)
+                config_path.unlink()
+            if dir_path.exists():
+                dir_path.rmdir()
+
+    # Case 4: os.close(write_fd) releases the descriptor and then reports an error;
+    # exception cleanup must never close that released descriptor number a second time.
+    monkeypatch.setattr(os, "fsync", real_fsync)
+    real_close = os.close
+    closed_fds: list[int] = []
+    failed_fd: int | None = None
+
+    def failing_first_close(fd: int) -> None:
+        nonlocal failed_fd
+        closed_fds.append(fd)
+        real_close(fd)
+        if failed_fd is None:
+            failed_fd = fd
+            raise OSError("simulated close error after release")
+
+    monkeypatch.setattr(os, "close", failing_first_close)
+    try:
+        with pytest.raises(OSError, match="simulated close error after release"):
+            module.stage_coverage_config(basetemp, tmp_path, expected_bytes)
+        assert failed_fd is not None
+        assert closed_fds.count(failed_fd) == 1
+        assert not config_path.exists()
+        assert not dir_path.exists()
+    finally:
+        monkeypatch.setattr(os, "close", real_close)
+
+
+def test_remove_coverage_config_preserves_replaced_file_and_directory_on_ownership_change(
+    tmp_path: Path,
+) -> None:
+    """Normal removal fails closed without modifying or deleting files, directories, or extra hard links."""
+    module = load_module(POLICY_SCRIPT, "test_policy_remove_cov_ownership")
+    expected_bytes = module.derived_coverage_config_bytes(("./pkg/mod.py",))
+    basetemp = module.pytest_basetemp_path(tmp_path / "junit.xml", "full")
+    sentinel = b"foreign-file-different-inode\n"
+
+    # Case 1: immediate unlink + recreate at the exact same pathname (tests inode-reuse defense).
+    staged = module.stage_coverage_config(basetemp, tmp_path, expected_bytes)
+    config_path = staged.path
+    try:
+        if module._SUPPORTS_DIR_FD:
+            assert staged.parent_fd is not None
+            assert staged.dir_fd is not None
+            assert staged.file_fd is not None
+        config_path.parent.chmod(stat.S_IRWXU)
+        config_path.chmod(stat.S_IREAD | stat.S_IWRITE)
+        config_path.unlink()
+        config_path.write_bytes(sentinel)
+        config_path.chmod(stat.S_IREAD)
+        if module._SUPPORTS_DIR_FD:
+            assert staged.file_fd is not None
+            assert config_path.lstat().st_ino != staged.file_ino
+            assert os.fstat(staged.file_fd).st_nlink == 0
+        with pytest.raises(ValueError, match="ownership changed"):
+            module.remove_coverage_config(staged, tmp_path, expected_bytes, required=True)
+        assert staged.parent_fd is None
+        assert staged.dir_fd is None
+        assert staged.file_fd is None
+        assert config_path.is_file()
+        assert config_path.read_bytes() == sentinel
+        assert (config_path.stat().st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)) == 0
+    finally:
+        staged.close()
+        if config_path.parent.exists():
+            config_path.parent.chmod(stat.S_IRWXU)
+        if config_path.exists():
+            config_path.chmod(stat.S_IREAD | stat.S_IWRITE)
+            config_path.unlink()
+        if config_path.parent.exists():
+            config_path.parent.rmdir()
+
+    # Case 2: entire staging directory unlinked and recreated directly at the same pathname.
+    staged_dir = module.stage_coverage_config(basetemp, tmp_path, expected_bytes)
+    dir_path = staged_dir.path.parent
+    replacement_file = dir_path / "coverage.ini"
+    try:
+        dir_path.chmod(stat.S_IRWXU)
+        staged_dir.path.chmod(stat.S_IREAD | stat.S_IWRITE)
+        staged_dir.path.unlink()
+        dir_path.rmdir()
+        dir_path.mkdir(mode=0o700)
+        replacement_file.write_bytes(sentinel)
+        replacement_file.chmod(stat.S_IREAD)
+        if module._SUPPORTS_DIR_FD:
+            assert dir_path.lstat().st_ino != staged_dir.dir_ino
+        with pytest.raises(ValueError, match="directory ownership changed"):
+            module.remove_coverage_config(staged_dir, tmp_path, expected_bytes, required=True)
+        assert staged_dir.parent_fd is None
+        assert staged_dir.dir_fd is None
+        assert staged_dir.file_fd is None
+        assert replacement_file.is_file()
+        assert replacement_file.read_bytes() == sentinel
+        assert (replacement_file.stat().st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)) == 0
+    finally:
+        staged_dir.close()
+        if dir_path.exists():
+            dir_path.chmod(stat.S_IRWXU)
+        if replacement_file.exists():
+            replacement_file.chmod(stat.S_IREAD | stat.S_IWRITE)
+            replacement_file.unlink()
+        if dir_path.exists():
+            dir_path.rmdir()
+
+    # Case 3: extra hard link created during execution must fail closed without mutating permissions.
+    staged_link = module.stage_coverage_config(basetemp, tmp_path, expected_bytes)
+    link_path = staged_link.path
+    extra_hardlink = tmp_path / "extra_hardlink.ini"
+    try:
+        os.link(link_path, extra_hardlink)
+        with pytest.raises(ValueError, match="ownership changed"):
+            module.remove_coverage_config(staged_link, tmp_path, expected_bytes, required=True)
+        assert link_path.is_file()
+        assert extra_hardlink.is_file()
+        assert (extra_hardlink.stat().st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)) == 0
+    finally:
+        staged_link.close()
+        if link_path.parent.exists():
+            link_path.parent.chmod(stat.S_IRWXU)
+        for target in (extra_hardlink, link_path):
+            if target.exists():
+                target.chmod(stat.S_IREAD | stat.S_IWRITE)
+                target.unlink()
+        if link_path.parent.exists():
+            link_path.parent.rmdir()

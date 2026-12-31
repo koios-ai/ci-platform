@@ -541,6 +541,7 @@ def python_runtime_plan(
     platform: pathlib.Path,
     evidence: pathlib.Path,
     protected_base_manifest: pathlib.Path,
+    protected_coverage_config: pathlib.Path | None = None,
     profile: str,
     base_sha: str,
     head_sha: str,
@@ -559,6 +560,23 @@ def python_runtime_plan(
         raise ValueError("protected Python base manifest is unavailable") from error
     if protected_base_manifest.is_symlink() or not stat.S_ISREG(protected_metadata.st_mode):
         raise ValueError("protected Python base manifest is not a regular file")
+    if protected_coverage_config is not None:
+        try:
+            cov_metadata = protected_coverage_config.lstat()
+        except OSError as error:
+            raise ValueError("protected Python coverage config is unavailable") from error
+        if (
+            protected_coverage_config.is_symlink()
+            or _test_policy_module()._is_reparse_point(cov_metadata)
+            or not stat.S_ISREG(cov_metadata.st_mode)
+            or cov_metadata.st_size <= 0
+            or cov_metadata.st_size > 64 * 1024
+        ):
+            raise ValueError("protected Python coverage config is not a bounded regular file")
+        resolved_target = target.resolve()
+        resolved_cov = protected_coverage_config.resolve(strict=True)
+        if resolved_cov == resolved_target or resolved_target in resolved_cov.parents:
+            raise ValueError("protected Python coverage config must be outside the candidate checkout")
     build = [
         "docker",
         "build",
@@ -691,9 +709,21 @@ def python_runtime_plan(
             "/workspace/protected-python-base.json",
             "--protected-pytest-config",
             "/opt/ci-platform/contract/pytest-v1.ini",
+            *(
+                ["--protected-coverage-config", "/workspace/protected-coverage.ini"]
+                if protected_coverage_config is not None
+                else []
+            ),
         ],
         dependencies_destination="/workspace/target-site",
-        extra_mounts=((protected_base_manifest, "/workspace/protected-python-base.json", True),),
+        extra_mounts=(
+            (protected_base_manifest, "/workspace/protected-python-base.json", True),
+            *(
+                ((protected_coverage_config, "/workspace/protected-coverage.ini", True),)
+                if protected_coverage_config is not None
+                else ()
+            ),
+        ),
         environment={},
     )
     return [build, audit, dependency, typing, test]
@@ -790,6 +820,31 @@ def _stage_python_protected_base_manifest(
     root.chmod(0o555)
     manifest.chmod(0o444)
     return manifest
+
+
+def _stage_python_protected_coverage_config(
+    target: pathlib.Path,
+    destination: pathlib.Path,
+    base_sha: str,
+) -> pathlib.Path | None:
+    """Materialize a read-only derived coverage config when protected sources include single files."""
+    if not FULL_SHA.fullmatch(base_sha):
+        raise ValueError("protected-base SHA is malformed")
+    policy_module = _test_policy_module()
+    policy, _policy_digest = policy_module.load_policy_from_base(target, base_sha)
+    layout = policy_module.resolve_coverage_layout(policy, target)
+    if not layout.has_single_file_sources:
+        return None
+    raw = policy_module.derived_coverage_config_bytes(layout.report_includes)
+    root = _prepare_writable(destination)
+    config = root / "protected-coverage.ini"
+    with config.open("xb") as handle:
+        handle.write(raw)
+        handle.flush()
+        os.fsync(handle.fileno())
+    config.chmod(0o444)
+    root.chmod(0o555)
+    return config
 
 
 def _is_node_registry_spec(value: str) -> bool:
@@ -2485,6 +2540,11 @@ def execute(
             evidence.parent / "protected-python-base",
             base_sha,
         )
+        protected_coverage_config = _stage_python_protected_coverage_config(
+            target,
+            evidence.parent / "protected-python-coverage",
+            base_sha,
+        )
         scratch = evidence.parent / "extracted-runtime"
         with _bounded_workspace(profile) as storage:
             plan = python_runtime_plan(
@@ -2493,6 +2553,7 @@ def execute(
                 platform=platform,
                 evidence=evidence,
                 protected_base_manifest=protected_base_manifest,
+                protected_coverage_config=protected_coverage_config,
                 profile=profile,
                 base_sha=base_sha,
                 head_sha=head_sha,

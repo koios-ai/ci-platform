@@ -828,6 +828,79 @@ class _NoDoctype(ET.TreeBuilder):
         raise ValueError("coverage XML declares a document type")
 
 
+def _xml_source_prefixes(head: str, sources: list[str], test_roots: list[str]) -> list[str]:
+    """Derive exact allowed XML <source> roots from immutable tracked entries at head."""
+    single_file_parents: dict[str, str] = {}
+    for path, _mode, _oid, _size, matching in _source_entries(head, sources):
+        if not path.endswith(".py"):
+            continue
+        for src in matching:
+            if path == src or path == src + ".py":
+                single_file_parents[src] = pathlib.PurePosixPath(path).parent.as_posix()
+    allowed: list[str] = []
+    for src in sources:
+        prefix = single_file_parents.get(src, src)
+        if prefix != "." and prefix not in allowed:
+            allowed.append(prefix)
+    for test_root in test_roots:
+        if test_root not in allowed:
+            allowed.append(test_root)
+    return allowed
+
+
+def _assign_xml_classes(
+    ambiguous: list[tuple[ET.Element, list[str]]],
+) -> list[tuple[ET.Element, str]]:
+    """Find a deterministic 1-to-1 bijection between ambiguous XML classes and agreeing rows."""
+    row_to_item: dict[str, int] = {}
+    item_to_row: dict[int, str] = {}
+    for index in range(len(ambiguous)):
+        parent_item: dict[str, int] = {}
+        queue = [index]
+        head = 0
+        found_row: str | None = None
+        while head < len(queue) and found_row is None:
+            current = queue[head]
+            head += 1
+            for path in ambiguous[current][1]:
+                if path in parent_item:
+                    continue
+                parent_item[path] = current
+                owner = row_to_item.get(path)
+                if owner is None:
+                    found_row = path
+                    break
+                queue.append(owner)
+        if found_row is None:
+            raise ValueError("ambiguous coverage XML filename")
+        path = found_row
+        while True:
+            owner = parent_item[path]
+            previous_row = item_to_row.get(owner)
+            row_to_item[path] = owner
+            item_to_row[owner] = path
+            if previous_row is None:
+                break
+            path = previous_row
+    return [(ambiguous[index][0], item_to_row[index]) for index in range(len(ambiguous))]
+
+
+def _validate_xml_class_lines(item: ET.Element, row: Mapping[str, Any]) -> int:
+    """Validate one matched XML class's branch arcs and line hits, returning line count."""
+    _xml_branches(item, row)
+    expected = {
+        str(number): hits for hits, field in (("1", "executed_lines"), ("0", "missing_lines")) for number in row[field]
+    }
+    count = 0
+    for line in item.findall("lines/line"):
+        count += 1
+        if expected.pop(line.get("number", ""), None) != line.get("hits", ""):
+            raise ValueError("coverage XML line data disagrees")
+    if expected:
+        raise ValueError("incomplete coverage XML lines")
+    return count
+
+
 def _check_xml(report: Mapping[str, Any], raw: bytes, sources: list[str]) -> None:
     """Compare the companion upload's inventory, line hits and totals to the JSON."""
     if len(raw) > 10_000_000 or b"\0" in raw or b"<!DOCTYPE" in raw.upper():
@@ -862,31 +935,33 @@ def _check_xml(report: Mapping[str, Any], raw: bytes, sources: list[str]) -> Non
     seen: set[str] = set()
     count = 0
     classes = root.findall("packages/package/classes/class")
+    # Pass 1: lock unambiguous path matches first so parent/child <source> combinations
+    # cannot let a multi-candidate entry steal a uniquely named entry's row.
+    pending: list[tuple[ET.Element, set[str]]] = []
     for item in classes:
         filename = item.get("filename", "")
-        matches = {f"{prefix}/{filename}" if prefix else filename for prefix in prefixes} & rows.keys()
-        matches -= seen
-        if len(matches) > 1:
-            # Tests often mirror the product's file names. The data tells them apart, and
-            # rows with equal data are interchangeable, because every row must be used once.
-            matches = set(sorted(path for path in matches if _xml_agrees(item, rows[path]))[:1])
-        if len(matches) != 1:
+        raw_matches = {f"{prefix}/{filename}" if prefix else filename for prefix in prefixes} & rows.keys()
+        if not raw_matches:
             raise ValueError("ambiguous coverage XML filename")
-        path = matches.pop()
-        seen.add(path)
-        row = rows[path]
-        _xml_branches(item, row)
-        expected = {
-            str(number): hits
-            for hits, field in (("1", "executed_lines"), ("0", "missing_lines"))
-            for number in row[field]
-        }
-        for line in item.findall("lines/line"):
-            count += 1
-            if expected.pop(line.get("number", ""), None) != line.get("hits", ""):
-                raise ValueError("coverage XML line data disagrees")
-        if expected:
-            raise ValueError("incomplete coverage XML lines")
+        if len(raw_matches) == 1:
+            path = next(iter(raw_matches))
+            if path in seen:
+                raise ValueError("ambiguous coverage XML filename")
+            seen.add(path)
+            count += _validate_xml_class_lines(item, rows[path])
+        else:
+            pending.append((item, raw_matches))
+    # Pass 2: assign remaining multi-candidate classes via exact agreeing bipartite matching.
+    if pending:
+        ambiguous: list[tuple[ET.Element, list[str]]] = []
+        for item, raw_matches in pending:
+            agreeing = sorted(path for path in raw_matches - seen if _xml_agrees(item, rows[path]))
+            if not agreeing:
+                raise ValueError("ambiguous coverage XML filename")
+            ambiguous.append((item, agreeing))
+        for item, path in _assign_xml_classes(ambiguous):
+            seen.add(path)
+            count += _validate_xml_class_lines(item, rows[path])
     if seen != rows.keys() or count != len(root.findall(".//line")) or len(classes) != len(root.findall(".//class")):
         raise ValueError("coverage XML file inventory differs")
 
@@ -958,7 +1033,7 @@ def main() -> None:
             xml_path = arguments.coverage_json.with_name("coverage.xml")
             if xml_path.is_symlink() or not xml_path.is_file() or xml_path.stat().st_size > 10_000_000:
                 raise ValueError("missing or oversized coverage XML")
-            _check_xml(report, xml_path.read_bytes(), [*sources, *test_roots])
+            _check_xml(report, xml_path.read_bytes(), _xml_source_prefixes(arguments.head_sha, sources, test_roots))
     arguments.output.parent.mkdir(parents=True, exist_ok=True)
     arguments.output.write_text(
         json.dumps(summary, indent=2, sort_keys=True) + "\n",
