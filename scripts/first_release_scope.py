@@ -60,6 +60,7 @@ AUTHORIZED_COMMITMENT = "b83bd10ebe647480d9c6cfc972f29e4f695d7cdcc684df31541ce07
 ADMITTED_COMMITMENTS: tuple[str, ...] = (
     "2de186946b5f19f365a192ba1d37286cf8d6eadf930515784bf8d193be8b7ae5",
     "476280f7f68f9de2efcb57966e8ced91741f9d270b422c4628f9838f75f7fa6d",
+    "b32ab5558d3a8c84ed567b4084f5e116c8881e74a92e4d0aed52a7dd95a25721",
 )
 # Repositories for which the maintainer accepted in-process test completion.
 LIMIT_COMMITMENTS: tuple[str, ...] = (AUTHORIZED_COMMITMENT,)
