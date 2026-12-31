@@ -20,7 +20,11 @@ import yaml
 
 NODE_VERSION = "22.14.0"
 PESTER_VERSION = "5.7.1"
-MANAGER_VERSIONS = {"npm": "10.9.2", "pnpm": "10.4.1", "yarn": "4.7.0"}
+MANAGER_VERSIONS: dict[str, tuple[str, ...]] = {
+    "npm": ("10.9.2",),
+    "pnpm": ("10.4.1", "11.25.0"),
+    "yarn": ("4.7.0",),
+}
 NODE_LOCKS = {
     "package-lock.json": "npm",
     "pnpm-lock.yaml": "pnpm",
@@ -130,10 +134,11 @@ def _node_configuration(root: Path) -> tuple[str, str]:
         raise ValueError("Node profile requires exactly one supported lockfile")
     manager = NODE_LOCKS[locks[0]]
     declared = package.get("packageManager")
-    expected = f"{manager}@{MANAGER_VERSIONS[manager]}"
-    if declared != expected:
+    allowed = tuple(f"{manager}@{version}" for version in MANAGER_VERSIONS[manager])
+    if not isinstance(declared, str) or declared not in allowed:
+        expected = " or ".join(allowed)
         raise ValueError(f"Node profile requires exact packageManager {expected}")
-    return manager, expected
+    return manager, declared
 
 
 def _node_plan(root: Path, lane: str, *, platform_root: Path | None, base_sha: str | None) -> list[list[str]]:
@@ -586,7 +591,8 @@ def execute(
             for command in commands:
                 run(command, cwd=root, capture_output=False)
             return
-        manager, _ = _node_configuration(root)
+        manager, expected_declaration = _node_configuration(root)
+        expected_version = expected_declaration.split("@", 1)[1]
         node_version = _version(run(["node", "--version"], cwd=root, capture_output=True))
         if node_version != NODE_VERSION:
             raise ValueError(f"installed node version {node_version!r} does not match {NODE_VERSION}")
@@ -599,10 +605,8 @@ def execute(
             run(command, cwd=root, capture_output=False)
         remaining = remaining[setup_count:]
         manager_version = _version(run([manager, "--version"], cwd=root, capture_output=True))
-        if manager_version != MANAGER_VERSIONS[manager]:
-            raise ValueError(
-                f"installed {manager} version {manager_version!r} does not match {MANAGER_VERSIONS[manager]}"
-            )
+        if manager_version != expected_version:
+            raise ValueError(f"installed {manager} version {manager_version!r} does not match {expected_version}")
         for command in remaining:
             run(command, cwd=root, capture_output=False)
         return

@@ -178,6 +178,40 @@ def test_node_profile_requires_exactly_one_supported_lockfile_and_uses_its_manag
     assert all("corepack" not in command and "pnpm" not in command for command in security)
 
 
+@pytest.mark.parametrize("selector", ["pnpm@10.4.1", "pnpm@11.25.0"])
+def test_node_profile_accepts_pinned_pnpm_versions(tmp_path: Path, selector: str) -> None:
+    """Catches profile_runner drifting behind ECDSA-signed pnpm selectors."""
+    module = load_runner()
+    platform = tmp_path / "platform"
+    write_security_platform(platform)
+    (tmp_path / "package.json").write_text(json.dumps({"packageManager": selector}), encoding="utf-8")
+    (tmp_path / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+
+    assert module._node_configuration(tmp_path) == ("pnpm", selector)
+    deterministic = module.plan("node", tmp_path, platform_root=platform, base_sha="a" * 40)
+    assert len(deterministic) == 1
+    assert "validate_node_test_policy.py" in deterministic[0][2]
+    security = module.plan("node", tmp_path, lane="security", platform_root=platform)
+    assert len(security) == 1
+    assert "secret_scan.py" in security[0][1]
+
+
+@pytest.mark.parametrize(
+    "selector",
+    ["pnpm@9.12.0", "pnpm@10.4.0", "pnpm@11.24.0", "pnpm@11.25.0+sha256.deadbeef", "pnpm@latest", "npm@10.9.2"],
+)
+def test_node_profile_rejects_unpinned_pnpm_versions(tmp_path: Path, selector: str) -> None:
+    """Catches unpinned, hash-suffixed, or mismatched packageManager values on pnpm repos."""
+    module = load_runner()
+    platform = tmp_path / "platform"
+    write_security_platform(platform)
+    (tmp_path / "package.json").write_text(json.dumps({"packageManager": selector}), encoding="utf-8")
+    (tmp_path / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match=r"exact packageManager pnpm@10\.4\.1 or pnpm@11\.25\.0"):
+        module.plan("node", tmp_path, platform_root=platform, base_sha="a" * 40)
+
+
 def test_powershell_profile_uses_pwsh_and_pester_not_pytest(tmp_path: Path) -> None:
     """Catches a PowerShell repository being routed through Python policy tooling."""
     module = load_runner()
