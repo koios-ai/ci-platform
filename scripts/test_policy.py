@@ -409,6 +409,15 @@ class _VerifiedRegularFileReadError(ValueError):
     """Regular non-symlink file whose identity passed, but content read failed or exceeded bounds."""
 
 
+class _VerifiedRegularFileCloseError(ValueError):
+    """Regular non-symlink file whose identity and read succeeded, but descriptor close failed."""
+
+    def __init__(self, message: str, *, raw: bytes, stat_size: int) -> None:
+        super().__init__(message)
+        self.raw = raw
+        self.stat_size = stat_size
+
+
 _POSIX_DIR_CLEANUP_SUPPORTED = (
     os.name == "posix"
     and hasattr(os, "O_DIRECTORY")
@@ -517,12 +526,14 @@ def remove_pytest_config_path(
             ):
                 raise ValueError("staged pytest config is not a regular file")
             staged_raw: bytes | None = None
+            read_error: ValueError | None = None
             if opened_stat.st_size > PYTEST_CONFIG_LIMIT:
                 changed_bytes = True
             else:
                 try:
                     _, raw = _read_bounded_fd(file_fd, PYTEST_CONFIG_LIMIT, label="staged pytest config")
-                except ValueError:
+                except ValueError as error:
+                    read_error = error
                     changed_bytes = True
                 else:
                     if len(raw) > PYTEST_CONFIG_LIMIT or len(raw) != opened_stat.st_size:
@@ -602,6 +613,8 @@ def remove_pytest_config_path(
                 ) from close_error
             raise ValueError("staged pytest config cleanup failed") from close_error
         if changed_bytes or changed_mode:
+            if read_error is not None:
+                raise ValueError("staged pytest config bytes or mode changed during execution") from read_error
             raise ValueError("staged pytest config bytes or mode changed during execution")
         return
 
@@ -632,6 +645,8 @@ def remove_pytest_config_path(
     config_identity = _file_identity(config_metadata, label="staged pytest config")
     changed_mode = bool(config_metadata.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
     staged_raw = None
+    read_error = None
+    read_close_error: _VerifiedRegularFileCloseError | None = None
     try:
         staged_raw = _read_bounded_regular_file(
             config_path,
@@ -642,7 +657,15 @@ def remove_pytest_config_path(
             require_single_link=True,
         )
         changed_bytes = staged_raw != expected_bytes
-    except _VerifiedRegularFileReadError:
+    except _VerifiedRegularFileCloseError as error:
+        read_close_error = error
+        if len(error.raw) > PYTEST_CONFIG_LIMIT or len(error.raw) != error.stat_size:
+            changed_bytes = True
+        else:
+            staged_raw = error.raw
+            changed_bytes = staged_raw != expected_bytes
+    except _VerifiedRegularFileReadError as error:
+        read_error = error
         changed_bytes = True
     try:
         after_is_link = config_path.is_symlink()
@@ -675,12 +698,26 @@ def remove_pytest_config_path(
         if not removed_dir:
             raise ValueError("pytest config directory identity changed during cleanup")
     except OSError as error:
+        cleanup_exc = (
+            ValueError("staged pytest config bytes or mode changed during execution and cleanup failed")
+            if (changed_bytes or changed_mode)
+            else ValueError("staged pytest config cleanup failed")
+        )
+        if read_close_error is not None and read_close_error.__cause__ is not None:
+            cleanup_exc.add_note(f"descriptor close failed: {read_close_error.__cause__}")
+        if read_error is not None:
+            cleanup_exc.add_note(f"staged pytest config read failed: {read_error}")
+        raise cleanup_exc from error
+    if read_close_error is not None:
+        close_cause = read_close_error.__cause__ or read_close_error
         if changed_bytes or changed_mode:
-            raise ValueError("staged pytest config bytes or mode changed during execution and cleanup failed") from (
-                error
-            )
-        raise ValueError("staged pytest config cleanup failed") from error
+            raise ValueError(
+                "staged pytest config bytes or mode changed during execution and cleanup failed"
+            ) from close_cause
+        raise ValueError("staged pytest config cleanup failed") from close_cause
     if changed_bytes or changed_mode:
+        if read_error is not None:
+            raise ValueError("staged pytest config bytes or mode changed during execution") from read_error
         raise ValueError("staged pytest config bytes or mode changed during execution")
 
 
@@ -719,6 +756,8 @@ def _read_bounded_regular_file(
     close_error: OSError | None = None
     active_error: BaseException | None = None
     identity_verified = False
+    fstat_metadata: os.stat_result | None = None
+    raw = b""
     try:
         fstat_metadata = os.fstat(descriptor)
         if (
@@ -761,10 +800,14 @@ def _read_bounded_regular_file(
             if active_error is not None:
                 active_error.add_note(f"descriptor close failed: {error}")
     if close_error is not None:
-        if identity_verified:
-            raise _VerifiedRegularFileReadError(f"{label} is unavailable") from close_error
+        if identity_verified and fstat_metadata is not None:
+            raise _VerifiedRegularFileCloseError(
+                f"{label} is unavailable",
+                raw=raw,
+                stat_size=fstat_metadata.st_size,
+            ) from close_error
         raise ValueError(f"{label} is unavailable") from close_error
-    if len(raw) > limit or len(raw) != fstat_metadata.st_size:
+    if fstat_metadata is None or len(raw) > limit or len(raw) != fstat_metadata.st_size:
         raise _VerifiedRegularFileReadError(f"{label} is empty, truncated, or oversized")
     if not allow_empty and not raw:
         raise ValueError(f"{label} is empty, truncated, or oversized")

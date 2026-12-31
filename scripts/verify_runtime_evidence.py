@@ -14,6 +14,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import xml.etree.ElementTree as ET
 from collections import Counter
 from collections.abc import Mapping
@@ -151,6 +153,97 @@ def _git(root: pathlib.Path, *args: str) -> bytes:
         stderr=subprocess.PIPE,
         timeout=60,
     )
+
+
+def _git_bounded_stdout(
+    root: pathlib.Path,
+    *args: str,
+    max_bytes: int,
+    oversized_message: str,
+    timeout: float = 60.0,
+) -> bytes:
+    command = ["git", "--no-replace-objects", *args]
+    proc = subprocess.Popen(
+        command,
+        cwd=root,
+        env=_git_env(),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    stdout = proc.stdout
+    if stdout is None:
+        with contextlib.suppress(OSError):
+            proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=5)
+        raise OSError("git stdout pipe is unavailable")
+    deadline = time.monotonic() + timeout
+    lock = threading.Lock()
+    finished = False
+    timed_out = False
+
+    def _on_timeout() -> None:
+        nonlocal timed_out
+        with lock:
+            if finished:
+                return
+            timed_out = True
+            with contextlib.suppress(OSError):
+                proc.kill()
+
+    timer = threading.Timer(timeout, _on_timeout)
+    timer.daemon = True
+    timer.start()
+    chunks: list[bytes] = []
+    total = 0
+    oversized = False
+    reaped = False
+    try:
+        try:
+            while True:
+                chunk = stdout.read(min(65_536, max_bytes + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+                if total > max_bytes:
+                    oversized = True
+                    break
+        finally:
+            with lock:
+                finished = True
+            timer.cancel()
+            if timer.is_alive():
+                timer.join(timeout=5)
+            with contextlib.suppress(OSError):
+                stdout.close()
+        if timed_out:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.wait(timeout=5)
+            reaped = True
+            raise subprocess.TimeoutExpired(command, timeout)
+        if oversized:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.wait(timeout=5)
+            reaped = True
+            raise ValueError(oversized_message)
+        remaining = max(0.0, deadline - time.monotonic())
+        returncode = proc.wait(timeout=remaining)
+        reaped = True
+        if returncode != 0:
+            raise subprocess.CalledProcessError(returncode, command)
+        return b"".join(chunks)
+    finally:
+        if not reaped:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.wait(timeout=5)
 
 
 def _parse_json_bytes(raw: bytes, name: str) -> Mapping[str, Any]:
@@ -980,7 +1073,7 @@ def _pester_paths(root: pathlib.Path, revision: str) -> set[str]:
     try:
         if _git(root, "cat-file", "-t", revision) != b"commit\n":
             raise ValueError("invalid Pester revision")
-        tree = _git(
+        tree = _git_bounded_stdout(
             root,
             "--literal-pathspecs",
             "ls-tree",
@@ -990,6 +1083,8 @@ def _pester_paths(root: pathlib.Path, revision: str) -> set[str]:
             revision,
             "--",
             "tests",
+            max_bytes=MAX_PESTER_TREE_BYTES,
+            oversized_message="Pester Git test inventory is oversized",
         )
     except (subprocess.SubprocessError, OSError) as error:
         raise ValueError("Pester Git test inventory is unavailable") from error

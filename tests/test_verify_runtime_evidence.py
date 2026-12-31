@@ -263,17 +263,71 @@ def test_pester_paths_and_platform_checkout_strip_git_env_and_require_commits(
         with pytest.raises(ValueError, match="oversized"):
             module._pester_paths(tmp_path, head)
 
+    # Streaming oversized output must stop collecting at max_bytes + 1 and terminate the subprocess.
+    stream_state = {"bytes_read": 0, "closed": False, "killed": False, "waited": False}
+
+    class _FakeOversizedStdout:
+        def read(self, size: int = -1) -> bytes:
+            chunk = b"x" * (size if size > 0 else 65_536)
+            stream_state["bytes_read"] += len(chunk)
+            if stream_state["bytes_read"] > 200_000:
+                raise AssertionError("unbounded buffering exceeded streaming cap")
+            return chunk
+
+        def close(self) -> None:
+            stream_state["closed"] = True
+
+    class _FakeOversizedPopen:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            self.stdout = _FakeOversizedStdout()
+            self.returncode: int | None = None
+
+        def kill(self) -> None:
+            stream_state["killed"] = True
+            self.returncode = -9
+
+        def wait(self, timeout: float | None = None) -> int:
+            stream_state["waited"] = True
+            self.returncode = -9 if self.returncode is None else self.returncode
+            return self.returncode
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+    real_popen = module.subprocess.Popen
+
+    def fake_oversized_popen(command: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(command, list) and "ls-tree" in command:
+            return _FakeOversizedPopen(command, *args, **kwargs)
+        return real_popen(command, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "MAX_PESTER_TREE_BYTES", 100_000)
+        patch.setattr(module.subprocess, "Popen", fake_oversized_popen)
+        with pytest.raises(ValueError, match="oversized"):
+            module._pester_paths(tmp_path, head)
+    assert stream_state["bytes_read"] == 100_001
+    assert stream_state["closed"]
+    assert stream_state["killed"]
+    assert stream_state["waited"]
+
     with monkeypatch.context() as patch:
         patch.setattr(
             module,
-            "_git",
-            lambda _root, *args: (
-                b"commit\n"
-                if args[:2] == ("cat-file", "-t")
-                else b"100644 blob " + b"a" * 40 + b"\ttests/Sample.Tests.ps1"
-            ),
+            "_git_bounded_stdout",
+            lambda _root, *_args, **_kw: b"100644 blob " + b"a" * 40 + b"\ttests/Sample.Tests.ps1",
         )
         with pytest.raises(ValueError, match="truncated"):
+            module._pester_paths(tmp_path, head)
+
+    def missing_ls_tree_popen(command: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(command, list) and "ls-tree" in command:
+            raise FileNotFoundError("git missing")
+        return real_popen(command, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.subprocess, "Popen", missing_ls_tree_popen)
+        with pytest.raises(ValueError, match="unavailable"):
             module._pester_paths(tmp_path, head)
 
     with monkeypatch.context() as patch:

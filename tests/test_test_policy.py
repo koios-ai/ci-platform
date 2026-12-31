@@ -2542,6 +2542,57 @@ def test_remove_pytest_config_path_refuses_chmod_and_unlink_on_identity_failure(
     assert appended
     assert not post_read_config.parent.exists()
 
+    # Descriptor-close OSError on the fallback path preserves the close cause without falsely reporting content tamper.
+    close_err_config = module.stage_pytest_config(basetemp, tmp_path)
+    close_err_ino = close_err_config.lstat().st_ino
+    real_os_close = module.os.close
+
+    def fail_staged_close(fd: int) -> None:
+        try:
+            is_target = os.fstat(fd).st_ino == close_err_ino
+        except OSError:
+            is_target = False
+        real_os_close(fd)
+        if is_target:
+            raise OSError("close boom")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "_supports_posix_dir_cleanup", lambda: False)
+        patch.setattr(module.os, "close", fail_staged_close)
+        with pytest.raises(ValueError, match=r"^staged pytest config cleanup failed$") as exc_info:
+            module.remove_pytest_config_path(close_err_config.parent, tmp_path, required=True)
+    assert isinstance(exc_info.value.__cause__, OSError)
+    assert "close boom" in str(exc_info.value.__cause__)
+    assert not close_err_config.parent.exists()
+
+    # When both content and descriptor close fail on the fallback path, report both and preserve the close cause.
+    mod_close_config = module.stage_pytest_config(basetemp, tmp_path)
+    mod_close_config.chmod(module.stat.S_IREAD | module.stat.S_IWRITE)
+    mod_close_config.write_bytes(b"[pytest]\ntampered = true\n")
+    mod_close_config.chmod(module.stat.S_IREAD)
+    mod_close_ino = mod_close_config.lstat().st_ino
+
+    def fail_mod_close(fd: int) -> None:
+        try:
+            is_target = os.fstat(fd).st_ino == mod_close_ino
+        except OSError:
+            is_target = False
+        real_os_close(fd)
+        if is_target:
+            raise OSError("modified close boom")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "_supports_posix_dir_cleanup", lambda: False)
+        patch.setattr(module.os, "close", fail_mod_close)
+        with pytest.raises(
+            ValueError,
+            match="bytes or mode changed during execution and cleanup failed",
+        ) as exc_info:
+            module.remove_pytest_config_path(mod_close_config.parent, tmp_path, required=True)
+    assert isinstance(exc_info.value.__cause__, OSError)
+    assert "modified close boom" in str(exc_info.value.__cause__)
+    assert not mod_close_config.parent.exists()
+
 
 def test_protected_manifest_and_candidate_files_reject_identity_swaps(
     tmp_path: Path,
