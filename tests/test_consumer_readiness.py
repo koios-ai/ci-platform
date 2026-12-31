@@ -2775,3 +2775,105 @@ def test_profile_manifests_and_protected_base_emit_redacted_category_hints(
     assert pbc_reg["findings"] == ["test policy regressed against protected base"]
     assert synth_nonce not in json.dumps(reg_res)
     assert synth_nonce[:12] not in json.dumps(reg_res)
+
+
+def test_bandit_binds_multiline_call_kwarg_probe_coordinates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module()
+    repo = make_python_repo(tmp_path / "multiline_b106_kwarg")
+    repo.write(
+        "src/app.py",
+        (
+            "ROUTES = {\n"
+            '    "alpha_alert": "alpha",\n'
+            '    "secret_alert": "secret-route",  # nosec B105 # synthetic API route name\n'
+            "}\n\n\n"
+            "def add(left: int, right: int) -> int:\n"
+            "    return left + right\n\n\n"
+            "def build_row() -> dict[str, object]:\n"
+            "    return dict(\n"
+            '        {"positional": 1},\n'
+            '        secret="synthetic-fixture",  # nosec B106 # synthetic fixture argument\n'
+            "    )\n"
+        ),
+    )
+    repo.commit("multiline dict B105 warning alongside multiline call B106 kwarg")
+
+    # 1. Real unstubbed Bandit emits B105 sibling-node warnings AND a B106 probe finding whose
+    # line_number points to the keyword argument (line 14) while col_offset/line_range come from
+    # the enclosing ast.Call starting on line 12 -> must bind cleanly and pass full readiness.
+    bandit_res = module._check_bandit(repo.root, base_policy(), ROOT, [])
+    assert bandit_res.status == "pass", bandit_res
+    full_report = module.evaluate_readiness(repo.root, profile="python")
+    assert full_report["passed"] is True, full_report
+
+    # 2. Negative fail-closed regression: a mocked B106 probe pointing line_number to the
+    # positional-arg line (line 13, no keyword value on that line) must fail closed.
+    def _bm(loc: int = 1, skipped_tests: int = 0) -> dict[str, int]:
+        return {
+            "loc": loc,
+            "nosec": 0,
+            "skipped_tests": skipped_tests,
+            "SEVERITY.LOW": 0,
+            "SEVERITY.MEDIUM": 0,
+            "SEVERITY.HIGH": 0,
+            "SEVERITY.UNDEFINED": 0,
+            "CONFIDENCE.LOW": 0,
+            "CONFIDENCE.MEDIUM": 0,
+            "CONFIDENCE.HIGH": 0,
+            "CONFIDENCE.UNDEFINED": 0,
+        }
+
+    expected_all = {"src/app.py", "tests/conftest.py", "tests/test_app.py"}
+    main_out = json.dumps(
+        {
+            "results": [],
+            "errors": [],
+            "metrics": {
+                "_totals": _bm(loc=3, skipped_tests=2),
+                "./src/app.py": _bm(loc=1, skipped_tests=2),
+                "./tests/conftest.py": _bm(),
+                "./tests/test_app.py": _bm(),
+            },
+        }
+    )
+    bad_kw_probe = json.dumps(
+        {
+            "results": [
+                {
+                    "filename": "./src/app.py",
+                    "line_number": 3,
+                    "col_offset": 20,
+                    "end_col_offset": 34,
+                    "line_range": [1, 2, 3, 4],
+                    "test_id": "B105",
+                    "issue_severity": "LOW",
+                    "issue_confidence": "MEDIUM",
+                },
+                {
+                    "filename": "./src/app.py",
+                    "line_number": 13,
+                    "col_offset": 11,
+                    "end_col_offset": 5,
+                    "line_range": [12, 13, 14, 15],
+                    "test_id": "B106",
+                    "issue_severity": "LOW",
+                    "issue_confidence": "MEDIUM",
+                },
+            ],
+            "errors": [],
+            "metrics": {
+                "_totals": {**_bm(loc=1), "SEVERITY.LOW": 2, "CONFIDENCE.MEDIUM": 2},
+                "./src/app.py": {**_bm(loc=1), "SEVERITY.LOW": 2, "CONFIDENCE.MEDIUM": 2},
+            },
+        }
+    )
+    warn_err = "[tester]\tWARNING\tnosec encountered (B105), but no failed test on file ./src/app.py:2\n"
+    monkeypatch.setattr(
+        module,
+        "_run_tool",
+        lambda cmd, *_a, out=main_out, err=warn_err, pout=bad_kw_probe, **_kw: (
+            module._ToolRun(1, pout, "", None) if "--ignore-nosec" in cmd else module._ToolRun(0, out, err, None)
+        ),
+    )
+    ok_bad, _f_bad, err_bad = module._run_bandit_pass(repo.root, ROOT, ("-x", "./.git/", "-s", "B101"), expected_all)
+    assert ok_bad is False and err_bad is not None and "enclosing suppressed finding" in err_bad
