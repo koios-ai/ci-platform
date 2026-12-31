@@ -212,3 +212,212 @@ def test_an_unknown_base_stops_the_check(tmp_path: Path) -> None:
     commit(tmp_path)
     (tmp_path / "app.py").write_text(f"{CALL}  {GOOD}\n", encoding="utf-8")
     assert check(tmp_path, "a" * 40).returncode != 0
+
+
+def test_unknown_or_tree_base_stops_even_without_markers(tmp_path: Path) -> None:
+    (tmp_path / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    commit(tmp_path)
+    tree_sha = git(tmp_path, "rev-parse", "HEAD^{tree}")
+    assert check(tmp_path, "a" * 40).returncode != 0
+    assert check(tmp_path, tree_sha).returncode != 0
+
+
+def test_base_markers_ignores_git_env_and_non_regular_base_entries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    checker = load()
+    app = tmp_path / "app.py"
+    app.write_text(f"import subprocess\n{CALL}  {GOOD}\n", encoding="utf-8")
+    base = commit(tmp_path)
+    blob_oid = git(tmp_path, "rev-parse", f"{base}:app.py")
+    git(tmp_path, "update-index", "--cacheinfo", f"120000,{blob_oid},app.py")
+    git(tmp_path, "commit", "-qm", "symlink in base")
+    symlink_base = git(tmp_path, "rev-parse", "HEAD")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GIT_DIR", str(ROOT / ".git"))
+    assert checker._base_markers(base, "app.py")
+    assert checker._base_markers(symlink_base, "app.py") == {}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(checker, "MAX_SOURCE_BYTES", 8)
+        with pytest.raises(ValueError, match="size limit"):
+            checker._base_markers(base, "app.py")
+
+
+def test_read_regular_source_rejects_oversized_reparse_swaps_and_symlinks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    checker = load()
+    root = tmp_path.resolve()
+    app = root / "app.py"
+    app.write_bytes(b"VALUE = 1\n")
+    assert checker._read_regular_source(root, "app.py") == b"VALUE = 1\n"
+
+    with pytest.raises(ValueError, match="invalid"):
+        checker._read_regular_source(root, "../app.py")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(checker, "MAX_SOURCE_BYTES", 4)
+        with pytest.raises(ValueError, match="size limit"):
+            checker._read_regular_source(root, "app.py")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(checker, "_is_reparse_point", lambda _meta: True)
+        with pytest.raises(ValueError, match="link or reparse point"):
+            checker._read_regular_source(root, "app.py")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(checker.os.path, "samestat", lambda _a, _b: False)
+        with pytest.raises(ValueError, match="not a regular file"):
+            checker._read_regular_source(root, "app.py")
+
+    # Replacing the file between traversal containment lstat and post-resolve lstat/open fails closed.
+    real_resolve = checker.pathlib.Path.resolve
+    swapped = False
+
+    def swap_on_resolve(self: Path, strict: bool = False) -> Path:
+        nonlocal swapped
+        resolved = real_resolve(self, strict=strict)
+        if strict and self.name == "app.py" and not swapped:
+            swapped = True
+            replacement = root / "app_replacement.py"
+            replacement.write_text("VALUE = 2\n", encoding="utf-8")
+            replacement.replace(app)
+        return resolved
+
+    with monkeypatch.context() as patch:
+        patch.setattr(checker.pathlib.Path, "resolve", swap_on_resolve)
+        with pytest.raises(ValueError, match="not a regular file"):
+            checker._read_regular_source(root, "app.py")
+    assert swapped
+
+    # Simultaneous read and descriptor close failure preserves both diagnostics.
+    real_close = checker.os.close
+
+    def fail_close_after_real(fd: int) -> None:
+        real_close(fd)
+        raise OSError("close failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(checker.os, "read", lambda _fd, _n: (_ for _ in ()).throw(OSError("read failed")))
+        patch.setattr(checker.os, "close", fail_close_after_real)
+        with pytest.raises(ValueError, match="missing or unreadable") as read_close_exc:
+            checker._read_regular_source(root, "app.py")
+    assert any(
+        "descriptor close failed: close failed" in note for note in getattr(read_close_exc.value, "__notes__", ())
+    )
+
+    if sys.platform != "win32":
+        link = root / "link.py"
+        link.symlink_to(app)
+        with pytest.raises(ValueError, match="link or reparse point"):
+            checker._read_regular_source(root, "link.py")
+
+
+def test_subdirectory_invocation_uses_single_repository_root(tmp_path: Path) -> None:
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (tmp_path / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (sub / "app.py").write_text(f"import subprocess\n{CALL}  {GOOD}\n", encoding="utf-8")
+    base = commit(tmp_path)
+
+    unchanged = check(sub, base)
+    assert unchanged.returncode == 0, unchanged.stderr
+    assert unchanged.stdout == ""
+
+    (sub / "app.py").write_text(f"import subprocess\n{CALL}  {GOOD}\n{CALL}  {GOOD}\n", encoding="utf-8")
+    changed = check(sub, base)
+    assert changed.returncode == 0, changed.stderr
+    assert "::warning file=sub/app.py,line=3::" in changed.stdout
+
+    # Checkout paths containing commas must not cause Bandit's comma-separated excluded_paths to skip source files.
+    comma_repo = tmp_path / "repo,with,comma"
+    comma_repo.mkdir()
+    (comma_repo / "app.py").write_text(f"import subprocess\n{CALL}  # nosec\n", encoding="utf-8")
+    comma_base = commit(comma_repo)
+    (comma_repo / ".git" / "ignored_hook.py").write_text(f"{CALL}  # nosec\n", encoding="utf-8")
+    comma_result = check(comma_repo, comma_base)
+    assert comma_result.returncode == 1
+    assert "::error file=app.py,line=2::" in comma_result.stdout
+    assert "ignored_hook.py" not in comma_result.stdout
+
+    if sys.platform != "win32":
+        for suffix in ("\n", "\r"):
+            special_repo = tmp_path / f"repo{suffix}"
+            special_repo.mkdir()
+            (special_repo / "app.py").write_text(f"import subprocess\n{CALL}  {GOOD}\n", encoding="utf-8")
+            special_base = commit(special_repo)
+            result = check(special_repo, special_base)
+            assert result.returncode == 0, result.stderr
+            assert result.stdout == ""
+
+        # Non-UTF-8 POSIX filenames decoded via surrogateescape compare cleanly via os.fsencode().
+        raw_name = os.fsdecode(b"bad_\xff.py")
+        surrogate_repo = tmp_path / "surrogate_repo"
+        surrogate_repo.mkdir()
+        (surrogate_repo / raw_name).write_bytes(f"import subprocess\n{CALL}  {GOOD}\n".encode())
+        surrogate_base = commit(surrogate_repo)
+        surrogate_result = check(surrogate_repo, surrogate_base)
+        assert surrogate_result.returncode == 0, surrogate_result.stderr
+        assert surrogate_result.stdout == ""
+
+
+def test_scanned_files_normalizes_cwd_lookup_and_restore_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    checker = load()
+    (tmp_path / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    chdir_calls: list[object] = []
+
+    with monkeypatch.context() as patch:
+        patch.setattr(checker.os, "getcwd", lambda: (_ for _ in ()).throw(OSError("missing cwd")))
+        patch.setattr(checker.os, "chdir", lambda target: chdir_calls.append(target))
+        with pytest.raises(ValueError, match="current working directory is unavailable"):
+            checker.scanned_files(tmp_path)
+    assert chdir_calls == []
+
+    real_chdir = checker.os.chdir
+    calls = 0
+
+    def fail_restore_chdir(target: object) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("restore failed")
+        real_chdir(target)  # type: ignore[arg-type]
+
+    previous = os.getcwd()
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(checker.os, "chdir", fail_restore_chdir)
+            with pytest.raises(ValueError, match="could not be restored"):
+                checker.scanned_files(tmp_path)
+    finally:
+        os.chdir(previous)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            checker.manager,
+            "BanditManager",
+            lambda *_a, **_kw: (_ for _ in ()).throw(OSError("scan boom")),
+        )
+        with pytest.raises(ValueError, match="source file discovery failed"):
+            checker.scanned_files(tmp_path)
+
+    calls = 0
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(checker.os, "chdir", fail_restore_chdir)
+            patch.setattr(
+                checker.manager,
+                "BanditManager",
+                lambda *_a, **_kw: (_ for _ in ()).throw(OSError("scan boom")),
+            )
+            with pytest.raises(ValueError, match="source file discovery failed and current working directory"):
+                checker.scanned_files(tmp_path)
+    finally:
+        os.chdir(previous)

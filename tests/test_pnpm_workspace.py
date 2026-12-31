@@ -431,3 +431,74 @@ def test_graph_rejects_missing_extra_and_ambiguous_records(old: bytes, new: byte
     files["pnpm-lock.yaml"] = files["pnpm-lock.yaml"].replace(old, new, 1)
     with pytest.raises(ValueError):
         workspace.dependency_graph(workspace._yaml(files["pnpm-lock.yaml"]))
+
+
+def test_snapshot_empty_commit_and_json_constants_fail_closed(tmp_path: Path) -> None:
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    subprocess.check_output(["git", "init", "-q"], cwd=tmp_path, env=env)
+    subprocess.check_output(
+        [
+            "git",
+            "-c",
+            "user.name=CI",
+            "-c",
+            "user.email=ci@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "empty",
+        ],
+        cwd=tmp_path,
+        env=env,
+    )
+    empty_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_path, env=env, text=True).strip()
+    with pytest.raises(ValueError, match="missing workspace input"):
+        workspace.snapshot(tmp_path, empty_commit)
+
+    files = sources()
+    files["tools/package.json"] = b'{"name":"tools","extra":NaN}'
+    with pytest.raises(ValueError, match="unsupported JSON constant"):
+        workspace.compare(files)
+
+    files_deep = sources()
+    files_deep["tools/package.json"] = b"[" * 10_000 + b"]" * 10_000
+    with pytest.raises(ValueError, match="JSON nesting limit exceeded"):
+        workspace.compare(files_deep)
+
+
+def test_verify_member_patch_rejects_duplicate_json_keys_and_constants(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    files = registry_graph()
+    files["tools/package.json"] = b'{"name":"tools","dependencies":{"peer":"1.0.0","peer":"1.0.0"}}'
+    after = dict(files)
+    after["tools/package.json"] = b'{"name":"tools","dependencies":{"peer":"1.0.1"}}'
+    monkeypatch.setattr(workspace, "snapshot", lambda _repo, rev, **_kw: files if rev == "a" * 40 else after)
+    monkeypatch.setattr(workspace, "compare", lambda _files: {})
+    monkeypatch.setattr(workspace, "compare_patches", lambda _a, _b: 0)
+    monkeypatch.setattr(workspace, "dependency_graph", lambda _lock: {})
+    digest = workspace.hashlib.sha256(after["pnpm-lock.yaml"]).hexdigest()
+    with pytest.raises(ValueError, match="duplicate or merged mapping key"):
+        workspace.verify_member_patch(tmp_path, "a" * 40, "b" * 40, "tools", "peer", "1.0.1", digest)
+
+    files_nan = dict(files)
+    files_nan["tools/package.json"] = b'{"name":"tools","dependencies":{"peer":"1.0.0"},"extra":NaN}'
+    monkeypatch.setattr(workspace, "snapshot", lambda _repo, rev, **_kw: files_nan if rev == "a" * 40 else after)
+    with pytest.raises(ValueError, match="unsupported JSON constant"):
+        workspace.verify_member_patch(tmp_path, "a" * 40, "b" * 40, "tools", "peer", "1.0.1", digest)
+
+    # Post-change manifest with duplicate keys or non-standard constants is also rejected.
+    clean_before = dict(files)
+    clean_before["tools/package.json"] = b'{"name":"tools","dependencies":{"peer":"1.0.0"}}'
+    after_dup = dict(clean_before)
+    after_dup["tools/package.json"] = b'{"name":"tools","dependencies":{"peer":"1.0.1","peer":"1.0.1"}}'
+    monkeypatch.setattr(workspace, "snapshot", lambda _repo, rev, **_kw: clean_before if rev == "a" * 40 else after_dup)
+    with pytest.raises(ValueError, match="duplicate or merged mapping key"):
+        workspace.verify_member_patch(tmp_path, "a" * 40, "b" * 40, "tools", "peer", "1.0.1", digest)
+
+    after_nan = dict(clean_before)
+    after_nan["tools/package.json"] = b'{"name":"tools","dependencies":{"peer":"1.0.1"},"extra":NaN}'
+    monkeypatch.setattr(workspace, "snapshot", lambda _repo, rev, **_kw: clean_before if rev == "a" * 40 else after_nan)
+    with pytest.raises(ValueError, match="unsupported JSON constant"):
+        workspace.verify_member_patch(tmp_path, "a" * 40, "b" * 40, "tools", "peer", "1.0.1", digest)
