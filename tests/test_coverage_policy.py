@@ -1084,3 +1084,146 @@ def test_the_named_lines_stay_short_and_cannot_steer_the_log() -> None:
         "src/f19.py:" + ",".join(str(n) for n in range(1, 41, 2)) + " and 30 more places; 10 more files"
     )
     assert "\n" not in message
+
+
+def test_xml_source_prefixes_allow_only_single_file_immediate_parent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Single-file coverage_sources allow only their immediate parent dir as XML <source>."""
+    module = load_module()
+    monkeypatch.chdir(tmp_path)
+    git("init", "-q")
+    head = commit_files(
+        {
+            "02-sample/clean_expenses.py": b"def f():\n    return 1\n",
+            "02-sample/tests/test_clean.py": b"def test_ok():\n    assert True\n",
+            "app/main.py": b"X = 1\n",
+            "app/core/sub.py": b"Y = 2\n",
+            "root_mod.py": b"Z = 3\n",
+        }
+    )
+    prefixes = module._xml_source_prefixes(
+        head,
+        ["02-sample/clean_expenses", "app/main.py", "app/core", "root_mod"],
+        ["02-sample/tests"],
+    )
+    assert prefixes == ["02-sample", "app", "app/core", "02-sample/tests"]
+
+    report = {
+        "files": {
+            "02-sample/clean_expenses.py": {
+                "executed_lines": [1, 2],
+                "missing_lines": [],
+                "excluded_lines": [],
+                "executed_branches": [],
+                "missing_branches": [],
+                "summary": {"num_statements": 2, "covered_lines": 2, "num_branches": 0, "covered_branches": 0},
+            }
+        },
+        "totals": {"num_statements": 2, "covered_lines": 2, "num_branches": 0, "covered_branches": 0},
+    }
+    good_xml = (
+        b'<coverage lines-valid="2" lines-covered="2" branches-valid="0" branches-covered="0">'
+        b"<sources><source>/workspace/target/02-sample</source></sources>"
+        b'<packages><package name="."><classes>'
+        b'<class name="clean_expenses.py" filename="clean_expenses.py">'
+        b'<lines><line number="1" hits="1"/><line number="2" hits="1"/></lines>'
+        b"</class></classes></package></packages></coverage>"
+    )
+    module._check_xml(report, good_xml, prefixes)
+
+    for bad_source in ("/workspace/target/02-sample/clean_expenses", "/workspace/target/other"):
+        bad_xml = good_xml.replace(b"/workspace/target/02-sample", bad_source.encode("utf-8"))
+        with pytest.raises(ValueError, match="unexpected coverage XML source"):
+            module._check_xml(report, bad_xml, prefixes)
+
+
+def test_check_xml_is_order_independent_when_parent_and_child_sources_share_init_files() -> None:
+    """Prevents greedy stealing when coverage.py's set order mixes stripped and prefixed __init__.py names."""
+    module = load_module()
+    empty_row = {
+        "executed_lines": [],
+        "missing_lines": [],
+        "excluded_lines": [],
+        "executed_branches": [],
+        "missing_branches": [],
+        "summary": {"num_statements": 0, "covered_lines": 0, "num_branches": 0, "covered_branches": 0},
+    }
+    report = {
+        "files": {
+            "01-sample/after/__init__.py": empty_row,
+            "01-sample/before/__init__.py": empty_row,
+            "03-sample/tests/__init__.py": empty_row,
+        },
+        "totals": {"num_statements": 0, "covered_lines": 0, "num_branches": 0, "covered_branches": 0},
+    }
+    # Deliberately place two bare `__init__.py` classes BEFORE `before/__init__.py`
+    # (which previously stole `01-sample/before/__init__.py` under greedy matching).
+    xml = (
+        b'<coverage lines-valid="0" lines-covered="0" branches-valid="0" branches-covered="0">'
+        b"<sources>"
+        b"<source>/workspace/target/01-sample</source>"
+        b"<source>/workspace/target/01-sample/after</source>"
+        b"<source>/workspace/target/01-sample/before</source>"
+        b"<source>/workspace/target/03-sample/tests</source>"
+        b"</sources>"
+        b'<packages><package name="."><classes>'
+        b'<class name="__init__.py" filename="__init__.py"><lines/></class>'
+        b'<class name="__init__.py" filename="__init__.py"><lines/></class>'
+        b'<class name="__init__.py" filename="before/__init__.py"><lines/></class>'
+        b"</classes></package></packages></coverage>"
+    )
+    module._check_xml(
+        report,
+        xml,
+        ["01-sample", "01-sample/after", "01-sample/before", "03-sample/tests"],
+    )
+
+
+def test_check_xml_bipartite_augmenting_path_reassigns_ambiguous_rows() -> None:
+    """Exercises augmenting-path reassignment when every XML row has multiple candidates."""
+    module = load_module()
+    empty_row = {
+        "executed_lines": [],
+        "missing_lines": [],
+        "excluded_lines": [],
+        "executed_branches": [],
+        "missing_branches": [],
+        "summary": {"num_statements": 0, "covered_lines": 0, "num_branches": 0, "covered_branches": 0},
+    }
+    report = {
+        "files": {
+            "r/a/sub/mod.py": empty_row,
+            "r/b/sub/mod.py": empty_row,
+            "r/c/mod.py": empty_row,
+        },
+        "totals": {"num_statements": 0, "covered_lines": 0, "num_branches": 0, "covered_branches": 0},
+    }
+    # Pass 1 locks zero rows: row 0 matches all 3 files; rows 1 and 2 each match the first two files.
+    # Row 0 initially claims r/a/sub/mod.py, row 1 claims r/b/sub/mod.py, and row 2 forces BFS
+    # reassignment of row 0 -> r/c/mod.py so row 2 can take r/a/sub/mod.py.
+    xml = (
+        b'<coverage lines-valid="0" lines-covered="0" branches-valid="0" branches-covered="0">'
+        b"<sources>"
+        b"<source>/workspace/target/r/a</source>"
+        b"<source>/workspace/target/r/b</source>"
+        b"<source>/workspace/target/r/a/sub</source>"
+        b"<source>/workspace/target/r/b/sub</source>"
+        b"<source>/workspace/target/r/c</source>"
+        b"</sources>"
+        b'<packages><package name="."><classes>'
+        b'<class name="mod.py" filename="mod.py"><lines/></class>'
+        b'<class name="mod.py" filename="sub/mod.py"><lines/></class>'
+        b'<class name="mod.py" filename="sub/mod.py"><lines/></class>'
+        b"</classes></package></packages></coverage>"
+    )
+    prefixes = ["r/a", "r/b", "r/a/sub", "r/b/sub", "r/c"]
+    module._check_xml(report, xml, prefixes)
+
+    unsatisfiable = xml.replace(
+        b'<class name="mod.py" filename="mod.py"><lines/></class>',
+        b'<class name="mod.py" filename="sub/mod.py"><lines/></class>',
+    )
+    with pytest.raises(ValueError, match="ambiguous coverage XML filename"):
+        module._check_xml(report, unsatisfiable, prefixes)

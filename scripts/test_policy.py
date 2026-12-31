@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -13,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, NamedTuple
 
 POLICY_PATH = ".github/ci-platform-test-policy.json"
 POLICY_LIMIT = 64 * 1024
@@ -57,12 +58,106 @@ REGISTERED_MARKER_ALLOWLIST = MARKER_EXCLUSION_ALLOWLIST | {
 DISABLED_PLUGIN_ALLOWLIST = {"benchmark"}
 PYTEST_BASETEMP_NAME = re.compile(r"^ci-platform-pytest-(?:collect|critical|fast|full)-[0-9a-f]{24}$")
 PYTEST_CONFIG_DIRECTORY_NAME = re.compile(r"^\.ci-platform-pytest-config-[0-9a-f]{24}$")
+COVERAGE_CONFIG_DIRECTORY_NAME = re.compile(r"^\.ci-platform-coverage-config-[0-9a-f]{24}$")
+COVERAGE_INCLUDE_PATTERN = re.compile(r"^\./[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*(?:/\*)?$")
+MAX_COVERAGE_INCLUDES = 40
 PYTEST_CONFIG_LIMIT = 64 * 1024
 CONFTEST_SCAN_MAX_ENTRIES = 100_000
 CONFTEST_SCAN_MAX_DEPTH = 32
 PYTEST_ENTRYPOINT = pathlib.Path(__file__).with_name("run_pytest_isolated.py").resolve()
 PYTEST_CONFIG = pathlib.Path(__file__).resolve().parents[1] / "contract" / "pytest-v1.ini"
 COVERAGE_CONFIG = pathlib.Path(__file__).resolve().parents[1] / "contract" / "coverage-v1.ini"
+
+
+class CoverageLayout(NamedTuple):
+    """Resolved runtime coverage directories and report-level include patterns."""
+
+    cov_targets: tuple[str, ...]
+    report_includes: tuple[str, ...]
+    has_single_file_sources: bool
+
+
+_SUPPORTS_DIR_FD = bool(
+    getattr(os, "O_DIRECTORY", 0)
+    and getattr(os, "O_NOFOLLOW", 0)
+    and os.mkdir in os.supports_dir_fd
+    and os.open in os.supports_dir_fd
+    and os.rmdir in os.supports_dir_fd
+    and os.stat in os.supports_dir_fd
+    and os.unlink in os.supports_dir_fd
+)
+
+
+class StagedCoverageConfig:
+    """Pinned filesystem identity of one host-local coverage config created by this process."""
+
+    __slots__ = (
+        "dir_dev",
+        "dir_fd",
+        "dir_ino",
+        "file_dev",
+        "file_fd",
+        "file_ino",
+        "parent_dev",
+        "parent_fd",
+        "parent_ino",
+        "path",
+    )
+
+    def __init__(
+        self,
+        *,
+        path: pathlib.Path,
+        dir_dev: int,
+        dir_ino: int,
+        file_dev: int,
+        file_ino: int,
+        parent_dev: int = 0,
+        parent_ino: int = 0,
+        parent_fd: int | None = None,
+        dir_fd: int | None = None,
+        file_fd: int | None = None,
+    ) -> None:
+        self.path = path
+        self.dir_dev = dir_dev
+        self.dir_ino = dir_ino
+        self.file_dev = file_dev
+        self.file_ino = file_ino
+        self.parent_dev = parent_dev
+        self.parent_ino = parent_ino
+        self.parent_fd = parent_fd
+        self.dir_fd = dir_fd
+        self.file_fd = file_fd
+
+    def close(self) -> None:
+        """Close any pinned descriptors once."""
+        if self.file_fd is not None:
+            fd = self.file_fd
+            self.file_fd = None
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        if self.dir_fd is not None:
+            fd = self.dir_fd
+            self.dir_fd = None
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        if self.parent_fd is not None:
+            fd = self.parent_fd
+            self.parent_fd = None
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _file_identity(metadata: os.stat_result, *, label: str) -> tuple[int, int]:
+    if metadata.st_dev == 0 or metadata.st_ino == 0:
+        raise ValueError(f"{label} identity is unavailable")
+    return (metadata.st_dev, metadata.st_ino)
+
+
+def _same_inode(metadata: os.stat_result, expected_dev: int, expected_ino: int) -> bool:
+    return (
+        expected_dev != 0 and expected_ino != 0 and metadata.st_dev == expected_dev and metadata.st_ino == expected_ino
+    )
 
 
 def _pytest_prefix(
@@ -73,6 +168,8 @@ def _pytest_prefix(
     target_site: pathlib.Path | None,
     registered_markers: Sequence[str],
     protected_pytest_config: pathlib.Path | None = None,
+    protected_coverage_config: pathlib.Path | None = None,
+    coverage_includes: Sequence[str] = (),
 ) -> list[str]:
     trusted_site = trusted_site.resolve()
     if not trusted_site.is_dir():
@@ -105,6 +202,10 @@ def _pytest_prefix(
         config_path = validate_external_pytest_config(protected_pytest_config)
         config_argument = str(config_path)
         prefix.extend(("--protected-config", config_argument))
+    for pattern in validate_coverage_includes(coverage_includes):
+        prefix.extend(("--coverage-include", pattern))
+    if protected_coverage_config is not None:
+        prefix.extend(("--protected-coverage-config", str(protected_coverage_config)))
     prefix.append("--")
     prefix.extend(
         (
@@ -344,6 +445,817 @@ def remove_pytest_config_path(
     validated.rmdir()
     if changed_bytes or changed_mode:
         raise ValueError("staged pytest config bytes or mode changed during execution")
+
+
+def _read_bounded_regular_file(
+    path: pathlib.Path,
+    limit: int,
+    *,
+    label: str,
+    expected_identity: tuple[int, int] | None = None,
+) -> bytes:
+    """Read one bounded regular file without following symlinks or crossing an inode swap."""
+    try:
+        lstat_metadata = path.lstat()
+    except OSError as error:
+        raise ValueError(f"{label} is unavailable") from error
+    if (
+        path.is_symlink()
+        or _is_reparse_point(lstat_metadata)
+        or not stat.S_ISREG(lstat_metadata.st_mode)
+        or lstat_metadata.st_size <= 0
+        or lstat_metadata.st_size > limit
+    ):
+        raise ValueError(f"{label} is not a bounded regular file")
+    if expected_identity is not None and not _same_inode(lstat_metadata, *expected_identity):
+        raise ValueError(f"{label} ownership changed")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as error:
+        raise ValueError(f"{label} is unavailable") from error
+    try:
+        fstat_metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(fstat_metadata.st_mode)
+            or (fstat_metadata.st_dev, fstat_metadata.st_ino) != (lstat_metadata.st_dev, lstat_metadata.st_ino)
+            or fstat_metadata.st_size <= 0
+            or fstat_metadata.st_size > limit
+        ):
+            raise ValueError(f"{label} is not a bounded regular file")
+        if expected_identity is not None and not _same_inode(fstat_metadata, *expected_identity):
+            raise ValueError(f"{label} ownership changed")
+        chunks: list[bytes] = []
+        remaining = limit + 1
+        while remaining > 0:
+            chunk = os.read(descriptor, min(remaining, 65_536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    except OSError as error:
+        raise ValueError(f"{label} is unavailable") from error
+    finally:
+        os.close(descriptor)
+    if not raw or len(raw) != fstat_metadata.st_size or len(raw) > limit:
+        raise ValueError(f"{label} is empty, truncated, or oversized")
+    return raw
+
+
+def _immutable_coverage_ini_bytes() -> bytes:
+    return _read_bounded_regular_file(COVERAGE_CONFIG, PYTEST_CONFIG_LIMIT, label="immutable coverage config")
+
+
+def validate_coverage_includes(patterns: Sequence[str]) -> tuple[str, ...]:
+    """Validate bounded ./relative report.include patterns derived from protected policy paths."""
+    if len(patterns) > MAX_COVERAGE_INCLUDES:
+        raise ValueError("coverage include pattern list exceeds the bounded limit")
+    validated: list[str] = []
+    seen: set[str] = set()
+    for item in patterns:
+        if not isinstance(item, str) or len(item) > 256 or not COVERAGE_INCLUDE_PATTERN.fullmatch(item) or item in seen:
+            raise ValueError(f"invalid coverage include pattern: {item!r}")
+        relative = item[2:].removesuffix("/*")
+        raw_parts = relative.split("/")
+        if not raw_parts or any(part in {"", ".", ".."} for part in raw_parts):
+            raise ValueError(f"invalid coverage include pattern: {item!r}")
+        seen.add(item)
+        validated.append(item)
+    return tuple(validated)
+
+
+def coverage_config_within_target(target_root: pathlib.Path) -> bool:
+    """Return True when the platform's own coverage config resides inside target_root."""
+    root = _trusted_target_root(target_root)
+    resolved = COVERAGE_CONFIG.resolve(strict=True)
+    return resolved == root or root in resolved.parents
+
+
+def derived_coverage_config_bytes(report_includes: Sequence[str]) -> bytes:
+    """Derive immutable coverage config bytes from contract/coverage-v1.ini and protected includes."""
+    base = _immutable_coverage_ini_bytes()
+    validated = validate_coverage_includes(report_includes)
+    if not validated:
+        return base
+    try:
+        text = base.decode("utf-8").replace("\r\n", "\n")
+    except UnicodeDecodeError as error:
+        raise ValueError("immutable coverage config is not valid UTF-8") from error
+    lines = text.splitlines()
+    sections = [line.strip() for line in lines if line.strip().startswith("[") and line.strip().endswith("]")]
+    if not sections or sections[-1] != "[report]":
+        raise ValueError("immutable coverage config must end with the [report] section")
+    if any(re.match(r"^\s*include\s*[=:]", line) for line in lines):
+        raise ValueError("immutable coverage config already defines an include rule")
+    rendered = text.rstrip("\n") + "\ninclude =\n" + "".join(f"    {pattern}\n" for pattern in validated)
+    encoded = rendered.encode("utf-8")
+    if len(encoded) > PYTEST_CONFIG_LIMIT:
+        raise ValueError("derived coverage config exceeds the size limit")
+    return encoded
+
+
+def _lstat_regular_relative(root: pathlib.Path, relative: str, *, label: str) -> os.stat_result:
+    """Walk every segment of a repository-relative path without following links or reparse points."""
+    parts = pathlib.PurePosixPath(relative).parts
+    if not parts or any(part in {"", ".", ".."} for part in parts):
+        raise ValueError(f"{label} contains an unsafe repository path: {relative!r}")
+    current = root
+    metadata: os.stat_result | None = None
+    for index, part in enumerate(parts):
+        current = current / part
+        try:
+            metadata = current.lstat()
+        except OSError as error:
+            raise ValueError(f"{label} path is missing: {relative!r}") from error
+        if current.is_symlink() or _is_reparse_point(metadata):
+            raise ValueError(f"{label} path must not be a link or reparse point: {relative!r}")
+        if index < len(parts) - 1 and not stat.S_ISDIR(metadata.st_mode):
+            raise ValueError(f"{label} parent path is not a regular directory: {relative!r}")
+    if metadata is None:
+        raise ValueError(f"{label} path is missing: {relative!r}")
+    resolved = current.resolve(strict=True)
+    if root not in resolved.parents:
+        raise ValueError(f"{label} path escapes the checkout: {relative!r}")
+    return metadata
+
+
+def resolve_coverage_layout(policy: Mapping[str, Any], target_root: pathlib.Path) -> CoverageLayout:
+    """Classify protected coverage_sources into runtime --cov directories and report includes."""
+    root = _trusted_target_root(target_root)
+    raw_sources = policy.get("coverage_sources", [])
+    raw_test_roots = policy.get("test_roots", [])
+    source_cov_dirs: list[str] = []
+    source_includes: list[str] = []
+    seen_resolved: set[str] = set()
+    has_single_file_sources = False
+
+    for source in raw_sources:
+        safe = _safe_repository_path(source, "coverage_sources")
+        candidate = root / pathlib.PurePosixPath(safe)
+        module = root / pathlib.PurePosixPath(f"{safe}.py")
+        candidate_exists = os.path.lexists(candidate)
+        module_exists = os.path.lexists(module)
+        if candidate_exists and module_exists:
+            raise ValueError(f"coverage_sources names both a path and a module: {safe!r}")
+        if candidate_exists:
+            metadata = _lstat_regular_relative(root, safe, label="coverage_sources")
+            if stat.S_ISDIR(metadata.st_mode):
+                resolved_key = f"dir:{safe}"
+                cov_dir = safe
+                include_pattern = f"./{safe}/*"
+            elif stat.S_ISREG(metadata.st_mode):
+                if not safe.endswith(".py"):
+                    raise ValueError(f"coverage_sources single-file entry must be a Python file: {safe!r}")
+                resolved_key = f"file:{safe}"
+                cov_dir = pathlib.PurePosixPath(safe).parent.as_posix()
+                include_pattern = f"./{safe}"
+                has_single_file_sources = True
+            else:
+                raise ValueError(f"coverage_sources path is not a regular file or directory: {safe!r}")
+        elif module_exists:
+            file_relative = f"{safe}.py"
+            metadata = _lstat_regular_relative(root, file_relative, label="coverage_sources")
+            if not stat.S_ISREG(metadata.st_mode):
+                raise ValueError(f"coverage_sources module path is not a regular file: {safe!r}")
+            resolved_key = f"file:{file_relative}"
+            cov_dir = pathlib.PurePosixPath(file_relative).parent.as_posix()
+            include_pattern = f"./{file_relative}"
+            has_single_file_sources = True
+        else:
+            raise ValueError(f"coverage_sources path is missing: {safe!r}")
+
+        if resolved_key in seen_resolved:
+            raise ValueError(f"coverage_sources resolves to duplicate path: {safe!r}")
+        seen_resolved.add(resolved_key)
+        source_cov_dirs.append(cov_dir)
+        source_includes.append(include_pattern)
+
+    test_roots: list[str] = []
+    for test_root in raw_test_roots:
+        safe_root = _safe_repository_path(test_root, "test_roots")
+        metadata = _lstat_regular_relative(root, safe_root, label="test_roots")
+        if not stat.S_ISDIR(metadata.st_mode):
+            raise ValueError(f"test_roots path is not a regular directory: {safe_root!r}")
+        test_roots.append(safe_root)
+
+    if not has_single_file_sources:
+        return CoverageLayout(
+            cov_targets=tuple((*source_cov_dirs, *test_roots)),
+            report_includes=(),
+            has_single_file_sources=False,
+        )
+
+    cov_targets = tuple(dict.fromkeys((*source_cov_dirs, *test_roots)))
+    report_includes = validate_coverage_includes((*source_includes, *(f"./{item}/*" for item in test_roots)))
+    return CoverageLayout(
+        cov_targets=cov_targets,
+        report_includes=report_includes,
+        has_single_file_sources=True,
+    )
+
+
+def validate_external_coverage_config(
+    path: pathlib.Path,
+    *,
+    target_root: pathlib.Path,
+    expected_bytes: bytes,
+) -> pathlib.Path:
+    """Accept only an external platform-owned coverage config with exact expected bytes."""
+    root = _trusted_target_root(target_root)
+    candidate = pathlib.Path(os.path.abspath(path))
+    raw = _read_bounded_regular_file(candidate, PYTEST_CONFIG_LIMIT, label="external coverage config")
+    resolved = candidate.resolve(strict=True)
+    if resolved == root or root in resolved.parents:
+        raise ValueError("external coverage config must be outside the candidate checkout")
+    if raw != expected_bytes:
+        raise ValueError("external coverage config bytes differ from the derived platform config")
+    return candidate
+
+
+def coverage_config_path(
+    basetemp: pathlib.Path,
+    target_root: pathlib.Path,
+    config_bytes: bytes,
+) -> pathlib.Path:
+    """Return the exact checkout-local path used for one derived immutable coverage config."""
+    root = _trusted_target_root(target_root)
+    validated_basetemp = _validated_pytest_basetemp(basetemp)
+    config_digest = hashlib.sha256(config_bytes).hexdigest()
+    identity = f"{validated_basetemp}\0{config_digest}".encode()
+    digest = hashlib.sha256(identity).hexdigest()[:24]
+    return root / f".ci-platform-coverage-config-{digest}" / "coverage.ini"
+
+
+def _validated_coverage_config_directory(
+    directory: pathlib.Path,
+    target_root: pathlib.Path,
+) -> pathlib.Path:
+    root = _trusted_target_root(target_root)
+    candidate = pathlib.Path(os.path.abspath(directory))
+    if candidate.parent != root or not COVERAGE_CONFIG_DIRECTORY_NAME.fullmatch(candidate.name):
+        raise ValueError("coverage config directory escapes the exact target root")
+    return candidate
+
+
+def _read_bounded_fd(descriptor: int, limit: int, *, label: str) -> tuple[os.stat_result, bytes]:
+    """Read a bounded regular file from an already-open descriptor."""
+    try:
+        fstat_metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(fstat_metadata.st_mode):
+            raise ValueError(f"{label} is not a regular file")
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        chunks: list[bytes] = []
+        remaining = limit + 1
+        while remaining > 0:
+            chunk = os.read(descriptor, min(remaining, 65_536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    except OSError as error:
+        raise ValueError(f"{label} is unavailable") from error
+    return fstat_metadata, raw
+
+
+def _directory_matches_identity(
+    directory: pathlib.Path,
+    identity: tuple[int, int],
+    *,
+    dir_fd: int | None = None,
+    parent_fd: int | None = None,
+    parent_identity: tuple[int, int] | None = None,
+) -> bool:
+    """Return True only when directory still resolves to the exact owned directory inode."""
+    try:
+        lstat_meta = directory.lstat()
+    except OSError:
+        return False
+    if (
+        directory.is_symlink()
+        or _is_reparse_point(lstat_meta)
+        or not stat.S_ISDIR(lstat_meta.st_mode)
+        or not _same_inode(lstat_meta, *identity)
+    ):
+        return False
+    try:
+        if directory.resolve(strict=True) != directory:
+            return False
+    except OSError:
+        return False
+    if dir_fd is not None:
+        try:
+            fstat_meta = os.fstat(dir_fd)
+        except OSError:
+            return False
+        if not stat.S_ISDIR(fstat_meta.st_mode) or fstat_meta.st_nlink == 0 or not _same_inode(fstat_meta, *identity):
+            return False
+    if parent_fd is not None and parent_identity is not None:
+        try:
+            parent_meta = os.fstat(parent_fd)
+            entry_meta = os.stat(directory.name, dir_fd=parent_fd, follow_symlinks=False)
+        except OSError:
+            return False
+        if (
+            not stat.S_ISDIR(parent_meta.st_mode)
+            or parent_meta.st_nlink == 0
+            or not _same_inode(parent_meta, *parent_identity)
+            or not stat.S_ISDIR(entry_meta.st_mode)
+            or not _same_inode(entry_meta, *identity)
+        ):
+            return False
+    return True
+
+
+def _write_all_fd(descriptor: int, data: bytes) -> None:
+    """Write all bytes directly to an open descriptor without closing it on failure."""
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        count = os.write(descriptor, view[written:])
+        if count <= 0:
+            raise OSError("short write to staged coverage config")
+        written += count
+
+
+def _remove_owned_regular_file(
+    path: pathlib.Path,
+    identity: tuple[int, int],
+    *,
+    directory: pathlib.Path,
+    dir_identity: tuple[int, int],
+    dir_fd: int | None = None,
+    file_fd: int | None = None,
+    parent_fd: int | None = None,
+    parent_identity: tuple[int, int] | None = None,
+) -> bool:
+    """Unlink path only while directory and single-link file both match owned inodes."""
+    if not _directory_matches_identity(
+        directory,
+        dir_identity,
+        dir_fd=dir_fd,
+        parent_fd=parent_fd,
+        parent_identity=parent_identity,
+    ):
+        return False
+    if dir_fd is not None:
+        # Never reopen by pathname on POSIX: require an already-pinned descriptor.
+        if file_fd is None:
+            return False
+        try:
+            entry_meta = os.stat(path.name, dir_fd=dir_fd, follow_symlinks=False)
+            pinned_meta = os.fstat(file_fd)
+        except OSError:
+            return False
+        if (
+            not stat.S_ISREG(entry_meta.st_mode)
+            or not stat.S_ISREG(pinned_meta.st_mode)
+            or pinned_meta.st_nlink != 1
+            or not _same_inode(entry_meta, *identity)
+            or not _same_inode(pinned_meta, *identity)
+        ):
+            return False
+        fchmod = getattr(os, "fchmod", None)
+        if fchmod is not None:
+            fchmod(dir_fd, stat.S_IRWXU)
+        if not _directory_matches_identity(
+            directory,
+            dir_identity,
+            dir_fd=dir_fd,
+            parent_fd=parent_fd,
+            parent_identity=parent_identity,
+        ):
+            return False
+        final_meta = os.stat(path.name, dir_fd=dir_fd, follow_symlinks=False)
+        final_pinned = os.fstat(file_fd)
+        if (
+            not stat.S_ISREG(final_meta.st_mode)
+            or final_pinned.st_nlink != 1
+            or not _same_inode(final_meta, *identity)
+            or not _same_inode(final_pinned, *identity)
+        ):
+            return False
+        # POSIX unlink depends on directory permissions, never file permissions.
+        os.unlink(path.name, dir_fd=dir_fd)
+        return True
+    try:
+        lstat_meta = path.lstat()
+    except FileNotFoundError:
+        return False
+    if (
+        path.is_symlink()
+        or _is_reparse_point(lstat_meta)
+        or not stat.S_ISREG(lstat_meta.st_mode)
+        or lstat_meta.st_nlink != 1
+        or not _same_inode(lstat_meta, *identity)
+    ):
+        return False
+    path.chmod(stat.S_IREAD | stat.S_IWRITE)
+    if not _directory_matches_identity(directory, dir_identity):
+        return False
+    final_meta = path.lstat()
+    if (
+        path.is_symlink()
+        or _is_reparse_point(final_meta)
+        or not stat.S_ISREG(final_meta.st_mode)
+        or final_meta.st_nlink != 1
+        or not _same_inode(final_meta, *identity)
+    ):
+        return False
+    path.unlink()
+    return True
+
+
+def _remove_owned_empty_directory(
+    directory: pathlib.Path,
+    identity: tuple[int, int],
+    *,
+    dir_fd: int | None = None,
+    parent_fd: int | None = None,
+    parent_identity: tuple[int, int] | None = None,
+) -> bool:
+    """Remove an empty directory only while it still identifies the owned directory inode."""
+    if not _directory_matches_identity(
+        directory,
+        identity,
+        dir_fd=dir_fd,
+        parent_fd=parent_fd,
+        parent_identity=parent_identity,
+    ):
+        return False
+    if parent_fd is not None:
+        os.rmdir(directory.name, dir_fd=parent_fd)
+        return True
+    directory.rmdir()
+    return True
+
+
+def _read_staged_coverage_bytes(
+    config_path: pathlib.Path,
+    *,
+    file_identity: tuple[int, int],
+    file_fd: int | None,
+) -> bytes:
+    """Read back staged coverage config bytes from the pinned descriptor or verified path."""
+    if file_fd is not None:
+        fstat_meta, raw = _read_bounded_fd(file_fd, PYTEST_CONFIG_LIMIT, label="staged coverage config")
+        if (
+            not _same_inode(fstat_meta, *file_identity)
+            or fstat_meta.st_nlink != 1
+            or not raw
+            or len(raw) != fstat_meta.st_size
+            or len(raw) > PYTEST_CONFIG_LIMIT
+        ):
+            raise ValueError("staged coverage config ownership changed")
+        return raw
+    return _read_bounded_regular_file(
+        config_path,
+        PYTEST_CONFIG_LIMIT,
+        label="staged coverage config",
+        expected_identity=file_identity,
+    )
+
+
+def stage_coverage_config(
+    basetemp: pathlib.Path,
+    target_root: pathlib.Path,
+    config_bytes: bytes,
+) -> StagedCoverageConfig:
+    """Stage one host-local derived coverage config with pinned ownership checks.
+
+    Isolated container runs mount --protected-coverage-config read-only outside
+    the checkout and never call this function. For host-local runs, POSIX pins
+    parent_fd, dir_fd, and file_fd (O_NOFOLLOW|O_CLOEXEC), locks the directory
+    to 0o500, enforces single-link ownership, and binds mkdir/open/stat/unlink/
+    rmdir to dir_fd; note that POSIX unlinkat/rmdir remain name-resolved against
+    concurrent same-UID processes (container :ro mounting is the isolation boundary).
+    """
+    if not config_bytes or len(config_bytes) > PYTEST_CONFIG_LIMIT:
+        raise ValueError("derived coverage config is empty or oversized")
+    root = _trusted_target_root(target_root)
+    config_path = coverage_config_path(basetemp, root, config_bytes)
+    directory = _validated_coverage_config_directory(config_path.parent, root)
+    parent_fd: int | None = None
+    dir_fd: int | None = None
+    write_fd: int | None = None
+    file_fd: int | None = None
+    parent_identity: tuple[int, int] | None = None
+    dir_identity: tuple[int, int] | None = None
+    file_identity: tuple[int, int] | None = None
+    try:
+        if _SUPPORTS_DIR_FD:
+            dir_flags = (
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            )
+            parent_fd = os.open(root, dir_flags)
+            parent_fstat = os.fstat(parent_fd)
+            parent_lstat = root.lstat()
+            parent_identity = _file_identity(parent_fstat, label="target root")
+            if (
+                root.is_symlink()
+                or _is_reparse_point(parent_lstat)
+                or not stat.S_ISDIR(parent_fstat.st_mode)
+                or not _same_inode(parent_lstat, *parent_identity)
+            ):
+                raise ValueError("target pytest root ownership changed during staging")
+            os.mkdir(directory.name, 0o700, dir_fd=parent_fd)
+            dir_fd = os.open(directory.name, dir_flags, dir_fd=parent_fd)
+            dir_fstat = os.fstat(dir_fd)
+            dir_lstat = directory.lstat()
+            if (
+                directory.is_symlink()
+                or _is_reparse_point(dir_lstat)
+                or not stat.S_ISDIR(dir_fstat.st_mode)
+                or not stat.S_ISDIR(dir_lstat.st_mode)
+            ):
+                raise ValueError("coverage config directory is not a regular directory")
+            if directory.resolve(strict=True) != directory:
+                raise ValueError("coverage config directory resolution changed")
+            dir_identity = _file_identity(dir_fstat, label="coverage config directory")
+            if not _same_inode(dir_lstat, *dir_identity):
+                raise ValueError("coverage config directory ownership changed during staging")
+            write_flags = (
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            )
+            write_fd = os.open(config_path.name, write_flags, 0o600, dir_fd=dir_fd)
+            file_identity = _file_identity(os.fstat(write_fd), label="staged coverage config")
+            _write_all_fd(write_fd, config_bytes)
+            os.fsync(write_fd)
+            fchmod = getattr(os, "fchmod", None)
+            if fchmod is not None:
+                fchmod(write_fd, stat.S_IREAD)
+            read_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            file_fd = os.open(config_path.name, read_flags, dir_fd=dir_fd)
+            pinned_meta = os.fstat(file_fd)
+            if (
+                not stat.S_ISREG(pinned_meta.st_mode)
+                or pinned_meta.st_nlink != 1
+                or not _same_inode(pinned_meta, *file_identity)
+            ):
+                raise ValueError("staged coverage config ownership changed during staging")
+            fd, write_fd = write_fd, None
+            os.close(fd)
+            if fchmod is not None:
+                fchmod(dir_fd, stat.S_IRUSR | stat.S_IXUSR)
+            if _read_staged_coverage_bytes(config_path, file_identity=file_identity, file_fd=file_fd) != config_bytes:
+                raise ValueError("staged coverage config bytes differ from derived platform config")
+            if not _directory_matches_identity(
+                directory,
+                dir_identity,
+                dir_fd=dir_fd,
+                parent_fd=parent_fd,
+                parent_identity=parent_identity,
+            ):
+                raise ValueError("staged coverage config directory ownership changed during staging")
+            dir_final = os.fstat(dir_fd)
+            if dir_final.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH):
+                raise ValueError("staged coverage config directory permissions changed during staging")
+            entry_meta = os.stat(config_path.name, dir_fd=dir_fd, follow_symlinks=False)
+            pinned_meta = os.fstat(file_fd)
+            path_meta = config_path.lstat()
+            if (
+                config_path.is_symlink()
+                or _is_reparse_point(path_meta)
+                or not stat.S_ISREG(entry_meta.st_mode)
+                or not stat.S_ISREG(pinned_meta.st_mode)
+                or not stat.S_ISREG(path_meta.st_mode)
+                or pinned_meta.st_nlink != 1
+                or not _same_inode(entry_meta, *file_identity)
+                or not _same_inode(pinned_meta, *file_identity)
+                or not _same_inode(path_meta, *file_identity)
+                or pinned_meta.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
+            ):
+                raise ValueError("staged coverage config ownership changed during staging")
+        else:
+            directory.mkdir(mode=0o700)
+            metadata = directory.lstat()
+            if directory.is_symlink() or _is_reparse_point(metadata) or not stat.S_ISDIR(metadata.st_mode):
+                raise ValueError("coverage config directory is not a regular directory")
+            if directory.resolve(strict=True) != directory:
+                raise ValueError("coverage config directory resolution changed")
+            dir_identity = _file_identity(metadata, label="coverage config directory")
+            write_fd = os.open(
+                config_path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0),
+                0o600,
+            )
+            file_identity = _file_identity(os.fstat(write_fd), label="staged coverage config")
+            _write_all_fd(write_fd, config_bytes)
+            os.fsync(write_fd)
+            fd, write_fd = write_fd, None
+            os.close(fd)
+            if not _directory_matches_identity(directory, dir_identity):
+                raise ValueError("staged coverage config directory ownership changed during staging")
+            current_meta = config_path.lstat()
+            if (
+                config_path.is_symlink()
+                or _is_reparse_point(current_meta)
+                or not stat.S_ISREG(current_meta.st_mode)
+                or current_meta.st_nlink != 1
+                or not _same_inode(current_meta, *file_identity)
+            ):
+                raise ValueError("staged coverage config ownership changed during staging")
+            config_path.chmod(stat.S_IREAD)
+            if _read_staged_coverage_bytes(config_path, file_identity=file_identity, file_fd=None) != config_bytes:
+                raise ValueError("staged coverage config bytes differ from derived platform config")
+            if not _directory_matches_identity(directory, dir_identity):
+                raise ValueError("staged coverage config directory ownership changed during staging")
+            config_metadata = config_path.lstat()
+            if (
+                config_path.is_symlink()
+                or _is_reparse_point(config_metadata)
+                or not stat.S_ISREG(config_metadata.st_mode)
+                or config_metadata.st_nlink != 1
+                or not _same_inode(config_metadata, *file_identity)
+                or config_metadata.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
+            ):
+                raise ValueError("staged coverage config ownership changed during staging")
+    except BaseException:
+        pinned_fd = file_fd if file_fd is not None else write_fd
+        if not _SUPPORTS_DIR_FD and write_fd is not None:
+            # Windows cannot unlink a file while an open handle remains.
+            fd, write_fd = write_fd, None
+            pinned_fd = None
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        if dir_identity is not None and _directory_matches_identity(
+            directory,
+            dir_identity,
+            dir_fd=dir_fd,
+            parent_fd=parent_fd,
+            parent_identity=parent_identity,
+        ):
+            if file_identity is not None and (not _SUPPORTS_DIR_FD or pinned_fd is not None):
+                with contextlib.suppress(OSError):
+                    _remove_owned_regular_file(
+                        config_path,
+                        file_identity,
+                        directory=directory,
+                        dir_identity=dir_identity,
+                        dir_fd=dir_fd,
+                        file_fd=pinned_fd,
+                        parent_fd=parent_fd,
+                        parent_identity=parent_identity,
+                    )
+            with contextlib.suppress(OSError):
+                _remove_owned_empty_directory(
+                    directory,
+                    dir_identity,
+                    dir_fd=dir_fd,
+                    parent_fd=parent_fd,
+                    parent_identity=parent_identity,
+                )
+        for open_fd in (write_fd, file_fd, dir_fd, parent_fd):
+            if open_fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(open_fd)
+        raise
+    return StagedCoverageConfig(
+        path=config_path,
+        dir_dev=dir_identity[0],
+        dir_ino=dir_identity[1],
+        file_dev=file_identity[0],
+        file_ino=file_identity[1],
+        parent_dev=parent_identity[0] if parent_identity is not None else 0,
+        parent_ino=parent_identity[1] if parent_identity is not None else 0,
+        parent_fd=parent_fd,
+        dir_fd=dir_fd,
+        file_fd=file_fd,
+    )
+
+
+def remove_coverage_config(
+    staged: StagedCoverageConfig,
+    target_root: pathlib.Path,
+    expected_bytes: bytes,
+    *,
+    required: bool = False,
+) -> None:
+    """Verify and remove a host-local staged coverage config while ownership holds."""
+    try:
+        validated = _validated_coverage_config_directory(staged.path.parent, target_root)
+        if staged.path != validated / "coverage.ini":
+            raise ValueError("staged coverage config path escapes the exact config directory")
+        dir_identity = (staged.dir_dev, staged.dir_ino)
+        file_identity = (staged.file_dev, staged.file_ino)
+        parent_identity = (staged.parent_dev, staged.parent_ino) if staged.parent_fd is not None else None
+        if _SUPPORTS_DIR_FD and (staged.parent_fd is None or staged.dir_fd is None or staged.file_fd is None):
+            raise ValueError("staged coverage config descriptors are unavailable")
+        try:
+            metadata = validated.lstat()
+        except FileNotFoundError:
+            if required:
+                raise ValueError("staged coverage config directory disappeared during execution") from None
+            return
+        if validated.is_symlink() or _is_reparse_point(metadata) or not stat.S_ISDIR(metadata.st_mode):
+            raise ValueError("coverage config directory is not a regular directory")
+        if not _directory_matches_identity(
+            validated,
+            dir_identity,
+            dir_fd=staged.dir_fd,
+            parent_fd=staged.parent_fd,
+            parent_identity=parent_identity,
+        ):
+            raise ValueError("staged coverage config directory ownership changed during execution")
+        if staged.dir_fd is not None and staged.file_fd is not None and staged.parent_fd is not None:
+            entries = os.listdir(staged.dir_fd)
+            if not entries:
+                if not _remove_owned_empty_directory(
+                    validated,
+                    dir_identity,
+                    dir_fd=staged.dir_fd,
+                    parent_fd=staged.parent_fd,
+                    parent_identity=parent_identity,
+                ):
+                    raise ValueError("staged coverage config directory ownership changed during execution")
+                raise ValueError("staged coverage config disappeared during execution")
+            if entries != ["coverage.ini"]:
+                raise ValueError("coverage config directory contains unexpected entries")
+            try:
+                entry_meta = os.stat("coverage.ini", dir_fd=staged.dir_fd, follow_symlinks=False)
+                pinned_meta = os.fstat(staged.file_fd)
+            except OSError as error:
+                raise ValueError("staged coverage config is unavailable") from error
+            if not stat.S_ISREG(entry_meta.st_mode) or not stat.S_ISREG(pinned_meta.st_mode):
+                raise ValueError("staged coverage config is not a regular file")
+            if (
+                pinned_meta.st_nlink != 1
+                or not _same_inode(entry_meta, *file_identity)
+                or not _same_inode(pinned_meta, *file_identity)
+            ):
+                raise ValueError("staged coverage config ownership changed during execution")
+            fstat_metadata, raw = _read_bounded_fd(
+                staged.file_fd,
+                PYTEST_CONFIG_LIMIT,
+                label="staged coverage config",
+            )
+            if fstat_metadata.st_nlink != 1 or not _same_inode(fstat_metadata, *file_identity):
+                raise ValueError("staged coverage config ownership changed during execution")
+            changed_mode = bool(fstat_metadata.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+            changed_bytes = fstat_metadata.st_size != len(expected_bytes) or raw != expected_bytes
+            if not _remove_owned_regular_file(
+                staged.path,
+                file_identity,
+                directory=validated,
+                dir_identity=dir_identity,
+                dir_fd=staged.dir_fd,
+                file_fd=staged.file_fd,
+                parent_fd=staged.parent_fd,
+                parent_identity=parent_identity,
+            ):
+                raise ValueError("staged coverage config ownership changed during execution")
+            if not _remove_owned_empty_directory(
+                validated,
+                dir_identity,
+                dir_fd=staged.dir_fd,
+                parent_fd=staged.parent_fd,
+                parent_identity=parent_identity,
+            ):
+                raise ValueError("staged coverage config directory ownership changed during execution")
+            if changed_bytes or changed_mode:
+                raise ValueError("staged coverage config bytes or mode changed during execution")
+            return
+
+        path_entries = list(validated.iterdir())
+        if not path_entries:
+            if not _remove_owned_empty_directory(validated, dir_identity):
+                raise ValueError("staged coverage config directory ownership changed during execution")
+            raise ValueError("staged coverage config disappeared during execution")
+        if len(path_entries) != 1 or path_entries[0].name != "coverage.ini":
+            raise ValueError("coverage config directory contains unexpected entries")
+        config_path = path_entries[0]
+        config_metadata = config_path.lstat()
+        if config_path.is_symlink() or _is_reparse_point(config_metadata) or not stat.S_ISREG(config_metadata.st_mode):
+            raise ValueError("staged coverage config is not a regular file")
+        if config_metadata.st_nlink != 1 or not _same_inode(config_metadata, *file_identity):
+            raise ValueError("staged coverage config ownership changed during execution")
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            descriptor = os.open(config_path, flags)
+        except OSError as error:
+            raise ValueError("staged coverage config is unavailable") from error
+        try:
+            fstat_metadata, raw = _read_bounded_fd(descriptor, PYTEST_CONFIG_LIMIT, label="staged coverage config")
+            if fstat_metadata.st_nlink != 1 or not _same_inode(fstat_metadata, *file_identity):
+                raise ValueError("staged coverage config ownership changed during execution")
+            changed_mode = bool(fstat_metadata.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+            changed_bytes = fstat_metadata.st_size != len(expected_bytes) or raw != expected_bytes
+        finally:
+            os.close(descriptor)
+        if not _remove_owned_regular_file(
+            config_path,
+            file_identity,
+            directory=validated,
+            dir_identity=dir_identity,
+        ):
+            raise ValueError("staged coverage config ownership changed during execution")
+        if not _remove_owned_empty_directory(validated, dir_identity):
+            raise ValueError("staged coverage config directory ownership changed during execution")
+        if changed_bytes or changed_mode:
+            raise ValueError("staged coverage config bytes or mode changed during execution")
+    finally:
+        staged.close()
 
 
 def remove_pytest_config(
@@ -625,15 +1537,37 @@ def build_pytest_command(
     target_root: pathlib.Path,
     target_site: pathlib.Path | None = None,
     protected_pytest_config: pathlib.Path | None = None,
+    protected_coverage_config: pathlib.Path | None = None,
 ) -> list[str]:
+    basetemp = pytest_basetemp_path(junit_path, "full")
+    layout = resolve_coverage_layout(policy, target_root)
+    expected_coverage_bytes = derived_coverage_config_bytes(layout.report_includes)
+    validated_external_coverage: pathlib.Path | None = None
+    if protected_coverage_config is not None:
+        validated_external_coverage = validate_external_coverage_config(
+            protected_coverage_config,
+            target_root=target_root,
+            expected_bytes=expected_coverage_bytes,
+        )
+        coverage_config_argument = str(validated_external_coverage)
+    elif layout.has_single_file_sources or coverage_config_within_target(target_root):
+        coverage_config_argument = pytest_runtime_argument_path(
+            coverage_config_path(basetemp, target_root, expected_coverage_bytes),
+            target_root,
+        )
+    else:
+        coverage_config_argument = pytest_runtime_argument_path(COVERAGE_CONFIG, target_root)
+
     command = [
         *_pytest_prefix(
-            basetemp=pytest_basetemp_path(junit_path, "full"),
+            basetemp=basetemp,
             trusted_site=trusted_site,
             target_root=target_root,
             target_site=target_site,
             registered_markers=policy.get("registered_markers", []),
             protected_pytest_config=protected_pytest_config,
+            protected_coverage_config=validated_external_coverage,
+            coverage_includes=layout.report_includes,
         ),
         "-q",
         "-x",
@@ -654,12 +1588,12 @@ def build_pytest_command(
         command.extend(("-m", markers))
     command.append(f"--junitxml={pytest_runtime_argument_path(junit_path, target_root)}")
     # The evaluator also needs changed tests, but counts them separately.
-    for source in (*policy["coverage_sources"], *policy["test_roots"]):
+    for source in layout.cov_targets:
         command.append(f"--cov={source}")
     command.extend(
         (
             "--cov-branch",
-            f"--cov-config={pytest_runtime_argument_path(COVERAGE_CONFIG, target_root)}",
+            f"--cov-config={coverage_config_argument}",
             "--cov-report=term-missing",
             f"--cov-report=xml:{pytest_runtime_argument_path(coverage_xml, target_root)}",
             f"--cov-report=json:{pytest_runtime_argument_path(coverage_json, target_root)}",

@@ -2933,3 +2933,83 @@ def test_node_runtime_rejects_unpinned_pnpm_selectors_and_cross_version_archive_
                 base_sha="a" * 40,
                 node_manager_archive=wrong_archive,
             )
+
+
+def test_python_runtime_plan_mounts_derived_coverage_config_readonly_for_single_file_sources(
+    tmp_path: Path,
+) -> None:
+    """Stages and read-only mounts derived coverage.ini when protected sources include single files."""
+    runtime = load_module(RUNTIME, "runtime_single_file_cov_mount")
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "requirements.txt").write_text("pytest==9.1.1\n", encoding="utf-8")
+    (target / "02-sample" / "tests").mkdir(parents=True)
+    (target / "02-sample" / "clean_expenses.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (target / "02-sample" / "tests" / "test_clean.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    (target / "src").mkdir()
+    (target / "src" / "pkg.py").write_text("VALUE = 2\n", encoding="utf-8")
+    (target / ".github").mkdir()
+    policy = {
+        "version": 1,
+        "test_roots": ["02-sample/tests"],
+        "marker_exclusions": [],
+        "registered_markers": [],
+        "disabled_plugins": [],
+        "protected_support_files": [],
+        "coverage_sources": ["02-sample/clean_expenses"],
+        "critical_tests": {"leakage": [], "lineage": [], "model": [], "schema": [], "parity": []},
+        "unexpected_skip_policy": "fail",
+    }
+    (target / ".github" / "ci-platform-test-policy.json").write_text(json.dumps(policy) + "\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], cwd=target, check=True)
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=target, check=True)
+    subprocess.run(["git", "config", "user.email", "tester@example.invalid"], cwd=target, check=True)
+    subprocess.run(["git", "add", "."], cwd=target, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "single-file"], cwd=target, check=True)
+    single_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=target, text=True).strip()
+
+    manifest = runtime._stage_python_protected_base_manifest(target, tmp_path / "base_single", single_sha)
+    cov_cfg = runtime._stage_python_protected_coverage_config(target, tmp_path / "cov_single", single_sha)
+    assert cov_cfg is not None
+    cov_text = cov_cfg.read_text(encoding="utf-8")
+    assert "include =\n    ./02-sample/clean_expenses.py\n    ./02-sample/tests/*\n" in cov_text
+
+    plan = runtime.python_runtime_plan(
+        storage=tmp_path / "storage",
+        target=target,
+        platform=ROOT,
+        evidence=tmp_path / "ev" / "evidence",
+        protected_base_manifest=manifest,
+        protected_coverage_config=cov_cfg,
+        profile="python",
+        base_sha=single_sha,
+        head_sha=single_sha,
+    )
+    test_cmd = "\0".join(plan[-1])
+    assert f"src={cov_cfg.resolve()},dst=/workspace/protected-coverage.ini,readonly" in test_cmd
+    assert "--protected-coverage-config\0/workspace/protected-coverage.ini" in test_cmd
+
+    # Reject a coverage config inside the target checkout.
+    inside_cov = target / "forged.ini"
+    inside_cov.write_text(cov_text, encoding="utf-8")
+    with pytest.raises(ValueError, match="outside the candidate checkout"):
+        runtime.python_runtime_plan(
+            storage=tmp_path / "storage_bad",
+            target=target,
+            platform=ROOT,
+            evidence=tmp_path / "ev_bad" / "evidence",
+            protected_base_manifest=manifest,
+            protected_coverage_config=inside_cov,
+            profile="python",
+            base_sha=single_sha,
+            head_sha=single_sha,
+        )
+
+    # Directory-only policy stages no derived coverage config.
+    dir_policy = {**policy, "coverage_sources": ["src"]}
+    (target / ".github" / "ci-platform-test-policy.json").write_text(json.dumps(dir_policy) + "\n", encoding="utf-8")
+    inside_cov.unlink()
+    subprocess.run(["git", "add", "."], cwd=target, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "dir-only"], cwd=target, check=True)
+    dir_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=target, text=True).strip()
+    assert runtime._stage_python_protected_coverage_config(target, tmp_path / "cov_dir", dir_sha) is None
