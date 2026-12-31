@@ -527,9 +527,11 @@
   "x-admitted-consumers": {
     "target": "the-repositories-of-the-authorized-commitments",
     "admission": "one-repository-per-reviewed-change-under-x-approval-delegation",
-    "maximum_repositories": 0,
+    "maximum_repositories": 1,
     "authorization": "sha256-commitment-to-repository-id-and-private-nonce",
-    "authorized_commitments": [],
+    "authorized_commitments": [
+      "2de186946b5f19f365a192ba1d37286cf8d6eadf930515784bf8d193be8b7ae5"
+    ],
     "profiles": [
       "python"
     ],

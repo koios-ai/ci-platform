@@ -57,7 +57,7 @@ LATER_RELEASE_BLOCKERS = {
 # One consumer. The commitment hides which repository it is. See completion_acceptance.py.
 AUTHORIZED_COMMITMENT = "b83bd10ebe647480d9c6cfc972f29e4f695d7cdcc684df31541ce07575db2b5e"
 # Repositories admitted besides the pilot, one reviewed change each. An admission accepts no limit.
-ADMITTED_COMMITMENTS: tuple[str, ...] = ()
+ADMITTED_COMMITMENTS: tuple[str, ...] = ("2de186946b5f19f365a192ba1d37286cf8d6eadf930515784bf8d193be8b7ae5",)
 # Repositories for which the maintainer accepted in-process test completion.
 LIMIT_COMMITMENTS: tuple[str, ...] = (AUTHORIZED_COMMITMENT,)
 
