@@ -311,6 +311,108 @@ def test_pester_paths_and_platform_checkout_strip_git_env_and_require_commits(
     assert stream_state["killed"]
     assert stream_state["waited"]
 
+    # Timer.start() failure still closes stdout, terminates and reaps the subprocess, and normalizes to ValueError.
+    timer_fail_state = {"closed": False, "killed": False, "waited": False}
+
+    class _FakeTimerFailStdout:
+        def read(self, _size: int = -1) -> bytes:
+            raise AssertionError("read must not run after timer start failure")
+
+        def close(self) -> None:
+            timer_fail_state["closed"] = True
+
+    class _FakeTimerFailPopen:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            self.stdout = _FakeTimerFailStdout()
+            self.returncode: int | None = None
+
+        def kill(self) -> None:
+            timer_fail_state["killed"] = True
+            self.returncode = -9
+
+        def wait(self, timeout: float | None = None) -> int:
+            timer_fail_state["waited"] = True
+            self.returncode = -9 if self.returncode is None else self.returncode
+            return self.returncode
+
+    class _FailingTimer:
+        def __init__(self, _interval: float, _fn: object) -> None:
+            self.daemon = False
+
+        def start(self) -> None:
+            raise RuntimeError("can't start new thread")
+
+        def cancel(self) -> None:
+            pass
+
+        def is_alive(self) -> bool:
+            return False
+
+        def join(self, timeout: float | None = None) -> None:
+            raise AssertionError("join must not be called for an unstarted timer")
+
+    def fake_timer_fail_popen(command: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(command, list) and "ls-tree" in command:
+            return _FakeTimerFailPopen(command, *args, **kwargs)
+        return real_popen(command, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module.subprocess, "Popen", fake_timer_fail_popen)
+        patch.setattr(module.threading, "Timer", _FailingTimer)
+        with pytest.raises(ValueError, match="unavailable"):
+            module._pester_paths(tmp_path, head)
+    assert timer_fail_state == {"closed": True, "killed": True, "waited": True}
+
+    # A first wait timeout during oversized-output cleanup retries kill+wait rather than skipping reap,
+    # and persistent wait failures preserve the cleanup failure note on the raised error.
+    retry_state = {"kills": 0, "waits": 0, "closed": False}
+
+    class _FakeRetryStdout:
+        def read(self, size: int = -1) -> bytes:
+            return b"y" * (size if size > 0 else 65_536)
+
+        def close(self) -> None:
+            retry_state["closed"] = True
+
+    class _FakeRetryWaitPopen:
+        def __init__(self, fail_all: bool) -> None:
+            self.stdout = _FakeRetryStdout()
+            self.fail_all = fail_all
+
+        def kill(self) -> None:
+            retry_state["kills"] += 1
+
+        def wait(self, timeout: float | None = None) -> int:
+            retry_state["waits"] += 1
+            if self.fail_all or retry_state["waits"] == 1:
+                raise subprocess.TimeoutExpired(["git"], timeout or 5)
+            return -9
+
+    def fake_retry_popen(fail_all: bool) -> Any:
+        def _factory(command: Any, *args: Any, **kwargs: Any) -> Any:
+            if isinstance(command, list) and "ls-tree" in command:
+                return _FakeRetryWaitPopen(fail_all=fail_all)
+            return real_popen(command, *args, **kwargs)
+
+        return _factory
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "MAX_PESTER_TREE_BYTES", 8)
+        patch.setattr(module.subprocess, "Popen", fake_retry_popen(fail_all=False))
+        with pytest.raises(ValueError, match="oversized") as exc_info:
+            module._pester_paths(tmp_path, head)
+    assert retry_state == {"kills": 2, "waits": 2, "closed": True}
+    assert not getattr(exc_info.value, "__notes__", [])
+
+    retry_state.update({"kills": 0, "waits": 0, "closed": False})
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "MAX_PESTER_TREE_BYTES", 8)
+        patch.setattr(module.subprocess, "Popen", fake_retry_popen(fail_all=True))
+        with pytest.raises(ValueError, match="oversized") as exc_info:
+            module._pester_paths(tmp_path, head)
+    assert retry_state == {"kills": 3, "waits": 2, "closed": True}
+    assert any("git subprocess cleanup failed" in note for note in getattr(exc_info.value, "__notes__", []))
+
     with monkeypatch.context() as patch:
         patch.setattr(
             module,

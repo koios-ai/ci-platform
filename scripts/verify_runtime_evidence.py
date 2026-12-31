@@ -171,17 +171,15 @@ def _git_bounded_stdout(
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
     )
-    stdout = proc.stdout
-    if stdout is None:
-        with contextlib.suppress(OSError):
-            proc.kill()
-        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-            proc.wait(timeout=5)
-        raise OSError("git stdout pipe is unavailable")
     deadline = time.monotonic() + timeout
     lock = threading.Lock()
     finished = False
     timed_out = False
+    timer: threading.Timer | None = None
+    timer_started = False
+    stdout_closed = False
+    reaped = False
+    active_error: BaseException | None = None
 
     def _on_timeout() -> None:
         nonlocal timed_out
@@ -192,15 +190,21 @@ def _git_bounded_stdout(
             with contextlib.suppress(OSError):
                 proc.kill()
 
-    timer = threading.Timer(timeout, _on_timeout)
-    timer.daemon = True
-    timer.start()
-    chunks: list[bytes] = []
-    total = 0
-    oversized = False
-    reaped = False
     try:
+        stdout = proc.stdout
+        if stdout is None:
+            raise OSError("git stdout pipe is unavailable")
         try:
+            try:
+                timer = threading.Timer(timeout, _on_timeout)
+                timer.daemon = True
+                timer.start()
+                timer_started = True
+            except RuntimeError as error:
+                raise OSError("git timeout watcher could not be started") from error
+            chunks: list[bytes] = []
+            total = 0
+            oversized = False
             while True:
                 chunk = stdout.read(min(65_536, max_bytes + 1 - total))
                 if not chunk:
@@ -213,24 +217,16 @@ def _git_bounded_stdout(
         finally:
             with lock:
                 finished = True
-            timer.cancel()
-            if timer.is_alive():
-                timer.join(timeout=5)
+            if timer is not None:
+                timer.cancel()
+                if timer_started and timer.is_alive():
+                    timer.join(timeout=5)
+            stdout_closed = True
             with contextlib.suppress(OSError):
                 stdout.close()
         if timed_out:
-            with contextlib.suppress(OSError):
-                proc.kill()
-            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                proc.wait(timeout=5)
-            reaped = True
             raise subprocess.TimeoutExpired(command, timeout)
         if oversized:
-            with contextlib.suppress(OSError):
-                proc.kill()
-            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                proc.wait(timeout=5)
-            reaped = True
             raise ValueError(oversized_message)
         remaining = max(0.0, deadline - time.monotonic())
         returncode = proc.wait(timeout=remaining)
@@ -238,12 +234,30 @@ def _git_bounded_stdout(
         if returncode != 0:
             raise subprocess.CalledProcessError(returncode, command)
         return b"".join(chunks)
+    except BaseException as error:
+        active_error = error
+        raise
     finally:
-        if not reaped:
+        if not stdout_closed and proc.stdout is not None:
             with contextlib.suppress(OSError):
+                proc.stdout.close()
+        if not reaped:
+            cleanup_errors: list[BaseException] = []
+            try:
                 proc.kill()
-            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                proc.wait(timeout=5)
+            except OSError as error:
+                cleanup_errors.append(error)
+            for _attempt in range(2):
+                try:
+                    proc.wait(timeout=5)
+                    reaped = True
+                    break
+                except (subprocess.TimeoutExpired, OSError) as error:
+                    cleanup_errors.append(error)
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+            if not reaped and cleanup_errors and active_error is not None:
+                active_error.add_note(f"git subprocess cleanup failed: {cleanup_errors[-1]}")
 
 
 def _parse_json_bytes(raw: bytes, name: str) -> Mapping[str, Any]:
