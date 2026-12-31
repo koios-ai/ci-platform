@@ -90,6 +90,7 @@ def test_yarn_compares_the_actual_executable(verifier: ModuleType) -> None:
     ("selector", "url", "script_source"),
     [
         ("pnpm@10.4.1", "https://registry.npmjs.org/pnpm/-/pnpm-10.4.1.tgz", None),
+        ("pnpm@11.25.0", "https://registry.npmjs.org/pnpm/-/pnpm-11.25.0.tgz", None),
         (
             "yarn@4.7.0",
             "https://registry.npmjs.org/@yarnpkg/cli-dist/-/cli-dist-4.7.0.tgz",
@@ -312,3 +313,27 @@ def test_main_handles_corrupt_gzip_cleanly(
     err = capsys.readouterr().err
     assert "error:" in err
     assert "required" not in err and "unrecognized" not in err
+
+
+def test_node_manager_pins_match_profile_and_runtime_selectors(verifier: ModuleType) -> None:
+    """Catches drift between verify_node_manager.PINS and profile/runtime manager allowlists."""
+    loaded: dict[str, ModuleType] = {}
+    for name in ("profile_runner", "run_isolated_runtime"):
+        spec = importlib.util.spec_from_file_location(f"parity_{name}", ROOT / "scripts" / f"{name}.py")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        loaded[name] = mod
+
+    profile_runner = loaded["profile_runner"]
+    runtime = loaded["run_isolated_runtime"]
+
+    assert profile_runner.MANAGER_VERSIONS == runtime.NODE_MANAGERS
+    assert runtime.NODE_MANAGERS["npm"] == ("10.9.2",)
+    non_npm_selectors = {
+        f"{manager}@{version}"
+        for manager, versions in runtime.NODE_MANAGERS.items()
+        if manager != "npm"
+        for version in versions
+    }
+    assert non_npm_selectors == set(verifier.PINS)

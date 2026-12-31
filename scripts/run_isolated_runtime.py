@@ -43,7 +43,11 @@ POWERSHELL_RUNTIME_IMAGE = (
     "sha256:042240d57ec9e47e511033b92625a8d95875ee5860af3015992c248b58a8be81"
 )
 PYTHON_STEPS = ("image build", "dependency audit", "dependency install", "types", "tests")
-NODE_MANAGERS = {"npm": "10.9.2", "pnpm": "10.4.1", "yarn": "4.7.0"}
+NODE_MANAGERS: dict[str, tuple[str, ...]] = {
+    "npm": ("10.9.2",),
+    "pnpm": ("10.4.1", "11.25.0"),
+    "yarn": ("4.7.0",),
+}
 NODE_LOCKS = {"package-lock.json": "npm", "pnpm-lock.yaml": "pnpm", "yarn.lock": "yarn"}
 NODE_REGISTRY_TAG = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{0,63}$")
 NODE_REGISTRY_RANGE = re.compile(r"^[0-9A-Za-z*+_.<>=~^| -]{1,200}$")
@@ -874,7 +878,18 @@ def _npm_override_specs(target: pathlib.Path, package: Mapping[str, Any]) -> Map
     return resolved
 
 
-def _node_configuration(target: pathlib.Path) -> tuple[str, str]:
+def _match_node_manager(manager: str, declared: object) -> str:
+    versions = NODE_MANAGERS.get(manager)
+    if not versions:
+        raise ValueError("unsupported Node package manager")
+    allowed = tuple(f"{manager}@{version}" for version in versions)
+    if not isinstance(declared, str) or declared not in allowed:
+        expected = " or ".join(allowed)
+        raise ValueError(f"Node runtime requires exact packageManager {expected}")
+    return declared
+
+
+def _node_configuration(target: pathlib.Path, *, expected_selector: str | None = None) -> tuple[str, str]:
     try:
         package = json.loads(
             _regular_target_file(target, "package.json").read_text(encoding="utf-8"),
@@ -886,9 +901,9 @@ def _node_configuration(target: pathlib.Path) -> tuple[str, str]:
     if not isinstance(package, Mapping) or len(locks) != 1:
         raise ValueError("Node runtime requires exactly one supported lockfile")
     manager = NODE_LOCKS[locks[0]]
-    declaration = f"{manager}@{NODE_MANAGERS[manager]}"
-    if package.get("packageManager") != declaration:
-        raise ValueError(f"Node runtime requires exact packageManager {declaration}")
+    declaration = _match_node_manager(manager, package.get("packageManager"))
+    if expected_selector is not None and declaration != expected_selector:
+        raise ValueError(f"Node runtime requires exact packageManager {expected_selector}")
     if manager == "npm" and "workspaces" in package:
         raise ValueError("Node npm root workspaces are unsupported")
     for field in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
@@ -1476,9 +1491,13 @@ def _materialize_node_build(target: pathlib.Path, directory: pathlib.Path, lock:
         )
 
 
-def _node_audit_command(manager: str) -> list[str]:
-    if manager not in NODE_MANAGERS:
+def _node_audit_command(manager: str, version: str | None = None) -> list[str]:
+    versions = NODE_MANAGERS.get(manager)
+    if not versions:
         raise ValueError("unsupported Node package manager")
+    selected = versions[0] if version is None else version
+    if selected not in versions:
+        raise ValueError("unsupported Node package manager version")
     return {
         "npm": [
             "npm",
@@ -1489,13 +1508,13 @@ def _node_audit_command(manager: str) -> list[str]:
         ],
         "pnpm": [
             "corepack",
-            f"pnpm@{NODE_MANAGERS['pnpm']}",
+            f"pnpm@{selected}",
             "audit",
             "--audit-level=low",
         ],
         "yarn": [
             "corepack",
-            f"yarn@{NODE_MANAGERS['yarn']}",
+            f"yarn@{selected}",
             "npm",
             "audit",
             "--all",
@@ -1506,7 +1525,7 @@ def _node_audit_command(manager: str) -> list[str]:
 
 
 def _npm_manager_verification() -> list[str]:
-    expected = NODE_MANAGERS["npm"]
+    (expected,) = NODE_MANAGERS["npm"]
     script = (
         "const fs=require('node:fs');"
         "const p='/usr/local/lib/node_modules/npm/package.json';"
@@ -1556,9 +1575,7 @@ def _node_manager_selection(target: pathlib.Path) -> tuple[str, str, str]:
     if not isinstance(package, Mapping) or len(locks) != 1:
         raise ValueError("Node runtime requires exactly one supported lockfile")
     manager = NODE_LOCKS[locks[0]]
-    declaration = f"{manager}@{NODE_MANAGERS[manager]}"
-    if package.get("packageManager") != declaration:
-        raise ValueError(f"Node runtime requires exact packageManager {declaration}")
+    declaration = _match_node_manager(manager, package.get("packageManager"))
     return manager, locks[0], declaration
 
 
@@ -2044,11 +2061,11 @@ def node_runtime_plan(
             expected_manager=selector,
         )
     else:
-        _node_configuration(target)
+        _node_configuration(target, expected_selector=selector)
         _validate_node_lock(target, lock)
         _materialize_node_build(target, build_root, lock)
         # Check the exact staged pair shared by install and audit before either command can run.
-        if _node_configuration(build_root) != (manager, lock):
+        if _node_configuration(build_root, expected_selector=selector) != (manager, lock):
             raise ValueError("Node staged manager does not match the selected lockfile")
         _validate_node_lock(build_root, lock)
         if manager == "pnpm":

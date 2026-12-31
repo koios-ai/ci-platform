@@ -1171,21 +1171,22 @@ def test_node_audit_covers_production_and_development_dependencies_at_lowest_sev
     assert "--severity=low" in yarn
 
 
-@pytest.mark.parametrize("manager", ["pnpm", "yarn"])
+@pytest.mark.parametrize(("manager", "version"), [("pnpm", "10.4.1"), ("pnpm", "11.25.0"), ("yarn", "4.7.0")])
 def test_corepack_managers_are_blocked_until_their_artifacts_are_digest_bound(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     manager: str,
+    version: str,
 ) -> None:
     """Catches runtime Corepack downloads selected by version without immutable package integrity."""
-    module = load_module(RUNTIME, f"runtime_corepack_block_{manager}")
+    module = load_module(RUNTIME, f"runtime_corepack_block_{manager}_{version.replace('.', '_')}")
     target = tmp_path / "target"
     platform = tmp_path / "platform"
     target.mkdir()
     platform.mkdir()
     lock = {"pnpm": "pnpm-lock.yaml", "yarn": "yarn.lock"}[manager]
     (target / "package.json").write_text(
-        json.dumps({"packageManager": f"{manager}@{module.NODE_MANAGERS[manager]}"}),
+        json.dumps({"packageManager": f"{manager}@{version}"}),
         encoding="utf-8",
     )
     (target / lock).write_text("lockfileVersion: '9.0'\n" if manager == "pnpm" else "__metadata:\n  version: 8\n")
@@ -1243,7 +1244,8 @@ def test_npm_runtime_plan_verifies_the_image_bound_manager_before_network_access
     assert str(tmp_path / "node-build" / "data") in "\0".join(plan[1])
     assert str(tmp_path / "runtime-output" / "data") in "\0".join(plan[-1])
     assert module.NODE_RUNTIME_IMAGE in verification
-    assert module.NODE_MANAGERS["npm"] in "\0".join(verification)
+    assert module.NODE_MANAGERS["npm"] == ("10.9.2",)
+    assert module.NODE_MANAGERS["npm"][0] in "\0".join(verification)
     assert "npm/package.json" in "\0".join(verification)
     assert "--network\0bridge" in "\0".join(plan[1])
 
@@ -2153,15 +2155,20 @@ def _build_node_manager_fixture(
     return archive, script, nm
 
 
-@pytest.mark.parametrize("manager", ["pnpm", "yarn"])
+@pytest.mark.parametrize(
+    ("manager", "version", "entry"),
+    [("pnpm", "10.4.1", "bin/pnpm.cjs"), ("pnpm", "11.25.0", "bin/pnpm.mjs"), ("yarn", "4.7.0", "bin/yarn.js")],
+)
 def test_node_runtime_plan_stages_verified_offline_manager_without_corepack(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     manager: str,
+    version: str,
+    entry: str,
 ) -> None:
     """Proves verified pnpm/yarn archives mount read-only and never invoke Corepack."""
-    runtime = load_module(RUNTIME, f"offline_mgr_{manager}")
-    selector = f"{manager}@{runtime.NODE_MANAGERS[manager]}"
+    runtime = load_module(RUNTIME, f"offline_mgr_{manager}_{version.replace('.', '_')}")
+    selector = f"{manager}@{version}"
     archive, script, _nm = _build_node_manager_fixture(tmp_path, monkeypatch, runtime, selector)
 
     target = tmp_path / "target"
@@ -2226,7 +2233,7 @@ def test_node_runtime_plan_stages_verified_offline_manager_without_corepack(
     )
     assert selected == policy
     assert len(plan) == 4
-    expected_entry = f"/opt/ci-node-manager/{'bin/pnpm.cjs' if manager == 'pnpm' else 'bin/yarn.js'}"
+    expected_entry = f"/opt/ci-node-manager/{entry}"
     # Step 0: networkless verification of staged manager.
     assert "--network\0none" in "\0".join(plan[0])
     assert "dst=/opt/ci-node-manager,readonly" in "\0".join(plan[0])
@@ -2391,15 +2398,21 @@ def test_stage_node_manager_rejects_tampered_traversal_symlink_and_wrong_profile
         )
 
 
+@pytest.mark.parametrize(
+    ("selector", "entry"),
+    [("pnpm@10.4.1", "bin/pnpm.cjs"), ("pnpm@11.25.0", "bin/pnpm.mjs")],
+)
 def test_node_runtime_plan_validates_and_stages_pnpm_workspace_with_verified_archive(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    selector: str,
+    entry: str,
 ) -> None:
     """Proves pnpm workspace uses verify_pnpm_workspace when a verified archive is supplied."""
-    runtime = load_module(RUNTIME, "pnpm_ws_runtime")
+    runtime = load_module(RUNTIME, f"pnpm_ws_runtime_{selector.replace('@', '_').replace('.', '_')}")
     archive_dir = tmp_path / "mgr"
     archive_dir.mkdir()
-    archive, _, _ = _build_node_manager_fixture(archive_dir, monkeypatch, runtime, "pnpm@10.4.1")
+    archive, _, _ = _build_node_manager_fixture(archive_dir, monkeypatch, runtime, selector)
 
     repo = tmp_path / "workspace"
     repo.mkdir()
@@ -2422,7 +2435,7 @@ def test_node_runtime_plan_validates_and_stages_pnpm_workspace_with_verified_arc
         "package.json": json.dumps(
             {
                 "name": "root",
-                "packageManager": "pnpm@10.4.1",
+                "packageManager": selector,
                 "devDependencies": {"vitest": "4.1.12"},
             }
         )
@@ -2513,6 +2526,10 @@ def test_node_runtime_plan_validates_and_stages_pnpm_workspace_with_verified_arc
     )
     assert selected == vitest_policy
     assert len(plan) == 5
+    expected_entry = f"/opt/ci-node-manager/{entry}"
+    assert expected_entry in "\0".join(plan[0])
+    assert f"node\0{expected_entry}" in "\0".join(plan[1])
+    assert f"node\0{expected_entry}" in "\0".join(plan[2])
     staged_root = tmp_path / "st2" / "node-build" / "data"
     for rel in files:
         assert (staged_root / rel).is_file()
@@ -2648,7 +2665,7 @@ def test_node_runtime_plan_validates_and_stages_pnpm_workspace_with_verified_arc
     git("reset", "--hard", sha)
     (repo / "pnpm-workspace.yaml").unlink()
     (repo / "package.json").write_text(
-        json.dumps({"name": "root", "packageManager": "pnpm@10.4.1"}) + "\n",
+        json.dumps({"name": "root", "packageManager": selector}) + "\n",
         encoding="utf-8",
     )
     (repo / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
@@ -2838,3 +2855,81 @@ def test_atomic_staging_publication_preserves_concurrently_created_empty_destina
     if sys.platform == "linux":
         assert nm_dst.stat().st_ino == created_inodes["nm"]
     assert list(nm_dst.parent.glob(".verified-node-manager-*")) == []
+
+
+def test_node_runtime_rejects_unpinned_pnpm_selectors_and_cross_version_archive_swap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catches unpinned pnpm versions, cross-version archive mismatches, and staged selector drift."""
+    runtime = load_module(RUNTIME, "pnpm_unpinned_and_cross_swap")
+    target = tmp_path / "target"
+    platform = tmp_path / "platform"
+    target.mkdir()
+    platform.mkdir()
+    (target / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+
+    for bad_selector in (
+        "pnpm@9.12.0",
+        "pnpm@10.4.0",
+        "pnpm@11.24.0",
+        "pnpm@11.25.0+sha256.deadbeef",
+        "pnpm@latest",
+        "npm@10.9.2",
+        None,
+    ):
+        payload = {"name": "demo"} if bad_selector is None else {"name": "demo", "packageManager": bad_selector}
+        (target / "package.json").write_text(json.dumps(payload), encoding="utf-8")
+        with pytest.raises(ValueError, match=r"exact packageManager pnpm@10\.4\.1 or pnpm@11\.25\.0"):
+            runtime._node_manager_selection(target)
+        with pytest.raises(ValueError, match=r"exact packageManager pnpm@10\.4\.1 or pnpm@11\.25\.0"):
+            runtime._node_configuration(target)
+
+    # _node_audit_command accepts pinned versions and rejects unpinned ones.
+    assert runtime._node_audit_command("pnpm", "11.25.0") == ["corepack", "pnpm@11.25.0", "audit", "--audit-level=low"]
+    with pytest.raises(ValueError, match="unsupported Node package manager version"):
+        runtime._node_audit_command("pnpm", "11.24.0")
+
+    # _node_configuration(expected_selector=...) fails closed on cross-version drift between selection and staging.
+    (target / "package.json").write_text(
+        json.dumps({"name": "demo", "packageManager": "pnpm@11.25.0"}),
+        encoding="utf-8",
+    )
+    assert runtime._node_configuration(target, expected_selector="pnpm@11.25.0") == ("pnpm", "pnpm-lock.yaml")
+    with pytest.raises(ValueError, match=r"exact packageManager pnpm@10\.4\.1"):
+        runtime._node_configuration(target, expected_selector="pnpm@10.4.1")
+
+    # Cross-version archive swap: verified pnpm@10.4.1 archive must fail closed for pnpm@11.25.0 (and vice versa).
+    fx_10 = tmp_path / "fx_10"
+    fx_11 = tmp_path / "fx_11"
+    fx_10.mkdir()
+    fx_11.mkdir()
+    archive_10, _, _ = _build_node_manager_fixture(fx_10, monkeypatch, runtime, "pnpm@10.4.1")
+    archive_11, _, _ = _build_node_manager_fixture(fx_11, monkeypatch, runtime, "pnpm@11.25.0")
+    policy = {
+        "version": 1,
+        "adapter": "node-test",
+        "test_files": ["tests/example.test.mjs"],
+        "unexpected_skip_policy": "fail",
+    }
+    fake_verifier = type("Verifier", (), {"load_node_policy_from_base": staticmethod(lambda _t, _b: policy)})
+    monkeypatch.setattr(runtime, "_verifier_module", lambda: fake_verifier)
+    monkeypatch.setattr(runtime, "_has_committed_entry", lambda *_args: False)
+
+    for declared_selector, wrong_archive, label in (
+        ("pnpm@11.25.0", archive_10, "swap_11_with_10"),
+        ("pnpm@10.4.1", archive_11, "swap_10_with_11"),
+    ):
+        (target / "package.json").write_text(
+            json.dumps({"name": "demo", "packageManager": declared_selector}),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="digest"):
+            runtime.node_runtime_plan(
+                storage=tmp_path / f"st_{label}",
+                target=target,
+                platform=platform,
+                evidence=tmp_path / f"ev_{label}" / "evidence",
+                base_sha="a" * 40,
+                node_manager_archive=wrong_archive,
+            )
