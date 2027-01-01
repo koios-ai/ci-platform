@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import datetime as dt
 import hashlib
 import json
@@ -83,6 +84,56 @@ CONTRACT_SECTIONS = {
     "x-rollout-status",
 }
 PUBLIC_PRERELEASE_MANIFEST = "contract/public-prerelease-v1.json"
+SUPPORTED_RELEASE_MANIFEST_SCHEMA = "contract/supported-release-manifest-v1.schema.json"
+SUPPORTED_RELEASE_MANIFEST_SCRIPT = "scripts/supported_release_manifest.py"
+RUNTIME_COMPLETION_SUPERVISOR_SCRIPT = "scripts/runtime_completion_supervisor.py"
+SUPPORTED_RELEASE_SCHEMA_ID = "koios-ci/supported-release-manifest-v1"
+SUPPORTED_RELEASE_MAX_RELEASES = 10
+SUPPORTED_RELEASE_STATUSES = ("active", "deprecated", "revoked")
+SUPPORTED_RELEASE_SUPPORT_TIERS = ("hosted-canaries-only", "supported")
+SUPPORTED_RELEASE_CONSUMER_FILES: tuple[str, ...] = (
+    "contract/bandit-v1.ini",
+    "contract/coverage-v1.ini",
+    "contract/deterministic-quality-v1.json",
+    "contract/mypy-v1.ini",
+    "contract/pytest-v1.ini",
+    "contract/ruff-v1.toml",
+    "contract/secret-scan-v1.json",
+    "contract/test-policy-v1.schema.json",
+    "contract/v1.json",
+    "docker/ci-python-runtime.Dockerfile",
+    "requirements-dev-linux.lock",
+)
+SUPERVISOR_ASSURANCE_LEVEL = "host-validated-consistency"
+SUPERVISOR_REMAINING_LIMIT = "in-process-test-completion"
+SUPERVISOR_REQUIRED_DISALLOWED_HOOKS = frozenset(
+    {
+        "pytest_collection_modifyitems",
+        "pytest_generate_tests",
+        "pytest_plugins",
+        "pytest_pycollect_makeitem",
+    }
+)
+SUPERVISOR_REQUIRED_FORBIDDEN_FILES = frozenset(
+    {
+        "completion-verdict.json",
+        "host-verdict.json",
+        "runtime-attestation.json",
+    }
+)
+SUPERVISOR_REQUIRED_RETIREMENT_KEYS = frozenset(
+    {
+        "status",
+        "execution_authenticated",
+        "coverage_authenticated",
+        "inventory_complete",
+        "stream_complete",
+        "container_exit_verified",
+        "coverage_digest_verified",
+        "remaining_limits",
+        "tamper_reasons",
+    }
+)
 PUBLICATION_TRANSIENT_PARTS = {
     ".git",
     ".mypy_cache",
@@ -657,6 +708,520 @@ def validate_consumer_quality_debt_template(root: Path) -> None:
     validate_coverage_non_regression(defaults, policy)
     if policy != defaults:
         raise ValueError("consumer quality_debt.yml template must match evaluate_coverage defaults exactly")
+
+
+def _read_anchored_regular_bytes(root: Path, relative: str, *, max_bytes: int, label: str) -> bytes:
+    """Read one bounded regular non-symlink file strictly inside root."""
+    resolved_root = root.resolve()
+    current = resolved_root
+    parts = Path(relative).parts
+    if not parts or Path(relative).is_absolute():
+        raise ValueError(f"{label} path must be relative")
+    for part in parts:
+        if part in {"", ".", ".."}:
+            raise ValueError(f"{label} contains an invalid path component")
+        current = current / part
+        try:
+            part_meta = os.lstat(current)
+        except OSError as error:
+            raise ValueError(f"{label} is missing or unreadable") from error
+        if stat.S_ISLNK(part_meta.st_mode) or _is_reparse_point(part_meta):
+            raise ValueError(f"{label} must be a regular non-symlink file")
+    before = os.lstat(current)
+    if not stat.S_ISREG(before.st_mode) or _is_reparse_point(before):
+        raise ValueError(f"{label} must be a regular non-symlink file")
+    if not hasattr(os, "O_NOFOLLOW") and before.st_ino == 0:
+        raise ValueError(f"{label} cannot be verified as a non-symlink regular file")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        descriptor = os.open(current, flags)
+    except OSError as error:
+        raise ValueError(f"{label} is missing or unreadable") from error
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or not os.path.samestat(before, metadata):
+            raise ValueError(f"{label} is missing or not a regular file")
+        if metadata.st_size <= 0 or metadata.st_size > max_bytes:
+            raise ValueError(f"{label} is empty or exceeds the size limit")
+        chunks: list[bytes] = []
+        remaining = max_bytes + 1
+        while remaining > 0:
+            chunk = os.read(descriptor, min(remaining, 65_536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    except OSError as error:
+        raise ValueError(f"{label} is missing or unreadable") from error
+    finally:
+        os.close(descriptor)
+    if not raw or len(raw) > max_bytes or len(raw) != metadata.st_size:
+        raise ValueError(f"{label} is empty, truncated, or exceeds the size limit")
+    return raw
+
+
+def _ast_const_value(node: ast.AST) -> Any:
+    """Safely evaluate literal tuples, sets, frozenset({...}), and scalar constants."""
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Tuple):
+        return tuple(_ast_const_value(elt) for elt in node.elts)
+    if isinstance(node, ast.List):
+        return [_ast_const_value(elt) for elt in node.elts]
+    if isinstance(node, ast.Set):
+        return {_ast_const_value(elt) for elt in node.elts}
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "frozenset"
+        and len(node.args) == 1
+        and not node.keywords
+    ):
+        inner = _ast_const_value(node.args[0])
+        if isinstance(inner, (set, tuple, list)):
+            return frozenset(inner)
+    raise ValueError("non-literal AST constant")
+
+
+def _extract_top_level_module_symbols(
+    tree: ast.Module, *, label: str
+) -> tuple[dict[str, ast.AST], dict[str, ast.FunctionDef], dict[str, ast.ClassDef]]:
+    """Collect unique top-level symbols across bindings, defs, classes, and imports."""
+    assignments: dict[str, ast.AST] = {}
+    functions: dict[str, ast.FunctionDef] = {}
+    classes: dict[str, ast.ClassDef] = {}
+    seen: set[str] = set()
+    dotted_import_roots: set[str] = set()
+
+    def _claim(name: str) -> None:
+        if name in seen or name in dotted_import_roots:
+            raise ValueError(f"{label} redefines top-level symbol: {name}")
+        seen.add(name)
+
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name):
+                    _claim(target.id)
+                    assignments[target.id] = stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+            _claim(stmt.target.id)
+            assignments[stmt.target.id] = stmt.value
+        elif isinstance(stmt, ast.FunctionDef):
+            _claim(stmt.name)
+            functions[stmt.name] = stmt
+        elif isinstance(stmt, ast.AsyncFunctionDef):
+            _claim(stmt.name)
+        elif isinstance(stmt, ast.ClassDef):
+            _claim(stmt.name)
+            classes[stmt.name] = stmt
+        elif isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                if alias.asname is not None:
+                    _claim(alias.asname)
+                elif "." in alias.name:
+                    root_name = alias.name.split(".", 1)[0]
+                    if root_name in seen:
+                        raise ValueError(f"{label} redefines top-level symbol: {root_name}")
+                    dotted_import_roots.add(root_name)
+                else:
+                    _claim(alias.name)
+        elif isinstance(stmt, ast.ImportFrom):
+            for alias in stmt.names:
+                if alias.name == "*":
+                    raise ValueError(f"{label} must not use wildcard imports")
+                _claim(alias.asname or alias.name)
+    return assignments, functions, classes
+
+
+def _kwonly_default_literal(func: ast.FunctionDef, param_name: str, *, label: str) -> Any:
+    for arg, default in zip(func.args.kwonlyargs, func.args.kw_defaults, strict=True):
+        if arg.arg == param_name:
+            if default is None:
+                raise ValueError(f"{label}:{func.name} parameter {param_name} must have a fail-closed default")
+            return _ast_const_value(default)
+    raise ValueError(f"{label}:{func.name} is missing keyword-only parameter {param_name}")
+
+
+def _validate_digest_map_schema(section: Any, expected_keys: set[str], *, label: str) -> None:
+    if (
+        not isinstance(section, dict)
+        or section.get("type") != "object"
+        or section.get("additionalProperties") is not False
+    ):
+        raise ValueError(f"{label} must be a closed object schema")
+    required = section.get("required")
+    properties = section.get("properties")
+    if not isinstance(required, list) or not isinstance(properties, dict):
+        raise ValueError(f"{label} must declare required and properties")
+    if len(required) != len(set(required)) or set(required) != expected_keys or set(properties) != expected_keys:
+        raise ValueError(f"{label} keys do not match the closed digest inventory")
+    for key in expected_keys:
+        prop = properties.get(key)
+        if not isinstance(prop, dict) or prop.get("type") != "string" or prop.get("pattern") != "^[0-9a-f]{64}$":
+            raise ValueError(f"{label} entry {key} must enforce a 64-character lowercase SHA-256 hex digest")
+
+
+def validate_supported_release_manifest_contract(root: Path) -> None:
+    """Validate supported-release-manifest v1 schema and module fail-closed consistency."""
+    raw_schema = _read_anchored_regular_bytes(
+        root,
+        SUPPORTED_RELEASE_MANIFEST_SCHEMA,
+        max_bytes=256 * 1024,
+        label="supported release manifest schema",
+    )
+    schema = strict_json_load(raw_schema, "supported release manifest schema")
+    if not isinstance(schema, dict):
+        raise ValueError("supported release manifest schema must be a JSON object")
+    try:
+        Draft202012Validator.check_schema(schema)
+    except jsonschema.exceptions.SchemaError as error:
+        raise ValueError(f"supported release manifest schema is invalid: {error.message}") from error
+
+    if schema.get("type") != "object" or schema.get("additionalProperties") is not False:
+        raise ValueError("supported release manifest schema root must be a closed object")
+    root_required = schema.get("required")
+    root_props = schema.get("properties")
+    expected_root_required = {"schema", "repository", "maximum_supported_releases", "releases"}
+    if (
+        not isinstance(root_required, list)
+        or len(root_required) != len(set(root_required))
+        or set(root_required) != expected_root_required
+        or not isinstance(root_props, dict)
+        or set(root_props) != expected_root_required
+    ):
+        raise ValueError("supported release manifest schema top-level required fields drifted")
+    if not all(isinstance(prop, dict) for prop in root_props.values()):
+        raise ValueError("supported release manifest schema root properties must be objects")
+    if root_props["schema"].get("const") != SUPPORTED_RELEASE_SCHEMA_ID:
+        raise ValueError("supported release manifest schema id const drifted")
+    if root_props["repository"].get("const") != SOURCE_REPOSITORY:
+        raise ValueError("supported release manifest repository const drifted")
+    max_rel_prop = root_props["maximum_supported_releases"]
+    if (
+        not isinstance(max_rel_prop, dict)
+        or max_rel_prop.get("type") != "integer"
+        or max_rel_prop.get("minimum") != 1
+        or max_rel_prop.get("maximum") != SUPPORTED_RELEASE_MAX_RELEASES
+    ):
+        raise ValueError("supported release manifest maximum_supported_releases bounds drifted")
+
+    releases_prop = root_props["releases"]
+    if (
+        not isinstance(releases_prop, dict)
+        or releases_prop.get("type") != "array"
+        or releases_prop.get("minItems") != 1
+        or releases_prop.get("maxItems") != SUPPORTED_RELEASE_MAX_RELEASES
+    ):
+        raise ValueError("supported release manifest releases array bounds drifted")
+    items = releases_prop.get("items")
+    expected_item_required = {
+        "release_id",
+        "commit_sha",
+        "status",
+        "support_tier",
+        "cutover_permitted",
+        "artifact_count",
+        "artifact_tree_sha256",
+        "merge_gate_workflow_digests",
+        "consumer_file_digests",
+    }
+    if not isinstance(items, dict) or items.get("type") != "object" or items.get("additionalProperties") is not False:
+        raise ValueError("supported release manifest release item must be a closed object")
+    item_required = items.get("required")
+    item_props = items.get("properties")
+    if (
+        not isinstance(item_required, list)
+        or len(item_required) != len(set(item_required))
+        or set(item_required) != expected_item_required
+        or not isinstance(item_props, dict)
+        or set(item_props) != expected_item_required
+    ):
+        raise ValueError("supported release manifest release item required fields drifted")
+    if not all(isinstance(prop, dict) for prop in item_props.values()):
+        raise ValueError("supported release manifest release item properties must be objects")
+    if item_props["commit_sha"].get("pattern") != "^[0-9a-f]{40}$":
+        raise ValueError("supported release manifest commit_sha pattern drifted")
+    if item_props["artifact_tree_sha256"].get("pattern") != "^[0-9a-f]{64}$":
+        raise ValueError("supported release manifest artifact_tree_sha256 pattern drifted")
+    if item_props["status"].get("enum") != list(SUPPORTED_RELEASE_STATUSES):
+        raise ValueError("supported release manifest status enum drifted")
+    if item_props["support_tier"].get("enum") != list(SUPPORTED_RELEASE_SUPPORT_TIERS):
+        raise ValueError("supported release manifest support_tier enum drifted")
+    if item_props["cutover_permitted"].get("type") != "boolean":
+        raise ValueError("supported release manifest cutover_permitted must be boolean")
+    artifact_count_prop = item_props["artifact_count"]
+    if (
+        not isinstance(artifact_count_prop, dict)
+        or artifact_count_prop.get("type") != "integer"
+        or artifact_count_prop.get("minimum") != 1
+    ):
+        raise ValueError("supported release manifest artifact_count bounds drifted")
+
+    expected_workflows = {f".github/workflows/{filename}" for filename in PROFILE_WORKFLOWS.values()}
+    _validate_digest_map_schema(
+        item_props["merge_gate_workflow_digests"],
+        expected_workflows,
+        label="supported release manifest merge_gate_workflow_digests",
+    )
+    _validate_digest_map_schema(
+        item_props["consumer_file_digests"],
+        set(SUPPORTED_RELEASE_CONSUMER_FILES),
+        label="supported release manifest consumer_file_digests",
+    )
+    for rel in (*sorted(expected_workflows), *SUPPORTED_RELEASE_CONSUMER_FILES):
+        _read_anchored_regular_bytes(root, rel, max_bytes=10 * 1024 * 1024, label=f"supported release file {rel}")
+
+    raw_module = _read_anchored_regular_bytes(
+        root,
+        SUPPORTED_RELEASE_MANIFEST_SCRIPT,
+        max_bytes=2 * 1024 * 1024,
+        label="supported release manifest script",
+    )
+    try:
+        tree = ast.parse(raw_module.decode("utf-8"), filename=SUPPORTED_RELEASE_MANIFEST_SCRIPT)
+    except (UnicodeDecodeError, SyntaxError) as error:
+        raise ValueError("supported release manifest script is not valid UTF-8 Python") from error
+    assignments, functions, _classes = _extract_top_level_module_symbols(
+        tree, label="supported release manifest script"
+    )
+    try:
+        schema_id = _ast_const_value(assignments["SCHEMA_ID"])
+        max_releases = _ast_const_value(assignments["MAX_SUPPORTED_RELEASES"])
+        valid_statuses = _ast_const_value(assignments["VALID_STATUSES"])
+        valid_tiers = _ast_const_value(assignments["VALID_SUPPORT_TIERS"])
+        consumer_files = _ast_const_value(assignments["REQUIRED_CONSUMER_FILES"])
+    except (KeyError, ValueError) as error:
+        raise ValueError("supported release manifest script is missing required literal constants") from error
+    if "REQUIRED_MERGE_GATE_WORKFLOWS" not in assignments:
+        raise ValueError("supported release manifest script is missing REQUIRED_MERGE_GATE_WORKFLOWS")
+    if schema_id != SUPPORTED_RELEASE_SCHEMA_ID:
+        raise ValueError("supported release manifest script SCHEMA_ID disagrees with schema")
+    if type(max_releases) is not int or max_releases != SUPPORTED_RELEASE_MAX_RELEASES:
+        raise ValueError("supported release manifest script MAX_SUPPORTED_RELEASES disagrees with schema")
+    if valid_statuses != frozenset(SUPPORTED_RELEASE_STATUSES):
+        raise ValueError("supported release manifest script VALID_STATUSES disagrees with schema")
+    if valid_tiers != frozenset(SUPPORTED_RELEASE_SUPPORT_TIERS):
+        raise ValueError("supported release manifest script VALID_SUPPORT_TIERS disagrees with schema")
+    if consumer_files != SUPPORTED_RELEASE_CONSUMER_FILES:
+        raise ValueError("supported release manifest script REQUIRED_CONSUMER_FILES disagrees with schema")
+
+    required_functions = {
+        "build_release_entry",
+        "validate_manifest",
+        "load_and_validate_manifest",
+        "verify_platform_pin",
+        "verify_checkout_matches_manifest",
+    }
+    missing_functions = sorted(required_functions - set(functions))
+    if missing_functions:
+        raise ValueError(f"supported release manifest script is missing required function(s): {missing_functions}")
+    if _kwonly_default_literal(
+        functions["build_release_entry"], "support_tier", label="supported_release_manifest"
+    ) != ("hosted-canaries-only"):
+        raise ValueError(
+            "supported_release_manifest:build_release_entry must default support_tier to hosted-canaries-only"
+        )
+    if (
+        _kwonly_default_literal(
+            functions["build_release_entry"], "cutover_permitted", label="supported_release_manifest"
+        )
+        is not False
+    ):
+        raise ValueError("supported_release_manifest:build_release_entry must default cutover_permitted to False")
+    for fn_name in (
+        "validate_manifest",
+        "load_and_validate_manifest",
+        "verify_platform_pin",
+        "verify_checkout_matches_manifest",
+    ):
+        if (
+            _kwonly_default_literal(functions[fn_name], "allow_supported_tier", label="supported_release_manifest")
+            is not False
+        ):
+            raise ValueError(f"supported_release_manifest:{fn_name} must default allow_supported_tier to False")
+        if (
+            _kwonly_default_literal(functions[fn_name], "allow_cutover", label="supported_release_manifest")
+            is not False
+        ):
+            raise ValueError(f"supported_release_manifest:{fn_name} must default allow_cutover to False")
+
+
+def _is_false_literal(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and node.value is False
+
+
+def _is_assurance_expr(node: ast.AST) -> bool:
+    return (isinstance(node, ast.Name) and node.id == "ASSURANCE_LEVEL") or (
+        isinstance(node, ast.Constant) and node.value == SUPERVISOR_ASSURANCE_LEVEL
+    )
+
+
+def _is_remaining_limits_expr(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Tuple) or len(node.elts) != 1:
+        return False
+    item = node.elts[0]
+    return (isinstance(item, ast.Name) and item.id == "REMAINING_COMPLETION_LIMIT") or (
+        isinstance(item, ast.Constant) and item.value == SUPERVISOR_REMAINING_LIMIT
+    )
+
+
+def _validate_completion_verdict_call(call: ast.Call) -> None:
+    if call.args or any(kw.arg is None for kw in call.keywords):
+        raise ValueError("runtime completion supervisor CompletionVerdict call must use explicit keyword arguments")
+    kw_map = {kw.arg: kw.value for kw in call.keywords if kw.arg is not None}
+    if "assurance" not in kw_map or not _is_assurance_expr(kw_map["assurance"]):
+        raise ValueError("runtime completion supervisor must set assurance=ASSURANCE_LEVEL")
+    if "execution_authenticated" not in kw_map or not _is_false_literal(kw_map["execution_authenticated"]):
+        raise ValueError("runtime completion supervisor must keep execution_authenticated=False")
+    if "coverage_authenticated" not in kw_map or not _is_false_literal(kw_map["coverage_authenticated"]):
+        raise ValueError("runtime completion supervisor must keep coverage_authenticated=False")
+    if "remaining_limits" not in kw_map or not _is_remaining_limits_expr(kw_map["remaining_limits"]):
+        raise ValueError("runtime completion supervisor must retain in-process-test-completion in remaining_limits")
+
+
+def validate_runtime_completion_supervisor_contract(root: Path) -> None:
+    """Validate scripts/runtime_completion_supervisor.py presence and fail-closed boundary invariants."""
+    raw = _read_anchored_regular_bytes(
+        root,
+        RUNTIME_COMPLETION_SUPERVISOR_SCRIPT,
+        max_bytes=2 * 1024 * 1024,
+        label="runtime completion supervisor script",
+    )
+    try:
+        tree = ast.parse(raw.decode("utf-8"), filename=RUNTIME_COMPLETION_SUPERVISOR_SCRIPT)
+    except (UnicodeDecodeError, SyntaxError) as error:
+        raise ValueError("runtime completion supervisor script is not valid UTF-8 Python") from error
+    assignments, functions, classes = _extract_top_level_module_symbols(
+        tree, label="runtime completion supervisor script"
+    )
+
+    try:
+        schema_version = _ast_const_value(assignments["SCHEMA_VERSION"])
+        assurance_level = _ast_const_value(assignments["ASSURANCE_LEVEL"])
+        remaining_limit = _ast_const_value(assignments["REMAINING_COMPLETION_LIMIT"])
+        disallowed_hooks = _ast_const_value(assignments["DISALLOWED_COLLECTION_HOOKS"])
+        forbidden_files = _ast_const_value(assignments["FORBIDDEN_CONTAINER_FILES"])
+    except (KeyError, ValueError) as error:
+        raise ValueError("runtime completion supervisor script is missing mandatory boundary constants") from error
+
+    if type(schema_version) is not int or schema_version != 1:
+        raise ValueError("runtime completion supervisor SCHEMA_VERSION must be integer 1")
+    if assurance_level != SUPERVISOR_ASSURANCE_LEVEL:
+        raise ValueError("runtime completion supervisor ASSURANCE_LEVEL drifted from host-validated-consistency")
+    if remaining_limit != SUPERVISOR_REMAINING_LIMIT:
+        raise ValueError("runtime completion supervisor REMAINING_COMPLETION_LIMIT drifted")
+    if not isinstance(disallowed_hooks, frozenset) or not disallowed_hooks.issuperset(
+        SUPERVISOR_REQUIRED_DISALLOWED_HOOKS
+    ):
+        raise ValueError("runtime completion supervisor DISALLOWED_COLLECTION_HOOKS weakened")
+    if not isinstance(forbidden_files, frozenset) or not forbidden_files.issuperset(
+        SUPERVISOR_REQUIRED_FORBIDDEN_FILES
+    ):
+        raise ValueError("runtime completion supervisor FORBIDDEN_CONTAINER_FILES weakened")
+
+    missing_classes = sorted(
+        {"TestInventory", "ContainerExitMetadata", "CompletionVerdict", "HostPipeReceiver"} - set(classes)
+    )
+    if missing_classes:
+        raise ValueError(f"runtime completion supervisor is missing required class(es): {missing_classes}")
+    missing_functions = sorted(
+        {
+            "discover_ast_test_inventory",
+            "parse_container_exit_metadata",
+            "evaluate_completion",
+            "evaluate_pipe_receiver",
+            "allows_limit_retirement",
+        }
+        - set(functions)
+    )
+    if missing_functions:
+        raise ValueError(f"runtime completion supervisor is missing required function(s): {missing_functions}")
+
+    verdict_calls_total = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "CompletionVerdict":
+            _validate_completion_verdict_call(node)
+            verdict_calls_total += 1
+    eval_calls = [
+        node
+        for node in ast.walk(functions["evaluate_completion"])
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "CompletionVerdict"
+    ]
+    if verdict_calls_total == 0 or not eval_calls:
+        raise ValueError("runtime completion supervisor evaluate_completion must construct CompletionVerdict")
+
+    retire_fn = functions["allows_limit_retirement"]
+    retire_returns = [node for node in ast.walk(retire_fn) if isinstance(node, ast.Return)]
+    if not retire_returns:
+        raise ValueError("runtime completion supervisor allows_limit_retirement must return a boolean conjunction")
+    expected_comparisons: dict[str, tuple[type[ast.cmpop], Any]] = {
+        "status": (ast.Eq, "passed"),
+        "execution_authenticated": (ast.Is, True),
+        "coverage_authenticated": (ast.Is, True),
+        "inventory_complete": (ast.Is, True),
+        "stream_complete": (ast.Is, True),
+        "container_exit_verified": (ast.Is, True),
+        "coverage_digest_verified": (ast.Is, True),
+        "remaining_limits": (ast.Eq, []),
+        "tamper_reasons": (ast.Eq, []),
+    }
+    dict_literal_names: set[str] = set()
+    for sub in ast.walk(retire_fn):
+        if isinstance(sub, ast.Assign) and isinstance(sub.value, ast.Dict):
+            for target in sub.targets:
+                if isinstance(target, ast.Name):
+                    dict_literal_names.add(target.id)
+        elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name) and isinstance(sub.value, ast.Dict):
+            dict_literal_names.add(sub.target.id)
+    for ret in retire_returns:
+        if not isinstance(ret.value, ast.BoolOp) or not isinstance(ret.value.op, ast.And):
+            raise ValueError(
+                "runtime completion supervisor allows_limit_retirement must fail closed via AND conjunction"
+            )
+        if any(isinstance(sub, ast.BoolOp) and isinstance(sub.op, ast.Or) for sub in ast.walk(ret.value)):
+            raise ValueError("runtime completion supervisor allows_limit_retirement must not use OR disjunction")
+        verified_keys: set[str] = set()
+        receivers: set[str] = set()
+        for clause in ret.value.values:
+            if (
+                isinstance(clause, ast.Compare)
+                and len(clause.ops) == 1
+                and len(clause.comparators) == 1
+                and isinstance(clause.left, ast.Call)
+                and not clause.left.keywords
+                and isinstance(clause.left.func, ast.Attribute)
+                and isinstance(clause.left.func.value, ast.Name)
+                and clause.left.func.value.id not in dict_literal_names
+                and clause.left.func.attr == "get"
+                and len(clause.left.args) == 1
+                and isinstance(clause.left.args[0], ast.Constant)
+                and isinstance(clause.left.args[0].value, str)
+            ):
+                key = clause.left.args[0].value
+                spec = expected_comparisons.get(key)
+                if spec is None:
+                    continue
+                op_type, expected_val = spec
+                if isinstance(clause.ops[0], op_type):
+                    try:
+                        actual_val = _ast_const_value(clause.comparators[0])
+                    except ValueError:
+                        continue
+                    if type(actual_val) is type(expected_val) and actual_val == expected_val:
+                        verified_keys.add(key)
+                        receivers.add(clause.left.func.value.id)
+        if len(receivers) > 1:
+            raise ValueError(
+                "runtime completion supervisor allows_limit_retirement must read all gate keys from one verdict mapping"
+            )
+        missing_retire_keys = sorted(SUPERVISOR_REQUIRED_RETIREMENT_KEYS - verified_keys)
+        if missing_retire_keys:
+            raise ValueError(
+                f"runtime completion supervisor allows_limit_retirement omits required gate key(s): "
+                f"{missing_retire_keys}"
+            )
 
 
 def validate_common_security(root: Path) -> None:
@@ -1628,6 +2193,8 @@ def main() -> int:
         validate_first_release_scope(json.loads((args.root / "contract/v1.json").read_text(encoding="utf-8")))
         validate_consumer_test_policy_template(args.root)
         validate_consumer_quality_debt_template(args.root)
+        validate_supported_release_manifest_contract(args.root)
+        validate_runtime_completion_supervisor_contract(args.root)
         validate_common_security(args.root)
         validate_quality_map(args.root)
         validate_publication_boundary(args.root)
