@@ -787,29 +787,51 @@ def _ast_const_value(node: ast.AST) -> Any:
 def _extract_top_level_module_symbols(
     tree: ast.Module, *, label: str
 ) -> tuple[dict[str, ast.AST], dict[str, ast.FunctionDef], dict[str, ast.ClassDef]]:
-    """Collect unique top-level assignments, functions, and classes; reject silent shadowing."""
+    """Collect unique top-level symbols across bindings, defs, classes, and imports."""
     assignments: dict[str, ast.AST] = {}
     functions: dict[str, ast.FunctionDef] = {}
     classes: dict[str, ast.ClassDef] = {}
+    seen: set[str] = set()
+    dotted_import_roots: set[str] = set()
+
+    def _claim(name: str) -> None:
+        if name in seen or name in dotted_import_roots:
+            raise ValueError(f"{label} redefines top-level symbol: {name}")
+        seen.add(name)
+
     for stmt in tree.body:
         if isinstance(stmt, ast.Assign):
             for target in stmt.targets:
                 if isinstance(target, ast.Name):
-                    if target.id in assignments:
-                        raise ValueError(f"{label} redefines top-level symbol: {target.id}")
+                    _claim(target.id)
                     assignments[target.id] = stmt.value
         elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
-            if stmt.target.id in assignments:
-                raise ValueError(f"{label} redefines top-level symbol: {stmt.target.id}")
+            _claim(stmt.target.id)
             assignments[stmt.target.id] = stmt.value
         elif isinstance(stmt, ast.FunctionDef):
-            if stmt.name in functions:
-                raise ValueError(f"{label} redefines top-level function: {stmt.name}")
+            _claim(stmt.name)
             functions[stmt.name] = stmt
+        elif isinstance(stmt, ast.AsyncFunctionDef):
+            _claim(stmt.name)
         elif isinstance(stmt, ast.ClassDef):
-            if stmt.name in classes:
-                raise ValueError(f"{label} redefines top-level class: {stmt.name}")
+            _claim(stmt.name)
             classes[stmt.name] = stmt
+        elif isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                if alias.asname is not None:
+                    _claim(alias.asname)
+                elif "." in alias.name:
+                    root_name = alias.name.split(".", 1)[0]
+                    if root_name in seen:
+                        raise ValueError(f"{label} redefines top-level symbol: {root_name}")
+                    dotted_import_roots.add(root_name)
+                else:
+                    _claim(alias.name)
+        elif isinstance(stmt, ast.ImportFrom):
+            for alias in stmt.names:
+                if alias.name == "*":
+                    raise ValueError(f"{label} must not use wildcard imports")
+                _claim(alias.asname or alias.name)
     return assignments, functions, classes
 
 
@@ -870,6 +892,8 @@ def validate_supported_release_manifest_contract(root: Path) -> None:
         or set(root_props) != expected_root_required
     ):
         raise ValueError("supported release manifest schema top-level required fields drifted")
+    if not all(isinstance(prop, dict) for prop in root_props.values()):
+        raise ValueError("supported release manifest schema root properties must be objects")
     if root_props["schema"].get("const") != SUPPORTED_RELEASE_SCHEMA_ID:
         raise ValueError("supported release manifest schema id const drifted")
     if root_props["repository"].get("const") != SOURCE_REPOSITORY:
@@ -915,6 +939,8 @@ def validate_supported_release_manifest_contract(root: Path) -> None:
         or set(item_props) != expected_item_required
     ):
         raise ValueError("supported release manifest release item required fields drifted")
+    if not all(isinstance(prop, dict) for prop in item_props.values()):
+        raise ValueError("supported release manifest release item properties must be objects")
     if item_props["commit_sha"].get("pattern") != "^[0-9a-f]{40}$":
         raise ValueError("supported release manifest commit_sha pattern drifted")
     if item_props["artifact_tree_sha256"].get("pattern") != "^[0-9a-f]{64}$":
@@ -1141,6 +1167,14 @@ def validate_runtime_completion_supervisor_contract(root: Path) -> None:
         "remaining_limits": (ast.Eq, []),
         "tamper_reasons": (ast.Eq, []),
     }
+    dict_literal_names: set[str] = set()
+    for sub in ast.walk(retire_fn):
+        if isinstance(sub, ast.Assign) and isinstance(sub.value, ast.Dict):
+            for target in sub.targets:
+                if isinstance(target, ast.Name):
+                    dict_literal_names.add(target.id)
+        elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name) and isinstance(sub.value, ast.Dict):
+            dict_literal_names.add(sub.target.id)
     for ret in retire_returns:
         if not isinstance(ret.value, ast.BoolOp) or not isinstance(ret.value.op, ast.And):
             raise ValueError(
@@ -1149,13 +1183,17 @@ def validate_runtime_completion_supervisor_contract(root: Path) -> None:
         if any(isinstance(sub, ast.BoolOp) and isinstance(sub.op, ast.Or) for sub in ast.walk(ret.value)):
             raise ValueError("runtime completion supervisor allows_limit_retirement must not use OR disjunction")
         verified_keys: set[str] = set()
+        receivers: set[str] = set()
         for clause in ret.value.values:
             if (
                 isinstance(clause, ast.Compare)
                 and len(clause.ops) == 1
                 and len(clause.comparators) == 1
                 and isinstance(clause.left, ast.Call)
+                and not clause.left.keywords
                 and isinstance(clause.left.func, ast.Attribute)
+                and isinstance(clause.left.func.value, ast.Name)
+                and clause.left.func.value.id not in dict_literal_names
                 and clause.left.func.attr == "get"
                 and len(clause.left.args) == 1
                 and isinstance(clause.left.args[0], ast.Constant)
@@ -1173,6 +1211,11 @@ def validate_runtime_completion_supervisor_contract(root: Path) -> None:
                         continue
                     if type(actual_val) is type(expected_val) and actual_val == expected_val:
                         verified_keys.add(key)
+                        receivers.add(clause.left.func.value.id)
+        if len(receivers) > 1:
+            raise ValueError(
+                "runtime completion supervisor allows_limit_retirement must read all gate keys from one verdict mapping"
+            )
         missing_retire_keys = sorted(SUPERVISOR_REQUIRED_RETIREMENT_KEYS - verified_keys)
         if missing_retire_keys:
             raise ValueError(

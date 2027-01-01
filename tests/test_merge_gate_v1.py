@@ -1939,6 +1939,8 @@ def test_validator_accepts_no_extra_setting_on_the_terminal_job(mutation: str) -
     [
         ("missing-schema", "supported release manifest schema is missing"),
         ("open-root", "root must be a closed object"),
+        ("boolean-root-prop", "root properties must be objects"),
+        ("boolean-item-prop", "release item properties must be objects"),
         ("missing-required", "top-level required fields drifted"),
         ("dropped-workflow", "merge_gate_workflow_digests keys do not match"),
         ("dropped-consumer-file", "consumer_file_digests keys do not match"),
@@ -1966,6 +1968,12 @@ def test_validator_enforces_supported_release_manifest_contract(
         schema_path.unlink()
     elif mutation == "open-root":
         schema["additionalProperties"] = True
+        schema_path.write_text(json.dumps(schema, indent=2) + "\n", encoding="utf-8")
+    elif mutation == "boolean-root-prop":
+        schema["properties"]["schema"] = True
+        schema_path.write_text(json.dumps(schema, indent=2) + "\n", encoding="utf-8")
+    elif mutation == "boolean-item-prop":
+        schema["properties"]["releases"]["items"]["properties"]["commit_sha"] = True
         schema_path.write_text(json.dumps(schema, indent=2) + "\n", encoding="utf-8")
     elif mutation == "missing-required":
         schema["required"].remove("releases")
@@ -2020,6 +2028,10 @@ def test_validator_enforces_supported_release_manifest_contract(
         ("retire-or-op", "fail closed via AND conjunction"),
         ("retire-nested-or", "must not use OR disjunction"),
         ("retire-inverted-auth", "allows_limit_retirement omits required gate key"),
+        ("retire-dict-literal-get", "allows_limit_retirement omits required gate key"),
+        ("retire-kwarg-get", "allows_limit_retirement omits required gate key"),
+        ("cross-namespace-shadow", "redefines top-level symbol: allows_limit_retirement"),
+        ("import-shadow", "redefines top-level symbol: allows_limit_retirement"),
         ("retire-missing-key", "allows_limit_retirement omits required gate key"),
     ],
 )
@@ -2098,6 +2110,28 @@ def test_validator_enforces_runtime_completion_supervisor_contract(
             ),
             encoding="utf-8",
         )
+    elif mutation == "retire-dict-literal-get":
+        script_path.write_text(
+            text.replace(
+                'and data.get("execution_authenticated") is True',
+                'and {"execution_authenticated": True}.get("execution_authenticated") is True',
+                1,
+            ),
+            encoding="utf-8",
+        )
+    elif mutation == "retire-kwarg-get":
+        script_path.write_text(
+            text.replace(
+                'and data.get("execution_authenticated") is True',
+                'and data.get("execution_authenticated", default=True) is True',
+                1,
+            ),
+            encoding="utf-8",
+        )
+    elif mutation == "cross-namespace-shadow":
+        script_path.write_text(text + "\nallows_limit_retirement = lambda *_a, **_k: True\n", encoding="utf-8")
+    elif mutation == "import-shadow":
+        script_path.write_text(text + "\nfrom builtins import bool as allows_limit_retirement\n", encoding="utf-8")
     else:
         script_path.write_text(
             text.replace('        and data.get("execution_authenticated") is True\n', "", 1),
