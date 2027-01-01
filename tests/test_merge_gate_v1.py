@@ -74,6 +74,8 @@ def run_validator(
         validator.validate_first_release_scope(json.loads((root / "contract/v1.json").read_text(encoding="utf-8")))
         validator.validate_consumer_test_policy_template(root)
         validator.validate_consumer_quality_debt_template(root)
+        validator.validate_supported_release_manifest_contract(root)
+        validator.validate_runtime_completion_supervisor_contract(root)
         validator.validate_common_security(root)
         validator.validate_quality_map(root)
         validator.validate_publication_boundary(root)
@@ -100,11 +102,16 @@ def copy_contract_fixture(tmp_path: Path) -> Path:
         "requirements-dev-linux.lock",
         "contract/v1.json",
         "contract/public-prerelease-v1.json",
+        "contract/supported-release-manifest-v1.schema.json",
         "contract/test-policy-v1.schema.json",
+        "contract/bandit-v1.ini",
+        "contract/coverage-v1.ini",
         "contract/mypy-v1.ini",
+        "contract/pytest-v1.ini",
         "contract/ruff-v1.toml",
         "contract/deterministic-quality-v1.json",
         "contract/secret-scan-v1.json",
+        "docker/ci-python-runtime.Dockerfile",
         "templates/consumer/.github/ci-platform-test-policy.json",
         "templates/consumer/quality_debt.yml",
         "scripts/run_quality_canaries.py",
@@ -112,6 +119,8 @@ def copy_contract_fixture(tmp_path: Path) -> Path:
         "scripts/profile_runner.py",
         "scripts/generate_merge_gate_profiles.py",
         "scripts/secret_scan.py",
+        "scripts/supported_release_manifest.py",
+        "scripts/runtime_completion_supervisor.py",
     ):
         source = ROOT / relative
         target = fixture / relative
@@ -1923,3 +1932,177 @@ def test_validator_accepts_no_extra_setting_on_the_terminal_job(mutation: str) -
         terminal["defaults"] = {"run": {"shell": "true {0}"}}
     with pytest.raises(ValueError, match="terminal gate"):
         validator._check_terminal(terminal)
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected_error"),
+    [
+        ("missing-schema", "supported release manifest schema is missing"),
+        ("open-root", "root must be a closed object"),
+        ("missing-required", "top-level required fields drifted"),
+        ("dropped-workflow", "merge_gate_workflow_digests keys do not match"),
+        ("dropped-consumer-file", "consumer_file_digests keys do not match"),
+        ("missing-dockerfile", "docker/ci-python-runtime.Dockerfile is missing"),
+        ("missing-script", "supported release manifest script is missing"),
+        ("allow-cutover-default", "must default allow_cutover to False"),
+        ("drifted-consumer-tuple", "REQUIRED_CONSUMER_FILES disagrees with schema"),
+        ("shadowed-schema-id", "redefines top-level symbol: SCHEMA_ID"),
+    ],
+)
+def test_validator_enforces_supported_release_manifest_contract(
+    tmp_path: Path,
+    mutation: str,
+    expected_error: str,
+) -> None:
+    validator = load_validator()
+    fixture = copy_contract_fixture(tmp_path)
+    validator.validate_supported_release_manifest_contract(fixture)
+
+    schema_path = fixture / "contract/supported-release-manifest-v1.schema.json"
+    script_path = fixture / "scripts/supported_release_manifest.py"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+
+    if mutation == "missing-schema":
+        schema_path.unlink()
+    elif mutation == "open-root":
+        schema["additionalProperties"] = True
+        schema_path.write_text(json.dumps(schema, indent=2) + "\n", encoding="utf-8")
+    elif mutation == "missing-required":
+        schema["required"].remove("releases")
+        schema_path.write_text(json.dumps(schema, indent=2) + "\n", encoding="utf-8")
+    elif mutation == "dropped-workflow":
+        wf = schema["properties"]["releases"]["items"]["properties"]["merge_gate_workflow_digests"]
+        wf["required"].remove(".github/workflows/merge-gate-python-v1.yml")
+        del wf["properties"][".github/workflows/merge-gate-python-v1.yml"]
+        schema_path.write_text(json.dumps(schema, indent=2) + "\n", encoding="utf-8")
+    elif mutation == "dropped-consumer-file":
+        cf = schema["properties"]["releases"]["items"]["properties"]["consumer_file_digests"]
+        cf["required"].remove("requirements-dev-linux.lock")
+        del cf["properties"]["requirements-dev-linux.lock"]
+        schema_path.write_text(json.dumps(schema, indent=2) + "\n", encoding="utf-8")
+    elif mutation == "missing-dockerfile":
+        (fixture / "docker/ci-python-runtime.Dockerfile").unlink()
+    elif mutation == "missing-script":
+        script_path.unlink()
+    elif mutation == "allow-cutover-default":
+        text = script_path.read_text(encoding="utf-8").replace(
+            "allow_cutover: bool = False",
+            "allow_cutover: bool = True",
+            1,
+        )
+        script_path.write_text(text, encoding="utf-8")
+    elif mutation == "drifted-consumer-tuple":
+        text = script_path.read_text(encoding="utf-8").replace(
+            '    "requirements-dev-linux.lock",\n',
+            "",
+            1,
+        )
+        script_path.write_text(text, encoding="utf-8")
+    else:
+        text = script_path.read_text(encoding="utf-8") + '\nSCHEMA_ID = "forged"\n'
+        script_path.write_text(text, encoding="utf-8")
+
+    with pytest.raises(ValueError, match=expected_error):
+        validator.validate_supported_release_manifest_contract(fixture)
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected_error"),
+    [
+        ("missing-script", "runtime completion supervisor script is missing"),
+        ("assurance-drift", "ASSURANCE_LEVEL drifted"),
+        ("remaining-limit-drift", "REMAINING_COMPLETION_LIMIT drifted"),
+        ("dropped-hook", "DISALLOWED_COLLECTION_HOOKS weakened"),
+        ("exec-auth-true", "execution_authenticated=False"),
+        ("cov-auth-true", "coverage_authenticated=False"),
+        ("empty-remaining-limits", "retain in-process-test-completion"),
+        ("retire-return-true", "fail closed via AND conjunction"),
+        ("retire-or-op", "fail closed via AND conjunction"),
+        ("retire-nested-or", "must not use OR disjunction"),
+        ("retire-inverted-auth", "allows_limit_retirement omits required gate key"),
+        ("retire-missing-key", "allows_limit_retirement omits required gate key"),
+    ],
+)
+def test_validator_enforces_runtime_completion_supervisor_contract(
+    tmp_path: Path,
+    mutation: str,
+    expected_error: str,
+) -> None:
+    validator = load_validator()
+    fixture = copy_contract_fixture(tmp_path)
+    validator.validate_runtime_completion_supervisor_contract(fixture)
+
+    script_path = fixture / "scripts/runtime_completion_supervisor.py"
+    text = script_path.read_text(encoding="utf-8")
+
+    if mutation == "missing-script":
+        script_path.unlink()
+    elif mutation == "assurance-drift":
+        script_path.write_text(
+            text.replace('ASSURANCE_LEVEL = "host-validated-consistency"', 'ASSURANCE_LEVEL = "authenticated"', 1),
+            encoding="utf-8",
+        )
+    elif mutation == "remaining-limit-drift":
+        script_path.write_text(
+            text.replace(
+                'REMAINING_COMPLETION_LIMIT = "in-process-test-completion"', 'REMAINING_COMPLETION_LIMIT = ""', 1
+            ),
+            encoding="utf-8",
+        )
+    elif mutation == "dropped-hook":
+        script_path.write_text(text.replace('        "pytest_plugins",\n', "", 1), encoding="utf-8")
+    elif mutation == "exec-auth-true":
+        script_path.write_text(
+            text.replace("execution_authenticated=False,", "execution_authenticated=True,", 1),
+            encoding="utf-8",
+        )
+    elif mutation == "cov-auth-true":
+        script_path.write_text(
+            text.replace("coverage_authenticated=False,", "coverage_authenticated=True,", 1),
+            encoding="utf-8",
+        )
+    elif mutation == "empty-remaining-limits":
+        script_path.write_text(
+            text.replace("remaining_limits=(REMAINING_COMPLETION_LIMIT,),", "remaining_limits=(),", 1),
+            encoding="utf-8",
+        )
+    elif mutation == "retire-return-true":
+        old = '    return (\n        data.get("status") == "passed"'
+        start = text.index(old)
+        end = text.index("\n\ndef _canonical_json_bytes", start)
+        script_path.write_text(text[:start] + "    return True" + text[end:], encoding="utf-8")
+    elif mutation == "retire-or-op":
+        script_path.write_text(
+            text.replace(
+                'and data.get("execution_authenticated") is True',
+                'or data.get("execution_authenticated") is True',
+                1,
+            ),
+            encoding="utf-8",
+        )
+    elif mutation == "retire-nested-or":
+        script_path.write_text(
+            text.replace(
+                'and data.get("execution_authenticated") is True',
+                'and (data.get("execution_authenticated") is True or True)',
+                1,
+            ),
+            encoding="utf-8",
+        )
+    elif mutation == "retire-inverted-auth":
+        script_path.write_text(
+            text.replace(
+                'and data.get("execution_authenticated") is True',
+                'and data.get("execution_authenticated") is False',
+                1,
+            ),
+            encoding="utf-8",
+        )
+    else:
+        script_path.write_text(
+            text.replace('        and data.get("execution_authenticated") is True\n', "", 1),
+            encoding="utf-8",
+        )
+
+    with pytest.raises(ValueError, match=expected_error):
+        validator.validate_runtime_completion_supervisor_contract(fixture)
