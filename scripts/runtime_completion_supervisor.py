@@ -28,7 +28,7 @@ import json
 import os
 import pathlib
 import re
-import select
+import selectors
 import stat
 import sys
 import threading
@@ -646,13 +646,18 @@ def _scan_conftest_ast(raw: bytes, *, relative: str, max_ast_nodes: int) -> None
             pending.extend(_nested_blocks(stmt))
 
 
-def _reject_conditional_tests(statements: Sequence[ast.stmt], *, relative: str) -> None:
+def _reject_conditional_tests(
+    statements: Sequence[ast.stmt],
+    *,
+    relative: str,
+    test_prefix: str = "test_",
+) -> None:
     pending: list[list[ast.stmt]] = [list(statements)]
     while pending:
         block = pending.pop()
         for stmt in block:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                if stmt.name.startswith("test_") or stmt.name in DISALLOWED_COLLECTION_HOOKS:
+                if stmt.name.startswith(test_prefix) or stmt.name in DISALLOWED_COLLECTION_HOOKS:
                     raise InventoryError(
                         f"conditional or dynamic test/hook definition is unsupported: {relative}:{stmt.name}"
                     )
@@ -765,6 +770,7 @@ def _parse_test_module_ast(
                 stmt.decorator_list,
                 location=class_location,
             )
+            method_prefix = "test" if is_testcase else "test_"
             seen_methods: set[str] = set()
             for member in stmt.body:
                 if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -772,7 +778,7 @@ def _parse_test_module_ast(
                         raise InventoryError(
                             f"test class with {member.name} causes ambiguous pytest collection: {class_location}"
                         )
-                    if not member.name.startswith("test_"):
+                    if not member.name.startswith(method_prefix):
                         continue
                     if not SAFE_NODE_SEGMENT.fullmatch(member.name):
                         raise InventoryError(
@@ -820,7 +826,7 @@ def _parse_test_module_ast(
                             f"dynamic reassignment or deletion of test method is unsupported: "
                             f"{class_location}::{sorted(mutated)[0]}"
                         )
-                    _reject_conditional_tests([member], relative=relative)
+                    _reject_conditional_tests([member], relative=relative, test_prefix=method_prefix)
             continue
 
         mutated_top = _assigned_or_deleted_names(stmt) & seen_top_level
@@ -1545,6 +1551,18 @@ class HostEventStreamEvaluator:
         )
 
 
+def _create_posix_read_selector(fd: int) -> selectors.BaseSelector:
+    """Create a POSIX readiness selector without the select(2) FD_SETSIZE=1024 cap."""
+    selector = selectors.DefaultSelector()
+    try:
+        selector.register(fd, selectors.EVENT_READ)
+    except BaseException:
+        with contextlib.suppress(OSError, ValueError):
+            selector.close()
+        raise
+    return selector
+
+
 class HostPipeReceiver:
     """Host-owned non-seekable OS pipe receiver with bounded concurrent draining."""
 
@@ -1603,14 +1621,17 @@ class HostPipeReceiver:
         if fd is None:
             return
         limit = self._max_stream_bytes + 1
+        selector: selectors.BaseSelector | None = None
         try:
+            if os.name == "posix":
+                selector = _create_posix_read_selector(fd)
             while not self._stop_event.is_set():
                 remaining = limit - len(self._buffer)
                 if remaining <= 0:
                     self._overflow = True
                     break
-                if os.name == "posix":
-                    ready, _, _ = select.select([fd], [], [], 0.1)
+                if selector is not None:
+                    ready = selector.select(timeout=0.1)
                     if not ready:
                         continue
                 chunk = os.read(fd, min(65_536, remaining))
@@ -1621,10 +1642,13 @@ class HostPipeReceiver:
                 if len(self._buffer) > self._max_stream_bytes:
                     self._overflow = True
                     break
-        except OSError as error:
+        except (OSError, ValueError) as error:
             if not self._stop_event.is_set():
                 self._read_error = f"pipe_read_error:{type(error).__name__}"
         finally:
+            if selector is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    selector.close()
             self._close_read_end()
 
     def _close_read_end(self) -> None:

@@ -184,6 +184,147 @@ def test_clean_pass_and_assurance_separation_blocks_limit_retirement(tmp_path: P
     assert verdict.coverage_sha256 == hashlib.sha256(cov_bytes).hexdigest()
 
 
+def test_unittest_testcase_discovers_camel_case_and_regular_methods(tmp_path: Path) -> None:
+    """unittest.TestCase subclasses use unittest's 'test' prefix while pytest classes keep 'test_'."""
+    mod = _load_supervisor("sup_unittest_camel")
+    target = tmp_path / "target"
+    tests_dir = target / "tests"
+    tests_dir.mkdir(parents=True)
+    (tests_dir / "test_mixed_unittest.py").write_text(
+        "import unittest\n\n"
+        "def testCamelTopLevelIgnored():\n"
+        "    return 1\n\n"
+        "class TestPlainPytest:\n"
+        "    def testCamelIgnoredOnPlainClass(self):\n"
+        "        return 1\n\n"
+        "    def test_plain_regular(self):\n"
+        "        assert True\n\n"
+        "class CamelCaseSuite(unittest.TestCase):\n"
+        "    def setUp(self):\n"
+        "        pass\n\n"
+        "    def helper_method(self):\n"
+        "        return 1\n\n"
+        "    def testCamelCase(self):\n"
+        "        self.assertTrue(True)\n\n"
+        "    def test_regular(self):\n"
+        "        self.assertTrue(True)\n",
+        encoding="utf-8",
+    )
+    cov_bytes = b'{"meta":{"branch_coverage":true}}\n'
+    cov_file = tmp_path / "coverage.json"
+    cov_file.write_bytes(cov_bytes)
+
+    inventory = mod.discover_ast_test_inventory(target, ["tests"])
+    assert inventory.expected_tests == (
+        "tests/test_mixed_unittest.py::CamelCaseSuite::testCamelCase",
+        "tests/test_mixed_unittest.py::CamelCaseSuite::test_regular",
+        "tests/test_mixed_unittest.py::TestPlainPytest::test_plain_regular",
+    )
+
+    verdict = mod.evaluate_completion(
+        inventory=inventory,
+        event_stream=_encode_frames(_build_clean_stream(inventory, cov_bytes)),
+        container_exit=_clean_exit_metadata(mod),
+        coverage_file=cov_file,
+        expected_run_id=RUN_ID,
+    )
+    assert verdict.status == "passed"
+
+    # Conditional camelCase test inside unittest.TestCase must also be rejected fail-closed.
+    (tests_dir / "test_cond_camel.py").write_text(
+        "import unittest\n\n"
+        "class CondCamelSuite(unittest.TestCase):\n"
+        "    if True:\n"
+        "        def testConditionalCamel(self):\n"
+        "            self.assertTrue(True)\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(mod.InventoryError, match="conditional or dynamic"):
+        mod.discover_ast_test_inventory(target, ["tests"])
+
+
+def test_host_pipe_receiver_posix_selector_high_fd_and_error_capture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """POSIX drainer uses selectors (no 1024 FD cap) and records ValueError/OSError instead of dying silently."""
+    mod = _load_supervisor("sup_posix_selector")
+    target, cov_file, cov_bytes = _write_basic_suite(tmp_path)
+    inventory = mod.discover_ast_test_inventory(target, ["tests"])
+    payload = _encode_frames(_build_clean_stream(inventory, cov_bytes))
+
+    # Case 1: High FD (>= 1024) succeeds cleanly via selector readiness polling and closes selector.
+    registered_fds: list[int] = []
+    selector_closed = False
+    read_chunks = [payload, b""]
+
+    class _FakeHighFdSelector:
+        def select(self, timeout: float | None = None) -> list[tuple[object, int]]:
+            return [(object(), 1)]
+
+        def close(self) -> None:
+            nonlocal selector_closed
+            selector_closed = True
+
+    def _fake_create_selector(fd: int) -> _FakeHighFdSelector:
+        registered_fds.append(fd)
+        return _FakeHighFdSelector()
+
+    closed_fds: list[int] = []
+    real_os_read = os.read
+    real_os_close = os.close
+
+    def _selective_read(fd: int, size: int) -> bytes:
+        if fd == 2048:
+            return read_chunks.pop(0) if read_chunks else b""
+        return real_os_read(fd, size)
+
+    def _selective_close(fd: int) -> None:
+        if fd in {2048, 2049}:
+            closed_fds.append(fd)
+            return
+        real_os_close(fd)
+
+    monkeypatch.setattr(mod.os, "name", "posix")
+    monkeypatch.setattr(mod.os, "pipe", lambda: (2048, 2049))
+    monkeypatch.setattr(mod.os, "set_inheritable", lambda fd, inheritable: None)
+    monkeypatch.setattr(mod.os, "read", _selective_read)
+    monkeypatch.setattr(mod.os, "close", _selective_close)
+    monkeypatch.setattr(mod, "_create_posix_read_selector", _fake_create_selector)
+
+    with mod.HostPipeReceiver() as receiver:
+        verdict = mod.evaluate_pipe_receiver(
+            inventory=inventory,
+            receiver=receiver,
+            container_exit=_clean_exit_metadata(mod),
+            coverage_file=cov_file,
+            expected_run_id=RUN_ID,
+        )
+    assert registered_fds == [2048]
+    assert selector_closed is True
+    assert 2048 in closed_fds
+    assert receiver.read_error is None
+    assert verdict.status == "passed"
+
+    # Case 2: Unexpected ValueError from selector is captured into read_error and fails verdict closed.
+    def _failing_selector(fd: int) -> Any:
+        raise ValueError("simulated selector failure")
+
+    monkeypatch.setattr(mod, "_create_posix_read_selector", _failing_selector)
+    with mod.HostPipeReceiver() as failing_receiver:
+        fail_verdict = mod.evaluate_pipe_receiver(
+            inventory=inventory,
+            receiver=failing_receiver,
+            container_exit=_clean_exit_metadata(mod),
+            coverage_file=cov_file,
+            expected_run_id=RUN_ID,
+        )
+    assert failing_receiver.read_error == "pipe_read_error:ValueError"
+    assert fail_verdict.status == "failed"
+    assert fail_verdict.stream_complete is False
+    assert "pipe_read_error:ValueError" in fail_verdict.failure_categories["infrastructure_failure"]
+
+
 def test_clean_pass_with_static_parametrize_and_protected_marker_exclusion(tmp_path: Path) -> None:
     """Static parametrize enforces exact IDs/cardinality and protected marker exclusions are tracked."""
     mod = _load_supervisor("sup_parametrize")
