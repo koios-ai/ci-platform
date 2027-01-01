@@ -293,3 +293,151 @@ def test_cli_build_validate_and_verify_round_trip(tmp_path: Path, capsys: pytest
     )
     assert rc_bad == 1
     assert "not authenticated" in capsys.readouterr().err
+
+
+def test_cli_verify_checkout_forwards_custom_schema_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    default_schema = json.loads(srm.DEFAULT_SCHEMA_PATH.read_text(encoding="utf-8"))
+    custom_schema = copy.deepcopy(default_schema)
+    custom_schema["properties"]["x-custom-audit-note"] = {"type": "string", "minLength": 1}
+    custom_schema_file = tmp_path / "custom-schema.json"
+    custom_schema_file.write_text(json.dumps(custom_schema, indent=2) + "\n", encoding="utf-8")
+
+    manifest = _sample_manifest()
+    manifest["x-custom-audit-note"] = "custom-schema-override"
+    manifest_file = tmp_path / "manifest-custom.json"
+    manifest_file.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    # Default schema rejects the custom property.
+    rc_default = srm.main(
+        [
+            "--verify-checkout",
+            str(manifest_file),
+            "--root",
+            str(REPO_ROOT),
+            "--commit-sha",
+            COMMIT_NEW,
+        ]
+    )
+    assert rc_default == 1
+    assert "schema violation" in capsys.readouterr().err
+
+    # Explicit --schema must be forwarded to both initial load and checkout verification.
+    seen_schema_paths: list[Path] = []
+    real_load_schema = srm._load_schema
+
+    def spy_load_schema(schema_path: Path = srm.DEFAULT_SCHEMA_PATH) -> dict[str, Any]:
+        seen_schema_paths.append(schema_path)
+        return real_load_schema(schema_path)
+
+    monkeypatch.setattr(srm, "_load_schema", spy_load_schema)
+    rc_custom = srm.main(
+        [
+            "--verify-checkout",
+            str(manifest_file),
+            "--root",
+            str(REPO_ROOT),
+            "--commit-sha",
+            COMMIT_NEW,
+            "--schema",
+            str(custom_schema_file),
+            "--require-active",
+        ]
+    )
+    assert rc_custom == 0
+    ver_out = json.loads(capsys.readouterr().out)
+    assert ver_out["verified"] is True
+    assert ver_out["commit_sha"] == COMMIT_NEW
+    assert len(seen_schema_paths) == 1 + len(srm.REQUIRED_MERGE_GATE_WORKFLOWS)
+    assert all(path == custom_schema_file for path in seen_schema_paths)
+
+    # Even when DEFAULT_SCHEMA_PATH is unavailable, --verify-checkout --schema succeeds.
+    monkeypatch.setattr(srm, "DEFAULT_SCHEMA_PATH", tmp_path / "missing-default-schema.json")
+    seen_schema_paths.clear()
+    rc_no_default = srm.main(
+        [
+            "--verify-checkout",
+            str(manifest_file),
+            "--root",
+            str(REPO_ROOT),
+            "--commit-sha",
+            COMMIT_NEW,
+            "--schema",
+            str(custom_schema_file),
+        ]
+    )
+    assert rc_no_default == 0
+    assert json.loads(capsys.readouterr().out)["verified"] is True
+    assert seen_schema_paths == [custom_schema_file] * (1 + len(srm.REQUIRED_MERGE_GATE_WORKFLOWS))
+
+
+def test_cli_verify_checkout_rejects_when_custom_schema_is_stricter_or_missing(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    manifest = _sample_manifest(max_releases=3)
+    manifest_file = tmp_path / "manifest-default-valid.json"
+    manifest_file.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    # Manifest passes under the default schema.
+    rc_default = srm.main(
+        [
+            "--verify-checkout",
+            str(manifest_file),
+            "--root",
+            str(REPO_ROOT),
+            "--commit-sha",
+            COMMIT_NEW,
+        ]
+    )
+    assert rc_default == 0
+    assert json.loads(capsys.readouterr().out)["verified"] is True
+
+    # A stricter custom schema that rejects what the default schema allows must fail closed.
+    strict_schema = json.loads(srm.DEFAULT_SCHEMA_PATH.read_text(encoding="utf-8"))
+    strict_schema["properties"]["maximum_supported_releases"]["maximum"] = 2
+    strict_schema_file = tmp_path / "strict-schema.json"
+    strict_schema_file.write_text(json.dumps(strict_schema, indent=2) + "\n", encoding="utf-8")
+
+    rc_strict = srm.main(
+        [
+            "--verify-checkout",
+            str(manifest_file),
+            "--root",
+            str(REPO_ROOT),
+            "--commit-sha",
+            COMMIT_NEW,
+            "--schema",
+            str(strict_schema_file),
+        ]
+    )
+    assert rc_strict == 1
+    assert "schema violation" in capsys.readouterr().err
+
+    # Direct checkout verification also fails closed under the stricter custom schema.
+    with pytest.raises(ValueError, match="schema violation"):
+        srm.verify_checkout_matches_manifest(
+            REPO_ROOT,
+            manifest,
+            commit_sha=COMMIT_NEW,
+            schema_path=strict_schema_file,
+        )
+
+    # A missing custom schema never falls back to DEFAULT_SCHEMA_PATH.
+    rc_missing = srm.main(
+        [
+            "--verify-checkout",
+            str(manifest_file),
+            "--root",
+            str(REPO_ROOT),
+            "--commit-sha",
+            COMMIT_NEW,
+            "--schema",
+            str(tmp_path / "does-not-exist.schema.json"),
+        ]
+    )
+    assert rc_missing == 1
+    assert "missing or unreadable" in capsys.readouterr().err

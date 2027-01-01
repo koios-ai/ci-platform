@@ -431,6 +431,7 @@ def main(argv: list[str] | None = None) -> int:
             manifest,
             commit_sha=args.commit_sha,
             require_active=args.require_active,
+            schema_path=args.schema,
         )
         print(
             json.dumps(
